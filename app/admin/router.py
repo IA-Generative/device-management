@@ -2729,7 +2729,19 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
             _instance_dm = package_bootstrap.instance_urls()
             _bootstrap_notice = None
             _public_base = (os.environ.get("PUBLIC_BASE_URL") or "").rstrip("/")
+            # Un binaire par plage de versions de l'hôte : listés sous la version,
+            # avec leurs bornes, dès qu'au moins un est borné.
+            _binaries = catalog_svc.list_version_binaries(cur, [_v["id"] for _v in versions])
+            _host = host_bounds.host_name(plugin.get("device_type"))
             for _v in versions:
+                _bins = _binaries.get(_v["id"], [])
+                if any(b["min_host_version"] or b["max_host_version"] for b in _bins):
+                    for b in _bins:
+                        b["host_label"] = (host_bounds.label(b["min_host_version"], b["max_host_version"], _host)
+                                           or f"{_host} : toutes versions")
+                    _v["host_binaries"] = _bins
+                else:
+                    _v["host_binaries"] = []
                 # Nature, origine et signature du paquet (issue #106, ADR-0006).
                 _v["nature"] = version_nature(_v.get("version"))
                 _v["nature_label"] = nature_label(_v["nature"])

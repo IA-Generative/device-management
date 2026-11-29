@@ -647,6 +647,15 @@
           {% if general_version and general_version.id == v.id %}
           <span class="dm-badge dm-badge--success" style="margin-left:0.35rem;" title="Seule version annoncee a tout le parc par les canaux natifs">generale</span>
           {% endif %}
+          {# Un binaire par plage de versions de l'hote : qui recoit quel paquet #}
+          {% if v.host_binaries %}
+          <ul class="dm-version-host-binaries" style="font-size:0.75rem;color:#444;margin:0.25rem 0 0 0;padding-left:1rem;font-weight:normal;">
+            {% for b in v.host_binaries %}
+            <li><span class="dm-badge dm-badge--neutral">{{ b.host_label }}</span>
+              <code title="Artefact {{ b.artifact_id }}{% if b.platform_variant %}, variante {{ b.platform_variant }}{% endif %}">{{ b.filename }}</code></li>
+            {% endfor %}
+          </ul>
+          {% endif %}
           {# Liste de DM que porte le paquet (issue #133) : les postes equipes interrogeront ces adresses #}
           <div class="dm-version-bootstrap" style="font-size:0.75rem;color:#666;margin-top:0.25rem;font-weight:normal;">
             {% if not v.bootstrap %}
