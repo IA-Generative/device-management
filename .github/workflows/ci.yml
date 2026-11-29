@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.15"
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -54,7 +54,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.15"
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -80,10 +80,18 @@ jobs:
         # un navigateur ou un serveur déployé, indisponibles sur le runner.
         run: |
           pytest -m integration \
+            tests/test_deploy_guidance_pg.py \
             tests/test_experiment_campaigns_pg.py \
             tests/test_general_version_pg.py \
             tests/test_libreoffice_update_feed_pg.py \
-            tests/test_plugin_installations_fk.py
+            tests/test_admin_forms_pg.py \
+            tests/test_api_keys_pg.py \
+            tests/test_package_bootstrap_pg.py \
+            tests/test_package_trust_pg.py \
+            tests/test_plugin_installations_fk.py \
+            tests/test_github_releases_pg.py \
+            tests/test_artifact_plugin_pg.py \
+            tests/test_host_bounds_pg.py
 
   # ADR-0004 : l'image porte son journal (/app/version.json servi sur /__version__, format
   # Dockerflow). Ce job construit l'image sans la pousser et vérifie qu'elle dit la même

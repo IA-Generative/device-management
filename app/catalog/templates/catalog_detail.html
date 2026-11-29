@@ -60,8 +60,46 @@
   </div>
 
   {# ── Actions ── #}
+  {# Arrive par un lien d'essai : dire d'emblee que ce n'est pas la version generale #}
+  {% if trial_tag %}
+  <div class="fr-notice fr-notice--info" role="status" style="margin-bottom:1.5rem;">
+    <div class="fr-container">
+      <div class="fr-notice__body">
+        <p>
+          <span class="fr-notice__title">Version d'essai</span>
+          <span class="fr-notice__desc">
+            Vous consultez l'essai « {{ trial_tag }} », pas la version generale{% if plugin.latest_version %} {{ plugin.latest_version }}{% endif %}.
+            Il est decrit plus bas, avec ce qu'il cherche a verifier.
+            <a href="/catalog/{{ plugin.slug }}">Revenir a la version generale</a>
+          </span>
+        </p>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
   <div class="fr-btns-group fr-btns-group--inline" style="margin-bottom:2rem;">
-    {% if plugin.latest_version %}
+    {# Sur un lien d'essai, le bouton principal sert l'essai : le testeur ne doit pas
+       repartir avec la version generale en cliquant sur le premier bouton venu. #}
+    {% if trial_tag and experiments %}
+      <a href="/catalog/{{ plugin.slug }}/download/{{ plugin.slug }}-{{ experiments[0].version }}{% if file_ext %}.{{ file_ext }}{% endif %}" class="fr-btn">
+        Telecharger la version d'essai {{ experiments[0].version }}{% if file_ext %} (.{{ file_ext }}){% endif %}
+      </a>
+      {% if plugin.latest_version %}
+      <a href="/catalog/{{ plugin.slug }}/download" class="fr-btn fr-btn--tertiary">
+        Version generale {{ plugin.latest_version }}
+      </a>
+      {% endif %}
+    {% elif word_manifest_url %}
+      <a href="{{ word_manifest_url }}" class="fr-btn">Télécharger le complément Word (.xml)</a>
+    {% elif plugin.latest_version and host_binaries %}
+      {# Un binaire par plage de versions du logiciel hôte : au visiteur de choisir le sien. #}
+      {% for b in host_binaries %}
+      <a href="{{ b.url }}" class="fr-btn{% if not loop.first %} fr-btn--secondary{% endif %}">
+        Telecharger v{{ plugin.latest_version }} pour {{ b.label }}{% if file_ext %} (.{{ file_ext }}){% endif %}
+      </a>
+      {% endfor %}
+    {% elif plugin.latest_version %}
       <a href="/catalog/{{ plugin.slug }}/download" class="fr-btn">
         Telecharger v{{ plugin.latest_version }}{% if file_ext %} (.{{ file_ext }}){% endif %}
       </a>
@@ -89,6 +127,39 @@
       </div>
       {% endif %}
 
+      {# ── Installation d'un complément Word (pas de paquet : un manifeste à déclarer à Word) ── #}
+      {% if word_manifest_url %}
+      <div style="margin-bottom:2rem;" id="installation-word">
+        <h2>Installer le complément dans Word</h2>
+        <p>Le fichier téléchargé (<code>eloignement-word.xml</code>) indique à Word où trouver le complément ;
+          tout le reste est servi par ce site. Word doit être fermé pendant l'installation.</p>
+        <h3 class="fr-h6">Windows</h3>
+        <ol>
+          <li>Enregistrez le fichier dans votre dossier <code>Documents</code>, où il doit rester.</li>
+          <li>Ouvrez l'invite de commandes (touche Windows, tapez <code>cmd</code>) et collez :<br>
+            <code>reg add "HKCU\Software\Microsoft\Office\16.0\WEF\Developer" /v Eloignement /t REG_SZ /d "%USERPROFILE%\Documents\eloignement-word.xml" /f</code><br>
+            Aucun droit d'administrateur n'est nécessaire.</li>
+          <li>Ouvrez Word : le bouton <strong>Éloignement</strong> apparaît dans l'onglet Accueil.</li>
+        </ol>
+        <h3 class="fr-h6">Mac</h3>
+        <ol>
+          <li>Dans le Finder, menu <em>Aller &gt; Aller au dossier</em>, saisissez
+            <code>~/Library/Containers/com.microsoft.Word/Data/Documents/wef</code> (créez le dossier <code>wef</code> s'il n'existe pas).</li>
+          <li>Déposez-y le fichier téléchargé.</li>
+          <li>Ouvrez Word, puis un document : le bouton <strong>Éloignement</strong> apparaît dans l'onglet Accueil
+            (sinon dans <em>Insertion &gt; Compléments &gt; Mes compléments</em>).</li>
+        </ol>
+        <h3 class="fr-h6">Première utilisation</h3>
+        <p>Le volet demande une connexion MirAI : <em>Se connecter</em> ouvre la fenêtre du SSO. Ensuite,
+          <em>Nouvel acte depuis Éloignement</em> propose les modèles de votre préfecture.</p>
+        <h3 class="fr-h6">Retirer le complément</h3>
+        <p>Windows : <code>reg delete "HKCU\Software\Microsoft\Office\16.0\WEF\Developer" /v Eloignement /f</code>.
+          Mac : supprimez le fichier du dossier <code>wef</code>. Puis relancez Word.</p>
+        <p class="fr-text--sm">Pour un déploiement à tous les agents d'un service, l'installation se fait par le poste de travail
+          (stratégie de groupe sous Windows, outil de gestion des Mac) : demande à adresser au support informatique.</p>
+      </div>
+      {% endif %}
+
       {# ── Description ── #}
       {% if plugin.description %}
       <div style="margin-bottom:2rem;">
@@ -113,6 +184,26 @@
           Lors du premier lancement, connectez-vous avec votre compte pour activer les mises a jour.
         </p>
       </div>
+
+      {# ── Préversion : la candidate, annoncee a tous si l'administrateur l'a choisi ── #}
+      {% if candidate and not trial_tag %}
+      <div class="fr-callout fr-callout--yellow-moutarde" style="margin-bottom:2rem;">
+        <p class="fr-callout__title">Preversion {{ candidate.version }}</p>
+        <p class="fr-callout__text">
+          Cette version est en cours de validation avant de devenir la version generale.
+          Elle peut comporter des defauts.
+        </p>
+        <a href="/catalog/{{ plugin.slug }}?exp={{ candidate.tag | urlencode }}&amp;v={{ candidate.version | urlencode }}" class="fr-btn fr-btn--secondary">Voir la preversion</a>
+      </div>
+      {% endif %}
+
+      {# Les essais ne sont jamais listes. Cette phrase est affichee qu'il en existe ou non :
+         elle ne revele donc rien. #}
+      {% if not trial_tag %}
+      <p class="fr-text--sm" style="margin-bottom:2rem;color:#666;">
+        Des versions d'essai peuvent etre proposees sur invitation. Si vous avez recu un lien, ouvrez-le pour y acceder.
+      </p>
+      {% endif %}
 
       {# ── Versions expérimentales (pull opt-in, révélées par ?exp=<tag>) ── #}
       {% if experiments %}
@@ -142,6 +233,10 @@
             {% for q in exp.hypotheses %}<li>{{ q }}</li>{% endfor %}
           </ul>
           {% endif %}
+          <p class="fr-text--sm" style="margin:0.5rem 0;">
+            Elle remplace la version installee. Vous recevrez ensuite les mises a jour de cet essai,
+            puis la version generale a sa sortie. Vos reglages et votre connexion sont conserves.
+          </p>
           <a href="/catalog/{{ plugin.slug }}/download/{{ plugin.slug }}-{{ exp.version }}{% if file_ext %}.{{ file_ext }}{% endif %}"
              class="fr-btn fr-btn--secondary fr-mt-1w">
             Telecharger cette version (test)

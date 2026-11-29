@@ -109,8 +109,8 @@ def test_resolve_campaign_precedence_order_by():
 # ── A3 : mode pin ────────────────────────────────────────────────────────
 
 def test_pin_serves_suffixed_target_even_when_not_greater():
-    """1.6.0-rc1 se réduit à (0,) par _parse_version_tuple → sans pin, aucun
-    update. Avec is_experiment, on sert la cible quand même."""
+    """Le pin sert la cible sans comparer. (Depuis l'issue #132, une campagne
+    ordinaire sert aussi une rc aux versions antérieures : test_update_rules.)"""
     mod = _load_module()
     d = mod._build_update_directive(plugin_version="1.5.0",
                                     campaign=_experiment_campaign(),
@@ -270,15 +270,21 @@ def _camp_svc():
     return camp_svc
 
 
+_SCOPE_SELECT = "FROM campaigns c LEFT JOIN artifacts a ON a.id = c.artifact_id"
+
+
 def test_autocomplete_experiment_is_cohort_scoped():
     camp = _camp_svc()
-    cur = _make_recording_cursor({"RETURNING id": [(99,)]})
+    cur = _make_recording_cursor({"RETURNING id": [(99,)], _SCOPE_SELECT: [(41, None, None)]})
     camp.create_campaign(cur, name="exp A", status="active", is_experiment=True,
                          target_cohort_id=5, plugin_id=7, artifact_id=3, priority=10)
-    upd, params = _find_call(cur, "UPDATE campaigns SET status = 'completed'")
-    assert "COALESCE(is_experiment, false) = %(is_exp)s" in upd
-    assert "target_cohort_id IS NOT DISTINCT FROM %(cohort)s" in upd
+    scope, params = _find_call(cur, _SCOPE_SELECT)
+    assert "COALESCE(c.is_experiment, false) = %(is_exp)s" in scope
+    assert "c.target_cohort_id IS NOT DISTINCT FROM %(cohort)s" in scope
     assert params["is_exp"] is True and params["cohort"] == 5 and params["pid"] == 7
+    # Les candidates sans bornes d'hôte recouvrent tout : complétées par id.
+    upd, ids = _find_call(cur, "UPDATE campaigns SET status = 'completed'")
+    assert "id = ANY(%s)" in upd and ids == ([41],)
     # L'INSERT porte les nouveaux champs
     ins, ip = _find_call(cur, "INSERT INTO campaigns")
     assert "is_experiment" in ins and "priority" in ins
@@ -287,26 +293,42 @@ def test_autocomplete_experiment_is_cohort_scoped():
 
 def test_autocomplete_general_supersedes_regardless_of_cohort():
     camp = _camp_svc()
-    cur = _make_recording_cursor({"RETURNING id": [(100,)]})
+    cur = _make_recording_cursor({"RETURNING id": [(100,)], _SCOPE_SELECT: [(42, None, None)]})
     camp.create_campaign(cur, name="release", status="active", is_experiment=False,
                          target_cohort_id=None, plugin_id=7, artifact_id=3)
-    upd, params = _find_call(cur, "UPDATE campaigns SET status = 'completed'")
+    scope, params = _find_call(cur, _SCOPE_SELECT)
     # is_exp=false → clause cohorte neutralisée (%(is_exp)s = false OR ...)
-    assert "%(is_exp)s = false OR target_cohort_id IS NOT DISTINCT FROM" in upd
-    assert "plugin_id IS NULL" in upd  # nettoyage legacy conservé
+    assert "%(is_exp)s = false OR c.target_cohort_id IS NOT DISTINCT FROM" in scope
+    assert "c.plugin_id IS NULL" in scope  # nettoyage legacy conservé
     assert params["is_exp"] is False
+    _find_call(cur, "UPDATE campaigns SET status = 'completed'")
+
+
+def test_autocomplete_spares_a_campaign_whose_host_range_is_disjoint():
+    """Paquet Thunderbird 60 ([60, [) : la campagne du paquet Thunderbird 31 ([, 60[) reste."""
+    camp = _camp_svc()
+    cur = _make_recording_cursor({
+        "RETURNING id": [(101,)],
+        _SCOPE_SELECT: [(43, None, "60"), (44, "60", None)],
+        "SELECT min_host_version, max_host_version FROM artifacts": [("60", None)],
+    })
+    camp.create_campaign(cur, name="tb60", status="active", plugin_id=7, artifact_id=3)
+    _upd, ids = _find_call(cur, "UPDATE campaigns SET status = 'completed'")
+    assert ids == ([44],)
 
 
 def test_update_status_activate_triggers_scoped_completion():
     camp = _camp_svc()
     cur = _make_recording_cursor({
-        "SELECT plugin_id, COALESCE(is_experiment": [(7, True, 5)],
+        "SELECT plugin_id, COALESCE(is_experiment": [(7, True, 5, 3)],
+        _SCOPE_SELECT: [(45, None, None)],
         "RETURNING id": [(1,)],
     })
     camp.update_campaign_status(cur, 1, "active")
-    upd, params = _find_call(cur, "UPDATE campaigns SET status = 'completed'")
-    assert "id <> %(self)s" in upd or "id <> %(exclude)s" in upd
-    assert params.get("pid") == 7
+    scope, params = _find_call(cur, _SCOPE_SELECT)
+    assert "c.id <> %(exclude)s" in scope
+    assert params.get("pid") == 7 and params.get("exclude") == 1
+    _find_call(cur, "UPDATE campaigns SET status = 'completed'")
 
 
 def test_update_status_pause_does_not_autocomplete():

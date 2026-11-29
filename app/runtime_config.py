@@ -76,6 +76,11 @@ EDITABLE_KEYS: dict[str, ConfigKeySpec] = {
         "DM_LOCAL_API_ALLOWED_ORIGINS",
         "Origines web autorisées sur l'API locale des extensions (vide = non servi)",
         "Plugins", "list", True),
+    "DM_CONFIG_OVERRIDES": _spec(
+        "DM_CONFIG_OVERRIDES",
+        "Clés de config.json imposées par le déploiement (JSON objet, ex. {\"mesReunionsBaseUrl\": \"https://…\"}) ; "
+        "les clés calculées par le DM et les surcharges catalogue l'emportent",
+        "Plugins", "json", True),
     "DM_LINKS": _spec(
         "DM_LINKS",
         "Liens distribués à toutes les applications (JSON : [{id, label, url, hint?, hintUrl?}])",
@@ -102,6 +107,12 @@ EDITABLE_KEYS: dict[str, ConfigKeySpec] = {
         "EMBD_MODEL_NAME", "Modèle d'embeddings (RAG ; vide = désactivé)", "LLM", "str", True),
     "RERANK_MODEL_NAME": _spec(
         "RERANK_MODEL_NAME", "Modèle de reranking (recherche ; vide = désactivé)", "LLM", "str", True),
+    "ELOIGNEMENT_VISION_MODEL_NAME": _spec(
+        "ELOIGNEMENT_VISION_MODEL_NAME",
+        "Modèle de vision d'Éloignement (lecture des pièces ; vide = valeur du gabarit)", "LLM", "str", True),
+    "ELOIGNEMENT_OCR_SERVICE_NAME": _spec(
+        "ELOIGNEMENT_OCR_SERVICE_NAME",
+        "Moteur de lecture d'une pièce entière d'Éloignement (service de l'async-api ; vide = valeur du gabarit)", "LLM", "str", True),
     # ── Proxy LLM (/llm/v1) — toutes relues PAR REQUÊTE → hot-reload réel ──
     "FORCE_LLM_ENDPOINT_OVERRIDE": _spec(
         "FORCE_LLM_ENDPOINT_OVERRIDE",
@@ -135,6 +146,25 @@ EDITABLE_KEYS: dict[str, ConfigKeySpec] = {
         "DM_LLM_READ_TIMEOUT_SECONDS",
         "Timeout lecture backend (s ; inter-chunk en streaming)",
         "Proxy LLM", "int", True, min=10, max=600),
+    # ── Relais d'outils (/tools/v1) — relues PAR REQUÊTE → hot-reload réel ──
+    "DM_TOOLS_ENABLED": _spec(
+        "DM_TOOLS_ENABLED", "Relais d'outils actif (défaut OFF)", "Relais d'outils", "bool", True),
+    "DM_TOOLS_REGISTRY": _spec(
+        "DM_TOOLS_REGISTRY",
+        "Registre des services d'outils (JSON : {services: [{id, protocol, upstream, tools, …}]})",
+        "Relais d'outils", "json", True),
+    "PUBLIC_TOOLS_URL": _spec(
+        "PUBLIC_TOOLS_URL", "URL publique du relais d'outils (défaut : PUBLIC_BASE_URL + /tools/v1)",
+        "Relais d'outils", "str", True),
+    "DM_TOOLS_RATE_PER_MINUTE": _spec(
+        "DM_TOOLS_RATE_PER_MINUTE", "Appels par personne, par service et par minute (0 = sans limite)",
+        "Relais d'outils", "int", True, min=0, max=10000),
+    "DM_TOOLS_DEFAULT_TIMEOUT_SECONDS": _spec(
+        "DM_TOOLS_DEFAULT_TIMEOUT_SECONDS", "Délai amont par défaut (s)",
+        "Relais d'outils", "int", True, min=1, max=180),
+    "DM_TOOLS_MAX_RESPONSE_KB": _spec(
+        "DM_TOOLS_MAX_RESPONSE_KB", "Taille maximale d'une réponse amont (Ko)",
+        "Relais d'outils", "int", True, min=1, max=4096),
     # ── Télémétrie ──
     "DM_TELEMETRY_ENABLED": _spec(
         "DM_TELEMETRY_ENABLED", "Télémétrie active", "Télémétrie", "bool", True,

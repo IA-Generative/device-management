@@ -30,6 +30,18 @@
       {% endfor %}
     </div>
 
+    {# Plugin du catalogue (issue #62) : deux plugins peuvent partager un type. #}
+    <div class="dm-form-row" id="plugin-row">
+      <label class="dm-label" for="plugin-select">Plugin du catalogue</label>
+      <select name="plugin_id" id="plugin-select" class="dm-select" style="max-width:420px;">
+        <option value="" data-type="">Aucun (artefact non rattaché)</option>
+        {% for p in catalog_plugins %}
+        <option value="{{ p.id }}" data-type="{{ p.device_type }}" data-slug="{{ p.slug }}">{{ p.name }} ({{ p.slug }})</option>
+        {% endfor %}
+      </select>
+      <div class="dm-hint" id="plugin-hint"></div>
+    </div>
+
     <div class="dm-form-row">
       <label class="dm-label">Fichier du plugin</label>
       <input type="file" name="binary" required class="dm-input" accept=".oxt,.xpi,.crx,.exe" id="file-input">
@@ -40,6 +52,20 @@
       <label class="dm-label">Version</label>
       <input type="text" name="version" required class="dm-input" placeholder="ex: 2.1.0" id="version-input" style="max-width:200px;">
       <div class="dm-hint" id="version-hint"></div>
+    </div>
+
+    {# Bornes de version du logiciel hôte : un binaire par plage (ex. Thunderbird 31 et 60). #}
+    <div class="dm-form-row">
+      <label class="dm-label">Version du logiciel hôte servie (facultatif)</label>
+      <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+        <span>à partir de</span>
+        <input type="text" name="min_host_version" class="dm-input" placeholder="ex : 60" style="max-width:110px;">
+        <span>jusqu'à (exclue)</span>
+        <input type="text" name="max_host_version" class="dm-input" placeholder="ex : 60" style="max-width:110px;">
+      </div>
+      <div class="dm-hint">Laisser vide pour servir toutes les versions. Pour publier sous un même numéro
+        le paquet Thunderbird 31 (« jusqu'à 60 ») et le paquet Thunderbird 60 (« à partir de 60 ») :
+        deux déploiements, un par binaire. Chaque poste reçoit celui de son logiciel.</div>
     </div>
 
     <div class="dm-form-actions">
@@ -141,9 +167,24 @@
           <select name="rollback_artifact_id" class="dm-select" style="max-width:400px;">
             <option value="">Aucun</option>
             {% for a in artifacts %}
-            <option value="{{ a.id }}">{{ a.device_type }}/{{ a.version }} (ID:{{ a.id }})</option>
+            <option value="{{ a.id }}">{{ a.plugin_slug or a.device_type }}/{{ a.version }}{% if a.host_label %} — {{ a.host_label }}{% endif %} (ID:{{ a.id }})</option>
             {% endfor %}
           </select>
+        </div>
+        <div class="dm-form-row">
+          <label style="display:flex;gap:0.5rem;align-items:flex-start;font-size:0.9rem;">
+            <input type="checkbox" name="confirm_overwrite" value="1">
+            <span>Remplacer le binaire si ce numero de version existe deja avec un binaire different
+            (les postes deja sur ce numero ne recevront pas le nouveau binaire). Sans cette case, l'envoi est refuse.</span>
+          </label>
+        </div>
+        <div class="dm-form-row">
+          <label style="display:flex;gap:0.5rem;align-items:flex-start;font-size:0.9rem;">
+            <input type="checkbox" name="keep_bootstrap" value="1">
+            <span>Servir tel quel un paquet signe dont la liste de DM n'est pas celle de cette instance
+            (ses postes interrogeront un autre DM). Sans cette case, un tel paquet est refuse ; un paquet
+            non signe voit toujours sa liste reecrite.</span>
+          </label>
         </div>
       </div>
     </details>
@@ -249,7 +290,7 @@ document.getElementById('file-input').addEventListener('change', function() {
           checks.push('Version : ' + data.version + ' (depuis le nom de fichier)');
         }
         if (data.device_type) {
-          const typeLabels = {libreoffice:'LibreOffice', matisse:'Thunderbird (Matisse)'};
+          const typeLabels = {libreoffice:'LibreOffice', matisse:'Thunderbird (Matisse)', pablo:'Thunderbird 31 (Pablo)'};
           checks.push('Type detecte : ' + (typeLabels[data.device_type] || data.device_type));
         }
         html += '<div class="dm-flash dm-flash--success" style="margin-bottom:0;">';
@@ -278,6 +319,7 @@ document.getElementById('file-input').addEventListener('change', function() {
           card.querySelector('input[type=radio]').checked = true;
         }
       }
+      filterPlugins(data.slug || '');
     })
     .catch(() => {
       vBox.innerHTML = '<div class="dm-flash dm-flash--warning" style="margin-bottom:0;">Impossible d\'analyser le fichier — verification manuelle requise</div>';
@@ -287,15 +329,41 @@ document.getElementById('file-input').addEventListener('change', function() {
     });
 });
 
+// Plugin du catalogue : seuls ceux du type choisi ; présélection quand il n'y en a
+// qu'un, ou quand le slug déclaré par le paquet correspond (issue #62).
+function filterPlugins(preferredSlug) {
+  const dt = document.querySelector('input[name=device_type]:checked');
+  const type = dt ? dt.value : '';
+  const select = document.getElementById('plugin-select');
+  const hint = document.getElementById('plugin-hint');
+  const matching = [];
+  Array.from(select.options).forEach(opt => {
+    const keep = !opt.dataset.type || opt.dataset.type === type;
+    opt.hidden = !keep;
+    if (keep && opt.value) matching.push(opt);
+  });
+  const current = select.selectedOptions[0];
+  if (current && current.hidden) select.value = '';
+  const preferred = matching.find(o => preferredSlug && o.dataset.slug === preferredSlug);
+  if (preferred) select.value = preferred.value;
+  else if (matching.length === 1) select.value = matching[0].value;
+  hint.textContent = matching.length > 1
+    ? 'Plusieurs plugins de ce type : choisissez celui que ce paquet met a jour.'
+    : (matching.length ? '' : 'Aucun plugin actif de ce type au catalogue.');
+}
+
 // Card selection visual
 document.querySelectorAll('.dm-device-card').forEach(card => {
   card.addEventListener('click', () => {
     document.querySelectorAll('.dm-device-card').forEach(c => c.classList.remove('dm-device-card--selected'));
     card.classList.add('dm-device-card--selected');
+    card.querySelector('input[type=radio]').checked = true;
+    filterPlugins();
   });
 });
 // Init first card
 document.querySelector('.dm-device-card')?.classList.add('dm-device-card--selected');
+filterPlugins();
 </script>
 
 {% elif mode == "tracking" %}

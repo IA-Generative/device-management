@@ -140,6 +140,44 @@
   </div>
 </div>
 
+{# Version generale sans campagne (issue #132) : les plugins qui ne lisent que /config ne la recoivent pas #}
+{% if general_coverage and general_coverage.coverage != 'full' %}
+<div id="general-coverage-warning" role="alert"
+     style="background:#FFF3F3;border:1px solid #CE0500;border-left-width:4px;border-radius:6px;padding:1rem;margin:1rem 0;">
+  {% if general_coverage.coverage == 'none' %}
+  <strong>La version generale {{ general_coverage.version }} n'est portee par aucune campagne active.</strong>
+  {% else %}
+  <strong>La version generale {{ general_coverage.version }} n'est portee que par une campagne ciblee (cohorte).</strong>
+  {% endif %}
+  <p style="margin:0.5rem 0;font-size:0.9rem;">
+    « Generale » ne concerne que les canaux natifs (feed LibreOffice, manifestes navigateur).
+    Les plugins qui lisent <code>/config</code> (Thunderbird, mises a jour pilotees) ne recoivent une version
+    que par une campagne active : {% if general_coverage.coverage == 'none' %}aujourd'hui, aucun poste ne la recevra par cette voie.{% else %}les postes hors cohorte ne la recevront pas par cette voie.{% endif %}
+  </p>
+  {% if general_coverage.can_create %}
+  <form method="post" action="/admin/catalog/{{ plugin.id }}/general-campaign" style="display:inline;">
+    <button class="dm-btn dm-btn--primary dm-btn--sm"
+            onclick="return confirm('Creer une campagne active pour la version {{ general_coverage.version }}, sur tout le parc, sans palier ? Elle remplace la campagne ordinaire active de ce plugin, s il y en a une.')">Creer la campagne par defaut (tout le parc)</button>
+  </form>
+  <span style="font-size:0.85rem;color:#666;margin-left:0.5rem;">ou « + Nouvelle version » puis « Publier et deployer » pour un deploiement progressif ou cible.</span>
+  {% else %}
+  <span style="font-size:0.85rem;">Cette version n'a pas de binaire heberge : creez la campagne depuis « Campagnes ».</span>
+  {% endif %}
+</div>
+{% endif %}
+
+{# Liste de DM du paquet qui vient d'etre envoye (issue #133) : un ecart se dit, il ne passe pas en silence #}
+{% if bootstrap_notice and bootstrap_notice.message %}
+<div id="bootstrap-notice" role="alert"
+     style="background:#FFF8E5;border:1px solid #B34000;border-left-width:4px;border-radius:6px;padding:1rem;margin:1rem 0;">
+  <strong>{% if bootstrap_notice.rewritten %}Liste de DM du paquet reecrite a l'envoi.{% else %}Liste de DM du paquet : a verifier.{% endif %}</strong>
+  <p style="margin:0.5rem 0 0 0;font-size:0.9rem;">{{ bootstrap_notice.message }}</p>
+  {% for note in bootstrap_notice.notes %}
+  <p style="margin:0.35rem 0 0 0;font-size:0.8rem;color:#666;">{{ note }}</p>
+  {% endfor %}
+</div>
+{% endif %}
+
 {# Tabs #}
 <div class="dm-tabs">
   <div class="dm-tabs__list">
@@ -182,10 +220,23 @@
 
       {# Step 1: Upload #}
       <div id="nv-step-1">
+        {# Paquet tire d'une release GitHub (issue #108) : il remplace le fichier a choisir #}
+        <div id="nv-github-banner" class="dm-flash dm-flash--success" style="display:none;margin-bottom:0.75rem;"></div>
         <div class="dm-form-row">
           <label class="dm-label">Fichier du plugin (.oxt, .xpi, .crx)</label>
           <input type="file" name="binary" required class="dm-input" accept=".oxt,.xpi,.crx" id="nv-file-input">
           <div id="nv-file-analysis" style="margin-top:0.75rem;"></div>
+        </div>
+
+        {# Signature d'origine (ADR-0006) : le fichier .sig.json publie a cote du paquet #}
+        <div class="dm-form-row">
+          <label class="dm-label" for="nv-signature-input">Signature d'origine du paquet (.sig.json)</label>
+          <input type="file" class="dm-input" accept=".json,application/json" id="nv-signature-input">
+          <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0 0;">
+            Le fichier publie a cote du paquet sur la release. Il prouve que le paquet sort bien de la
+            chaine de build du plugin. Selon le reglage de cette instance, il est facultatif ou exige.
+          </p>
+          <div id="nv-import-preview" style="margin-top:0.75rem;"></div>
         </div>
 
         <div id="nv-detected-info" style="display:none;background:#fff;border:1px solid #e5e5e5;border-radius:6px;padding:1rem;margin-top:0.75rem;">
@@ -206,6 +257,12 @@
           <button type="button" class="dm-btn dm-btn--primary dm-btn--sm" id="nv-btn-step2" disabled onclick="nvGoStep(2)">Suivant</button>
         </div>
       </div>
+      {# Adaptation de la configuration embarquee (issue #107). Le champ cache porte la
+         valeur envoyee : une case decochee n'envoie rien, donc on ecrit 0 ou 1. #}
+      <input type="hidden" name="adapt_config" id="nv-adapt-config" value="1">
+      {# Exigence de signature d'origine levee pour cet envoi (plugins dont la chaine de build
+         ne signe pas encore). Vaut 1 seulement si l'administrateur a decoche la case. #}
+      <input type="hidden" name="skip_signature" id="nv-skip-signature" value="">
 
       {# Step 2: Details (pre-filled) #}
       <div id="nv-step-2" style="display:none;">
@@ -230,23 +287,27 @@
         </div>
         <div class="dm-grid-2">
           <div class="dm-form-row">
-            <label class="dm-label">Version hote min</label>
+            <label class="dm-label">Version hote min (incluse)</label>
             <input type="text" name="min_host_version" class="dm-input" placeholder="7.4">
           </div>
           <div class="dm-form-row">
-            <label class="dm-label">Version hote max</label>
+            <label class="dm-label">Version hote max (exclue)</label>
             <input type="text" name="max_host_version" class="dm-input" placeholder="">
           </div>
         </div>
+        <div class="dm-hint" style="margin-top:-0.5rem;margin-bottom:1rem;">Le binaire n'est servi qu'aux postes
+          dont le logiciel hôte est dans cette plage. Un même numéro peut porter un binaire par plage
+          (ex. Thunderbird 31 : max 60 ; Thunderbird 60 : min 60) : envoyez-les l'un après l'autre.</div>
 
         {# Branche experimentale (pull opt-in) — renseigner pour un prototype #}
         <div class="dm-form-row">
           <label class="dm-label">Tag experimental (optionnel)</label>
           <input type="text" name="tag" class="dm-input" placeholder="ex: exp-nouveau-resume">
           <p class="dm-help" style="font-size:0.8rem;color:#666;margin:0.25rem 0 0;">
-            Pour une branche martyre/prototype : utilise le bouton
-            « Publier comme experimentale » (Etape 3). La version n'est PAS servie
-            comme stable ; elle est accessible via <code>/catalog/&lt;slug&gt;?exp=&lt;tag&gt;</code>.
+            Pour une version d'essai (prototype) : a l'etape 3, « Publier en version d'essai » la rend
+            telechargeable via <code>/catalog/&lt;slug&gt;?exp=&lt;tag&gt;</code>, sans campagne ;
+            « Experimentation sur une cohorte » la pousse en plus aux postes cibles.
+            Dans les deux cas elle n'est PAS servie comme stable.
           </p>
         </div>
         <div class="dm-form-row">
@@ -278,6 +339,26 @@
           {% endfor %}
         </div>
 
+        {# Type de campagne (issue #132) : tout se choisit ici, sans second ecran #}
+        <div style="margin-bottom:1.25rem;">
+          <h5 style="margin:0 0 0.75rem 0;">Type de campagne</h5>
+          <label style="display:block;margin-bottom:0.5rem;">
+            <input type="radio" name="campaign_kind" value="ordinary" checked onchange="nvToggleKind()">
+            <strong>Mise a jour ordinaire</strong> — proposee aux postes en version anterieure
+            (une pre-version <code>1.2.0-rc.3</code> precede <code>1.2.0</code>). Remplace la campagne ordinaire en cours de ce plugin.
+          </label>
+          <label style="display:block;margin-bottom:0.5rem;">
+            <input type="radio" name="campaign_kind" value="experiment" onchange="nvToggleKind()">
+            <strong>Experimentation sur une cohorte</strong> — cette version exacte est imposee aux postes cibles,
+            meme s'ils sont sur une version plus recente. La campagne ordinaire continue pour les autres ;
+            la version n'apparait pas au catalogue.
+          </label>
+          <div id="nv-kind-hint" style="display:none;margin-left:1.5rem;font-size:0.85rem;color:#666;">
+            Choisissez la cible ci-dessous : une cohorte existante (manuelle, par motif d'adresse ou groupe Keycloak)
+            ou une liste d'adresses. Tout le parc et le pourcentage ne sont pas possibles en experimentation.
+          </div>
+        </div>
+
         {# Strategy options (shown for "choice" and "progressive" environments) #}
         <div id="nv-strategy-panel" style="margin-bottom:1.25rem;">
           <h5 style="margin:0 0 0.75rem 0;">Strategie de deploiement</h5>
@@ -303,8 +384,8 @@
         </div>
 
         {# Target options (collapsible) #}
-        <details style="margin-bottom:1.25rem;">
-          <summary style="cursor:pointer;color:#000091;font-size:0.875rem;">Options de ciblage avancees</summary>
+        <details id="nv-target-details" style="margin-bottom:1.25rem;">
+          <summary style="cursor:pointer;color:#000091;font-size:0.875rem;">Cible : qui recoit cette version</summary>
           <div style="margin-top:0.75rem;">
             <div class="dm-form-row">
               <label style="display:block;margin-bottom:0.5rem;">
@@ -358,8 +439,27 @@
             <input type="checkbox" name="make_general" id="nv-make-general" value="1">
             <span>Definir comme <strong>version generale</strong> : elle sera annoncee a tout le parc par les canaux natifs
             (feed LibreOffice, manifestes Firefox/Chrome). Laisser decoche pour un canary ou une campagne ciblee :
-            publier ne diffuse pas.</span>
+            publier ne diffuse pas.
+            <br><em>Les plugins qui lisent <code>/config</code> (Thunderbird) ne recoivent une version que par une campagne :
+            utilisez « Publier et deployer », sinon la fiche du plugin proposera de creer la campagne.</em></span>
           </label>
+        </div>
+
+        <div class="dm-form-row">
+          <label style="display:flex;gap:0.5rem;align-items:flex-start;font-size:0.9rem;">
+            <input type="checkbox" name="restart_required" id="nv-restart-required" value="1">
+            <span>Demander le <strong>redemarrage du logiciel</strong> apres l'installation. Le plugin le propose a
+            l'utilisateur (« maintenant » ou « plus tard »), il ne force rien. A reserver aux versions qui en ont
+            besoin : une mise a jour installee a chaud garde des restes de l'ancienne version jusqu'au redemarrage.
+            <br><em>Sans effet sur un poste dont la version installee ne connait pas encore cette demande.</em></span>
+          </label>
+        </div>
+
+        {# Ce qui va se passer, avant de valider (issue #132) #}
+        <div id="nv-preview" aria-live="polite"
+             style="border-left:4px solid #ccc;background:#fff;padding:0.75rem 1rem;margin-bottom:1rem;font-size:0.9rem;">
+          <strong id="nv-preview-summary">Ce que fera « Publier et deployer » s'affichera ici.</strong>
+          <ul id="nv-preview-details" style="margin:0.5rem 0 0 1.25rem;padding:0;font-size:0.85rem;color:#444;"></ul>
         </div>
 
         <div id="nv-deploy-error" style="display:none;color:#CE0500;font-size:0.85rem;margin-bottom:0.5rem;"></div>
@@ -367,33 +467,252 @@
         <div class="dm-form-actions">
           <button type="button" class="dm-btn dm-btn--secondary dm-btn--sm" onclick="nvGoStep(2)">Retour</button>
           <button type="button" class="dm-btn dm-btn--secondary dm-btn--sm" onclick="nvSubmit('publish_only')">Publier sans deployer</button>
-          <button type="button" class="dm-btn dm-btn--secondary dm-btn--sm" onclick="nvSubmit('experimental')" title="Version martyre/prototype : publiee en 'experimental', accessible par ?exp=<tag>, sans campagne">Publier comme experimentale</button>
+          <button type="button" class="dm-btn dm-btn--secondary dm-btn--sm" onclick="nvSubmit('experimental')" title="Version d'essai telechargeable par son lien (?exp=<tag>) : aucune campagne, aucun poste mis a jour. Pour pousser une version a une cohorte, choisissez « Experimentation sur une cohorte » puis « Publier et deployer ».">Publier en version d'essai (lien, sans campagne)</button>
           <button type="button" class="dm-btn dm-btn--primary" id="nv-btn-deploy" onclick="nvSubmit('deploy')">
             Publier et deployer
           </button>
         </div>
+        <p style="font-size:0.8rem;color:#666;margin:0.5rem 0 0 0;">
+          « Publier sans deployer » et « version d'essai » ne mettent a jour aucun poste : seule une campagne le fait.
+          « Publier et deployer » cree la campagne active avec les choix ci-dessus.
+        </p>
       </div>
 
       <input type="hidden" name="action" id="nv-action" value="deploy">
     </form>
   </div>
 
+  {# Annoncer la version candidate au catalogue public (bloc « Preversion ») #}
+  <form method="post" action="/admin/catalog/{{ plugin.id }}/candidate-visibility"
+        style="display:flex;gap:0.75rem;align-items:center;flex-wrap:wrap;font-size:0.85rem;margin-bottom:0.75rem;">
+    <input type="hidden" name="show" value="{{ '0' if plugin.show_candidate else '1' }}">
+    <span>
+      Version candidate au catalogue public :
+      <strong>{% if plugin.show_candidate %}annoncee a tous, dans un bloc « Preversion »{% else %}visible par son lien seulement{% endif %}</strong>.
+      Les versions d'essai ne sont jamais listees.
+    </span>
+    <button class="dm-btn dm-btn--secondary dm-btn--sm">{% if plugin.show_candidate %}Ne plus l'annoncer{% else %}L'annoncer a tous{% endif %}</button>
+  </form>
+
+  {# ── Versions disponibles sur GitHub (issue #108) : releve tenu par le worker ── #}
+  {% if github is not none %}
+  {% set gh_state = github.state %}
+  {% set gh_notice = request.query_params.get('github') %}
+  {% set gh_failed = gh_state and gh_state.status == 'error' %}
+  <details id="github-releases" {% if github.new_count or gh_notice %}open{% endif %}
+           style="border:1px solid #e5e5e5;border-radius:8px;padding:0.75rem 1rem;margin-bottom:1rem;">
+    <summary style="cursor:pointer;font-weight:600;">
+      Versions disponibles sur GitHub
+      {% if not github.source %}<span style="font-weight:400;color:#666;">— aucune source declaree</span>
+      {% elif github.new_count %}<span class="dm-badge dm-badge--info">{{ github.new_count }} nouvelle(s)</span>
+      {% elif gh_failed %}<span class="dm-badge dm-badge--warning">releve en echec</span>
+      {% else %}<span style="font-weight:400;color:#666;">— rien de nouveau</span>{% endif %}
+    </summary>
+
+    {% if github.source_error %}
+    <div class="dm-flash dm-flash--error" style="margin:0.75rem 0;">Source GitHub invalide : {{ github.source_error }}</div>
+    {% endif %}
+
+    {% if github.source %}
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;flex-wrap:wrap;margin:0.75rem 0;font-size:0.85rem;">
+      <div>
+        <div>
+          Depot <code>{{ github.source.repository }}</code>{% if github.source.component %}, composant <code>{{ github.source.component }}</code>{% endif %},
+          fichier <code>{{ github.source.asset_pattern }}</code>,
+          canal : {% for c in github.channels if c.id == github.source.channel %}{{ c.label }}{% endfor %}.
+        </div>
+        <div style="color:#666;margin-top:0.25rem;" id="github-last-check">
+          Derniere verification : {{ timeago(gh_state.checked_at) if gh_state and gh_state.checked_at else 'jamais' }}{% if gh_failed and gh_state.succeeded_at %} (dernier releve reussi : {{ timeago(gh_state.succeeded_at) }}){% endif %}.
+          {% if github.poll_interval %}Releve automatique toutes les {{ (github.poll_interval / 60) | round | int }} min.{% else %}Releve automatique desactive sur cette instance.{% endif %}
+          Jeton d'acces : {% if github.token %}fourni a cette instance{% else %}aucun (depot public seulement){% endif %}.
+        </div>
+      </div>
+      <form method="post" action="/admin/catalog/{{ plugin.id }}/github/check">
+        <button type="submit" class="dm-btn dm-btn--secondary dm-btn--sm">Verifier maintenant</button>
+      </form>
+    </div>
+
+    {% if gh_state and gh_state.requested_at %}
+    <div class="dm-flash dm-flash--success" id="github-pending" style="margin-bottom:0.75rem;">
+      Verification demandee : le worker la fait a son prochain reveil (sous 15 secondes). Cette page se recharge d'elle-meme.
+    </div>
+    {% endif %}
+
+    {% if gh_failed %}
+    <div class="dm-flash dm-flash--warning" id="github-error" style="margin-bottom:0.75rem;">
+      <strong>{% if gh_state.error_code in ('network', 'timeout', 'proxy') %}Ce DM n'a pas d'acces a GitHub : l'envoi manuel reste la voie.{% else %}Le releve des releases a echoue : l'envoi manuel reste la voie.{% endif %}</strong>
+      <div>{{ gh_state.message }}</div>
+      <div style="font-size:0.8rem;margin-top:0.25rem;">
+        {{ gh_state.failures }} echec(s) de suite{% if github.poll_interval and gh_state.next_attempt_at %} ; prochain essai automatique vers {{ gh_state.next_attempt_at.strftime('%d/%m %H:%M') }} UTC (les essais s'espacent){% endif %}.
+      </div>
+    </div>
+    {% endif %}
+
+    <div id="gh-import-error" class="dm-flash dm-flash--error" style="display:none;margin-bottom:0.75rem;"></div>
+
+    {% if github.releases %}
+    <div style="overflow-x:auto;">
+    <table>
+      <thead><tr><th>Version</th><th>Nature</th><th>Publiee le</th><th>Etat</th><th>Action</th></tr></thead>
+      <tbody>
+        {% for r in github.releases %}
+        <tr{% if r.state == 'ignored' %} style="color:#666;"{% endif %}>
+          <td>
+            <strong>{{ r.version }}</strong>
+            <div style="font-size:0.75rem;color:#666;">
+              {% if r.release_url %}<a href="{{ r.release_url }}" target="_blank" rel="noopener noreferrer">{{ r.tag }}</a>{% else %}{{ r.tag }}{% endif %}
+              {% if r.asset_name %}· {{ r.asset_name }}{% endif %}
+            </div>
+          </td>
+          <td><span class="dm-nature dm-nature--{{ r.nature }}">{{ r.nature_label }}</span></td>
+          <td>{{ r.published_at.strftime('%d/%m/%Y') if r.published_at else '-' }}</td>
+          <td style="font-size:0.85rem;max-width:32rem;">
+            {% if r.state == 'available' %}<span class="dm-badge dm-badge--info">Disponible</span>
+            {% elif r.state == 'imported' %}<span class="dm-badge dm-badge--success">Importee</span>
+            {% elif r.state == 'refused' %}<span class="dm-badge dm-badge--error">Refusee</span>
+            {% else %}<span class="dm-badge dm-badge--neutral">Ignoree</span>{% endif %}
+            {% if r.reason %}<div style="margin-top:0.25rem;{% if r.state == 'refused' %}color:#CE0500;{% elif r.state == 'available' %}color:#B34000;{% endif %}">{{ r.reason }}</div>{% endif %}
+          </td>
+          <td>
+            {% if r.state in ('available', 'refused') and r.asset_name %}
+            <button type="button" class="dm-btn dm-btn--primary dm-btn--sm" data-tag="{{ r.tag }}"
+                    onclick="nvImportFromGithub(this.dataset.tag, this)"
+                    title="Telecharge le paquet et sa signature, puis ouvre l'assistant « Nouvelle version » pre-rempli. Rien n'est publie ni deploye sans vous.">{% if r.state == 'refused' %}Reessayer{% else %}Importer{% endif %}</button>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% elif gh_state and gh_state.succeeded_at %}
+    <p style="font-size:0.85rem;color:#666;">Aucune release de ce composant sur le depot.</p>
+    {% endif %}
+    {% endif %}
+
+    {# Source : d'ou viennent les paquets de ce plugin. Le jeton ne se saisit pas ici. #}
+    <details id="github-source" {% if not github.source %}open{% endif %} style="margin-top:0.75rem;">
+      <summary style="cursor:pointer;font-size:0.85rem;color:#000091;">{% if github.source %}Modifier la source GitHub{% else %}Declarer une source GitHub{% endif %}</summary>
+      <form method="post" action="/admin/catalog/{{ plugin.id }}/github-source" style="margin-top:0.75rem;">
+        <div class="dm-grid-2">
+          <div class="dm-form-row">
+            <label class="dm-label" for="gh-repository">Depot</label>
+            <input type="text" name="repository" id="gh-repository" class="dm-input" placeholder="IA-Generative/iassistant-matisse"
+                   value="{{ github.source.repository if github.source else '' }}">
+            <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0 0;">Vide = retirer la source.</p>
+          </div>
+          <div class="dm-form-row">
+            <label class="dm-label" for="gh-component">Composant release-please</label>
+            <input type="text" name="component" id="gh-component" class="dm-input" placeholder="IAssistant-tb60"
+                   value="{{ github.source.component if github.source else '' }}">
+            <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0 0;">Tags <code>&lt;composant&gt;-vX.Y.Z</code>. Vide = tags <code>vX.Y.Z</code>.</p>
+          </div>
+          <div class="dm-form-row">
+            <label class="dm-label" for="gh-pattern">Motif du fichier</label>
+            <input type="text" name="asset_pattern" id="gh-pattern" class="dm-input" placeholder="{{ plugin.slug }}-*.xpi"
+                   value="{{ github.source.asset_pattern if github.source else '' }}">
+            <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0 0;">Nom du paquet dans la release, <code>*</code> pour la version. Sa signature <code>&lt;fichier&gt;.sig.json</code> est cherchee a cote.</p>
+          </div>
+          <div class="dm-form-row">
+            <label class="dm-label" for="gh-channel">Canal suivi</label>
+            <select name="channel" id="gh-channel" class="dm-select" style="width:100%;">
+              {% for c in github.channels %}
+              <option value="{{ c.id }}" {% if github.source and github.source.channel == c.id %}selected{% endif %}>{{ c.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+        <p style="font-size:0.8rem;color:#666;margin:0 0 0.5rem 0;">
+          Le jeton d'acces (depot prive) se regle sur le serveur, jamais ici. Aucune version n'est publiee ni deployee
+          automatiquement : « Importer » ouvre l'assistant, et vous decidez de la suite.
+        </p>
+        <button type="submit" class="dm-btn dm-btn--secondary dm-btn--sm">Enregistrer la source</button>
+      </form>
+    </details>
+  </details>
+  {% endif %}
+
   {# Version history table #}
+  <div style="overflow-x:auto;">
   <table>
-    <thead><tr><th>Version</th><th>Statut</th><th>Distribution</th><th>Date</th><th>Installs</th><th>Actions</th></tr></thead>
+    <thead><tr><th>Version</th><th>Nature</th><th>Origine et signature</th><th>Statut</th><th>Qui la recoit</th><th>Date</th><th>Postes</th><th>Actions</th></tr></thead>
     <tbody>
       {% for v in versions %}
       <tr>
         <td>
           <strong>{{ v.version }}</strong>
+          {% if v.unorderable %}
+          <span class="dm-badge dm-badge--warning" style="margin-left:0.35rem;" title="Forme de version non reconnue (attendu 1.2.3 ou 1.2.3-rc.4) : une campagne ordinaire ne la servira a aucun poste, seule une campagne d'experimentation le peut">forme non reconnue</span>
+          {% endif %}
           {% if general_version and general_version.id == v.id %}
           <span class="dm-badge dm-badge--success" style="margin-left:0.35rem;" title="Seule version annoncee a tout le parc par les canaux natifs">generale</span>
           {% endif %}
+          {# Un binaire par plage de versions de l'hote : qui recoit quel paquet #}
+          {% if v.host_binaries %}
+          <ul class="dm-version-host-binaries" style="font-size:0.75rem;color:#444;margin:0.25rem 0 0 0;padding-left:1rem;font-weight:normal;">
+            {% for b in v.host_binaries %}
+            <li><span class="dm-badge dm-badge--neutral">{{ b.host_label }}</span>
+              <code title="Artefact {{ b.artifact_id }}{% if b.platform_variant %}, variante {{ b.platform_variant }}{% endif %}">{{ b.filename }}</code></li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+          {# Liste de DM que porte le paquet (issue #133) : les postes equipes interrogeront ces adresses #}
+          <div class="dm-version-bootstrap" style="font-size:0.75rem;color:#666;margin-top:0.25rem;font-weight:normal;">
+            {% if not v.bootstrap %}
+              {% if v.artifact_id %}DM du paquet : non releve (paquet envoye avant ce controle, fichier absent de ce pod){% endif %}
+            {% elif v.bootstrap.has_list %}
+              DM du paquet : <code>{{ v.bootstrap.served_urls | join(', ') or 'aucune adresse' }}</code>
+              {% if v.bootstrap.rewritten %}
+              <span title="Le paquet envoye nommait : {{ v.bootstrap.package_urls | join(', ') or 'aucune adresse' }}">(reecrite a l'envoi)</span>
+              {% endif %}
+              {% if v.bootstrap.mismatch %}
+              <span class="dm-badge dm-badge--error" style="margin-left:0.25rem;"
+                    title="Les postes qui installent ce paquet interrogeront {{ v.bootstrap.served_urls | join(', ') or 'aucun DM' }}, pas cette instance ({{ v.bootstrap.instance_urls | join(', ') }}). Renvoyez le paquet : sa liste sera reecrite.">n'envoie pas les postes vers ce DM</span>
+              {% endif %}
+              {% if v.bootstrap.signed %}<span title="Paquet signe : jamais reecrit">(signe)</span>{% endif %}
+            {% elif v.bootstrap.status == 'offline' %}
+              DM du paquet : aucun (paquet hors ligne)
+            {% elif v.bootstrap.status == 'unreadable' %}
+              DM du paquet : archive illisible
+            {% else %}
+              DM du paquet : aucune liste reconnue
+            {% endif %}
+          </div>
           {# Le tag distingue deux branches parallèles : sans lui, deux versions
              experimentales sont indiscernables autrement que par leur numero. #}
           {% if v.tag %}
           <span class="dm-badge dm-badge--neutral" style="margin-left:0.35rem;"
                 title="{% if v.hypotheses %}{{ v.hypotheses | join(' · ') }}{% else %}Branche d'experimentation{% endif %}">{{ v.tag }}</span>
+          {% endif %}
+        </td>
+        <td>
+          <span class="dm-nature dm-nature--{{ v.nature }}"
+                title="{% if v.nature == 'general' %}Version X.Y.Z, destinee a tout le parc{% elif v.nature == 'rc' %}Version candidate X.Y.Z-rc.N, a valider sur des pilotes{% elif v.nature == 'dev' %}Version d'essai X.Y.Z-dev.N, issue d'une branche d'essai{% else %}Suffixe hors convention (attendu -rc.N ou -dev.N){% endif %}">{{ v.nature_label }}</span>
+        </td>
+        <td style="font-size:0.8rem;">
+          {% if v.origin.known %}
+            <div>
+              {% if v.origin.status == 'verified' %}<span class="dm-badge dm-badge--success">{{ v.origin.label }}</span>
+              {% elif v.origin.status in ('unsigned', 'unverified') %}<span class="dm-badge dm-badge--warning"{% if v.origin.waived %} title="Importe sans signature d'origine : exigence levee par l'administrateur a l'envoi"{% endif %}>{{ v.origin.label }}{% if v.origin.waived %} (exigence levee){% endif %}</span>
+              {% else %}<span class="dm-badge dm-badge--neutral">{{ v.origin.label }}</span>{% endif %}
+            </div>
+            {% if v.origin.ref %}
+            <div style="margin-top:0.25rem;color:#444;" title="{{ v.origin.repository }}">
+              <code>{{ v.origin.ref }}</code>{% if v.origin.commit %} @ <code>{{ v.origin.commit }}</code>{% endif %}
+              {% if v.origin.ref_confirmed %}<span title="Reference hors de la liste acceptee par cette instance, importee sur confirmation">(sur confirmation)</span>{% endif %}
+            </div>
+            {% endif %}
+            {% if v.origin.github %}
+            <div style="margin-top:0.25rem;color:#444;" title="{{ v.origin.github.repository }} · {{ v.origin.github.asset }}">
+              Tiree de GitHub :
+              {% if v.origin.github.release_url %}<a href="{{ v.origin.github.release_url }}" target="_blank" rel="noopener noreferrer">{{ v.origin.github.tag }}</a>{% else %}<code>{{ v.origin.github.tag }}</code>{% endif %}
+            </div>
+            {% endif %}
+            <div style="margin-top:0.25rem;color:#666;">
+              {% if v.origin.signed %}Signee par ce DM{% else %}Non signee par ce DM{% endif %}
+            </div>
+          {% elif v.artifact_id %}
+            <span style="color:#666;">Non relevee (paquet importe avant ce controle)</span>
           {% endif %}
         </td>
         <td>
@@ -406,10 +725,28 @@
              a affiche une cellule vide pour 'experimental' pendant deux versions. #}
           {% else %}<span class="dm-badge dm-badge--neutral">{{ v.status }}</span>{% endif %}
         </td>
-        <td>{{ v.distribution_mode }}</td>
+        <td style="font-size:0.8rem;">
+          {% for d in v.diffusion %}
+          <div>
+            <a href="/admin/campaigns/{{ d.campaign_id }}">{% if d.is_experiment %}Essai{% else %}Campagne ordinaire{% endif %}</a>{% if d.status == 'paused' %} (en pause){% endif %} :
+            {% if d.cohort_name %}cohorte « {{ d.cohort_name }} »{% else %}tout le parc{% endif %}{% if d.restart_required %}, redemarrage demande{% endif %}
+          </div>
+          {% endfor %}
+          {% if not v.diffusion %}
+            {% if general_version and general_version.id == v.id %}Canaux natifs seulement
+            {% elif v.trial_link %}Lien d'essai seulement
+            {% elif v.status in ('published', 'experimental') %}<span style="color:#666;">Aucune campagne active</span>
+            {% endif %}
+          {% endif %}
+          {% if v.distribution_mode != 'managed' %}<div style="color:#666;">{{ v.distribution_mode }}</div>{% endif %}
+        </td>
         <td>{{ v.published_at.strftime('%d/%m/%Y') if v.published_at else v.created_at.strftime('%d/%m/%Y') }}</td>
         <td>{{ v.install_count or 0 }}</td>
-        <td style="display:flex;gap:0.25rem;">
+        <td style="display:flex;gap:0.25rem;flex-wrap:wrap;">
+          {% if v.status == 'experimental' %}
+          <button type="button" class="dm-btn dm-btn--secondary dm-btn--sm"
+                  onclick="dmToggleInvite({{ v.id }})" aria-expanded="false" aria-controls="invite-{{ v.id }}">Inviter</button>
+          {% endif %}
           {% if v.status == 'published' %}
           <form method="post" action="/admin/catalog/{{ plugin.id }}/versions/{{ v.id }}/status" style="display:inline;">
             <input type="hidden" name="status" value="deprecated">
@@ -431,15 +768,68 @@
           {% endif %}
         </td>
       </tr>
+      {% if v.status == 'experimental' %}
+      {# Inviter quelqu'un a essayer cette version : un lien a envoyer, ou l'ajout a la cohorte de l'essai #}
+      {% set trial = (v.diffusion | selectattr('is_experiment') | selectattr('cohort_id') | selectattr('status', 'equalto', 'active') | list | first) %}
+      <tr id="invite-{{ v.id }}" class="dm-invite-row" {% if request.query_params.get('invited') != (v.id | string) %}hidden{% endif %}>
+        <td colspan="8" style="background:#F5F5FE;padding:1rem;">
+          {% if request.query_params.get('invited') == (v.id | string) %}
+          <div class="dm-flash dm-flash--success" role="status">Personnes ajoutees a la cohorte. Leur plugin passera sur la version {{ v.version }} a son prochain demarrage.</div>
+          {% endif %}
+          <div class="dm-grid-2" style="gap:1.5rem;">
+            <div>
+              <strong>Envoyer un lien</strong>
+              <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0.5rem 0;">La personne ouvre la page de l'essai et installe elle-meme. Convient pour un avis ponctuel, ou pour quelqu'un qui n'a pas encore le plugin.</p>
+              {% if v.trial_link %}
+              <div style="display:flex;gap:0.5rem;align-items:center;">
+                <input type="text" readonly class="dm-input" id="invite-link-{{ v.id }}" value="{{ v.trial_link }}" style="font-family:monospace;font-size:0.8rem;">
+                <button type="button" class="dm-btn dm-btn--secondary dm-btn--sm" onclick="dmCopy('invite-link-{{ v.id }}', this)">Copier</button>
+              </div>
+              <textarea readonly class="dm-input" id="invite-msg-{{ v.id }}" rows="5" style="font-size:0.8rem;margin-top:0.5rem;">Bonjour,
+
+Peux-tu essayer la version d'essai {{ v.version }} de {{ plugin.name }} ?{% if v.hypotheses %}
+Ce que nous cherchons a savoir :{% for q in v.hypotheses %}
+- {{ q }}{% endfor %}{% endif %}
+
+Le lien : {{ v.trial_link }}
+
+Tu recevras ensuite la version generale a sa sortie, sans rien faire.</textarea>
+              <button type="button" class="dm-btn dm-btn--secondary dm-btn--sm" style="margin-top:0.5rem;" onclick="dmCopy('invite-msg-{{ v.id }}', this)">Copier le message</button>
+              {% else %}
+              <p style="font-size:0.85rem;">Cette version n'a pas d'etiquette d'essai : elle n'a pas de lien reserve. Renvoyez-la avec un « tag experimental ».</p>
+              {% endif %}
+            </div>
+            <div>
+              <strong>Ajouter a la cohorte de l'essai</strong>
+              <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0.5rem 0;">Le plugin de la personne passe sur cette version a son prochain demarrage, sans rien installer. Convient pour un essai suivi.</p>
+              {% if trial and trial.cohort_type == 'manual' %}
+              <form method="post" action="/admin/catalog/{{ plugin.id }}/versions/{{ v.id }}/invite">
+                <label class="dm-label" for="invite-emails-{{ v.id }}">Adresses, une par ligne ou separees par des virgules</label>
+                <textarea name="emails" id="invite-emails-{{ v.id }}" class="dm-input" rows="3" required placeholder="prenom.nom@exemple.fr"></textarea>
+                <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0.5rem 0;">Cohorte « {{ trial.cohort_name }} ». Une personne ne doit appartenir qu'a un seul essai de ce plugin a la fois.</p>
+                <button class="dm-btn dm-btn--primary dm-btn--sm">Ajouter a la cohorte</button>
+              </form>
+              {% elif trial %}
+              <p style="font-size:0.85rem;">La cohorte « {{ trial.cohort_name }} » de cet essai n'est pas une liste de personnes (type {{ trial.cohort_type }}) : on n'y ajoute personne nommement. Envoyez le lien, ou changez la regle de la cohorte.</p>
+              {% else %}
+              <p style="font-size:0.85rem;">Aucune campagne d'essai active sur une cohorte pour cette version.
+                <a href="/admin/campaigns/new">Creer la campagne</a>, puis revenez ici.</p>
+              {% endif %}
+            </div>
+          </div>
+        </td>
+      </tr>
+      {% endif %}
       {% if v.release_notes %}
-      <tr><td colspan="6" style="background:#f9f9f9;font-size:0.85rem;color:#555;padding:0.5rem 0.75rem;white-space:pre-line;">{{ v.release_notes }}</td></tr>
+      <tr><td colspan="8" style="background:#f9f9f9;font-size:0.85rem;color:#555;padding:0.5rem 0.75rem;white-space:pre-line;">{{ v.release_notes }}</td></tr>
       {% endif %}
       {% endfor %}
       {% if not versions %}
-      <tr><td colspan="6" style="color:#666;text-align:center;">Aucune version. Uploadez la premiere ci-dessus.</td></tr>
+      <tr><td colspan="8" style="color:#666;text-align:center;">Aucune version. Uploadez la premiere ci-dessus.</td></tr>
       {% endif %}
     </tbody>
   </table>
+  </div>
 </div>
 
 {# Tab: Deployments #}
@@ -456,7 +846,7 @@
   </div>
   {% if deployments %}
   <table>
-    <thead><tr><th>Nom</th><th>Version</th><th>Env</th><th>Statut</th><th>Progression</th><th>Date</th><th>Actions</th></tr></thead>
+    <thead><tr><th>Nom</th><th>Version</th><th>Env</th><th>Statut</th><th title="Postes a qui la campagne servirait une mise a jour aujourd'hui / installations actives du plugin">Eligibles</th><th>Progression</th><th>Date</th><th>Actions</th></tr></thead>
     <tbody>
       {% for d in deployments %}
       <tr>
@@ -469,6 +859,15 @@
           {% elif d.status == 'completed' %}<span class="dm-badge dm-badge--neutral">Termine</span>
           {% elif d.status == 'rolled_back' %}<span class="dm-badge dm-badge--error">Annule</span>
           {% else %}<span class="dm-badge dm-badge--neutral">{{ d.status }}</span>{% endif %}
+        </td>
+        <td>
+          {% if d.reach %}
+          <a href="/admin/campaigns/{{ d.id }}" title="{{ d.reach.zero_reason or 'Detail des postes non servis' }}"
+             {% if d.reach.eligible == 0 %}style="color:#CE0500;font-weight:bold;"{% endif %}>{{ d.reach.eligible }}/{{ d.reach.installed }}</a>
+          {% if d.reach.eligible == 0 and d.status == 'active' %}
+          <div style="color:#CE0500;font-size:0.75rem;max-width:260px;">Ne sert personne. {{ d.reach.zero_reason }}</div>
+          {% endif %}
+          {% else %}-{% endif %}
         </td>
         <td>
           {% if d.progress_pct is defined %}
@@ -508,6 +907,30 @@
 {# ── Versions tab JavaScript ── #}
 <script>
 const PLUGIN_NAME = {{ plugin.name|tojson }};
+const PLUGIN_ID = {{ plugin.id|tojson }};
+
+function dmEsc(text) {
+  return String(text == null ? '' : text).replace(/[&<>"']/g,
+    c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+function dmToggleInvite(id) {
+  const row = document.getElementById('invite-' + id);
+  if (!row) return;
+  row.hidden = !row.hidden;
+  const btn = document.querySelector('[aria-controls="invite-' + id + '"]');
+  if (btn) btn.setAttribute('aria-expanded', String(!row.hidden));
+}
+function dmCopy(id, btn) {
+  const field = document.getElementById(id);
+  if (!field) return;
+  const done = () => { const old = btn.textContent; btn.textContent = 'Copie'; setTimeout(() => { btn.textContent = old; }, 1500); };
+  const fallback = () => { field.focus(); field.select(); try { document.execCommand('copy'); done(); } catch (e) {} };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(field.value).then(done, fallback);
+  } else {
+    fallback();
+  }
+}
 
 function nvGoStep(n) {
   for (let i = 1; i <= 3; i++) {
@@ -517,30 +940,164 @@ function nvGoStep(n) {
     if (i < n) si.classList.add('dm-step--done');
     if (i === n) si.classList.add('dm-step--active');
   }
-  if (n === 3) nvUpdateEnvUI();
+  if (n === 3) { nvUpdateEnvUI(); nvPreview(); }
 }
 
 function resetNvForm() {
+  document.getElementById('nv-import-preview').innerHTML = '';
+  nvDropGithub();
+  nvRefusal = null; nvConfirmRef = false; nvConfirmPrerelease = false;
+  document.getElementById('nv-skip-signature').value = '';
   document.getElementById('nv-file-analysis').innerHTML = '';
   document.getElementById('nv-detected-info').style.display = 'none';
   document.getElementById('nv-btn-step2').disabled = true;
   nvGoStep(1);
 }
 
-// File upload analysis
+// Apercu de l'import (ADR-0006, issues #106 et #107) : nature, origine, configuration.
+let nvRefusal = null;
+function nvRenderImportPreview(data) {
+  const box = document.getElementById('nv-import-preview');
+  const pkg = data.package, cfg = data.config;
+  const lines = [];
+  nvRefusal = null;
+  if (pkg) {
+    if (pkg.nature_label) lines.push('<div>Nature : <strong>' + dmEsc(pkg.nature_label) + '</strong></div>');
+    const b = pkg.build;
+    if (b && b.status === 'verified') {
+      lines.push('<div>&#10003; Origine verifiee : <code>' + dmEsc(String(b.ref || '?').replace(/^refs\/(heads|tags)\//, '')) + '</code>' +
+        (b.commit ? ' @ <code>' + dmEsc(String(b.commit).slice(0, 7)) + '</code>' : '') +
+        (b.repository ? ' (' + dmEsc(b.repository) + ')' : '') + '</div>');
+    } else if (b && b.status === 'unsigned') {
+      lines.push('<div style="color:#B34000;">&#9888; Aucune signature d\'origine jointe : rien ne prouve d\'ou vient ce paquet.</div>');
+    } else if (b && b.status === 'unverified') {
+      lines.push('<div style="color:#B34000;">&#9888; ' + dmEsc(b.message || 'Signature d\'origine non verifiable.') + '</div>');
+    }
+    (pkg.notes || []).forEach(n => lines.push('<div style="color:#B34000;">&#9888; ' + dmEsc(n) + '</div>'));
+    if (pkg.refusal && pkg.refusal.waivable) {
+      // Plugin dont la chaine de build ne signe pas encore : l'exigence se leve en
+      // decochant la case, puis en validant. Cochee par defaut : sans geste, refus.
+      nvRefusal = pkg.refusal;
+      lines.push('<div style="margin-top:0.5rem;border:1px solid #B34000;border-radius:6px;padding:0.75rem;background:#FFF8E5;">' +
+        '<div style="color:#B34000;font-weight:600;">&#9888; Aucune signature d\'origine n\'accompagne ce paquet.</div>' +
+        '<label style="display:flex;gap:0.5rem;align-items:flex-start;margin-top:0.5rem;">' +
+        '<input type="checkbox" id="nv-require-signature" checked onchange="nvToggleRequireSignature(this)">' +
+        '<span><strong>Exiger la signature d\'origine.</strong> La chaine de build de ce plugin ne signe pas encore ses paquets. ' +
+        'Decochez pour importer celui-ci sans preuve de son origine : ce choix est trace au journal d\'audit.</span></label></div>');
+    } else if (pkg.refusal) {
+      nvRefusal = pkg.refusal;
+      lines.push('<div style="color:#CE0500;font-weight:600;">&#10007; ' + dmEsc(pkg.refusal.message) + '</div>');
+    }
+  }
+  if (cfg && cfg.replaced && cfg.replaced.length) {
+    lines.push('<div style="margin-top:0.5rem;"><label style="display:flex;gap:0.5rem;align-items:flex-start;">' +
+      '<input type="checkbox" id="nv-adapt-checkbox" checked onchange="document.getElementById(\'nv-adapt-config\').value = this.checked ? \'1\' : \'0\'">' +
+      '<span><strong>Adapter la configuration a cet environnement.</strong> Les ' + cfg.replaced.length +
+      ' valeur(s) suivantes du paquet seront remplacees par celles de cette instance :</span></label>' +
+      '<ul style="margin:0.25rem 0 0 1.75rem;font-size:0.8rem;">' +
+      cfg.replaced.map(e => '<li><code>' + dmEsc(e.profile + '.' + e.key) + '</code> : ' + dmEsc(e.package_value) + '</li>').join('') +
+      '</ul></div>');
+  }
+  if (cfg && cfg.kept_unknown && cfg.kept_unknown.length) {
+    lines.push('<div style="color:#B34000;margin-top:0.25rem;">&#9888; Valeurs du paquet gardees, faute de valeur cote instance : ' +
+      cfg.kept_unknown.map(e => '<code>' + dmEsc(e.profile + '.' + e.key) + '</code>').join(', ') + '</div>');
+  }
+  document.getElementById('nv-adapt-config').value = '1';
+  document.getElementById('nv-skip-signature').value = '';
+  box.innerHTML = lines.length
+    ? '<div style="background:#fff;border:1px solid #e5e5e5;border-radius:6px;padding:0.75rem;font-size:0.85rem;">' + lines.join('') + '</div>'
+    : '';
+}
+// Paquet tire d'une release GitHub (issue #108) : {upload_id, filename, version, tag,
+// signature, release_notes, refusal}, ou null. Il tient lieu de fichier choisi : meme
+// apercu, meme envoi, le paquet etant deja depose cote serveur.
+let nvGithub = null;
+function nvDropGithub() {
+  nvGithub = null;
+  const banner = document.getElementById('nv-github-banner');
+  banner.style.display = 'none';
+  banner.innerHTML = '';
+}
+async function nvImportFromGithub(tag, btn) {
+  const err = document.getElementById('gh-import-error');
+  const label = btn.textContent;
+  err.style.display = 'none';
+  btn.disabled = true;
+  btn.textContent = 'Telechargement...';
+  try {
+    const resp = await fetch('/admin/catalog/' + PLUGIN_ID + '/github/import', {
+      method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+      body: JSON.stringify({tag: tag}),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const d = data.detail;
+      throw new Error((d && d.message) || (typeof d === 'string' && d) || ('Erreur ' + resp.status));
+    }
+    // L'assistant s'ouvre pre-rempli ; un fichier deja choisi a la main est oublie.
+    document.getElementById('new-version-form').style.display = 'block';
+    document.getElementById('nv-file-input').value = '';
+    document.getElementById('nv-signature-input').value = '';
+    resetNvForm();
+    nvGithub = data;
+    const banner = document.getElementById('nv-github-banner');
+    banner.innerHTML = 'Paquet tire de GitHub : <strong>' + dmEsc(data.filename) + '</strong> (release <code>' + dmEsc(data.tag) + '</code>)' +
+      (data.signature ? ', avec sa signature d\'origine.' : ', sans signature d\'origine.') +
+      ' Choisir un fichier ci-dessous l\'abandonne.';
+    banner.style.display = 'block';
+    document.getElementById('nv-version-input').value = data.version || '';
+    const rn = document.querySelector('textarea[name="release_notes"]');
+    if (rn) rn.value = data.release_notes || '';
+    nvAnalyze();
+    document.getElementById('new-version-form').scrollIntoView({behavior: 'smooth', block: 'start'});
+  } catch (e) {
+    err.textContent = 'Import impossible : ' + e.message + ' L\'envoi manuel du fichier reste possible.';
+    err.style.display = 'block';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+function nvToggleRequireSignature(box) {
+  // Case decochee = exigence levee pour cet envoi : « Suivant » se debloque.
+  document.getElementById('nv-skip-signature').value = box.checked ? '' : '1';
+  document.getElementById('nv-btn-step2').disabled = box.checked;
+}
+document.getElementById('nv-signature-input').addEventListener('change', function() {
+  // Rejouer l'analyse avec la signature : le controle d'origine en depend.
+  if (document.getElementById('nv-file-input').files[0] || nvGithub) nvAnalyze();
+});
+
+// Un fichier choisi a la main remplace le paquet tire de GitHub.
 document.getElementById('nv-file-input').addEventListener('change', function() {
-  const file = this.files[0];
+  if (this.files[0]) nvDropGithub();
+  nvAnalyze();
+});
+
+// Analyse du paquet : le fichier choisi, ou le paquet tire de GitHub (deja sur le serveur).
+function nvAnalyze() {
+  const file = document.getElementById('nv-file-input').files[0];
+  const github = file ? null : nvGithub;
   const box = document.getElementById('nv-file-analysis');
   const info = document.getElementById('nv-detected-info');
   const btn = document.getElementById('nv-btn-step2');
 
-  if (!file) { box.innerHTML = ''; info.style.display = 'none'; btn.disabled = true; return; }
+  if (!file && !github) { box.innerHTML = ''; info.style.display = 'none'; btn.disabled = true; return; }
 
   box.innerHTML = '<div style="display:flex;align-items:center;gap:0.5rem;color:#666;"><span class="dm-spinner" style="width:16px;height:16px;border-width:2px;"></span>Analyse du fichier...</div>';
   btn.disabled = true;
 
   const fd = new FormData();
-  fd.append('binary', file);
+  if (file) fd.append('binary', file); else fd.append('upload_id', github.upload_id);
+  fd.append('plugin_id', PLUGIN_ID);
+  const sigFile = document.getElementById('nv-signature-input').files[0];
+  if (sigFile) fd.append('signature', sigFile);
+  else if (github && github.signature) {
+    fd.append('signature', new Blob([github.signature], {type: 'application/json'}), github.filename + '.sig.json');
+  }
+  document.getElementById('nv-import-preview').innerHTML = '';
   fetch('/admin/api/deploy/extract-version', {method: 'POST', body: fd, credentials: 'same-origin'})
     .then(r => r.json())
     .then(data => {
@@ -557,7 +1114,7 @@ document.getElementById('nv-file-input').addEventListener('change', function() {
       ];
       if (data.version) checks.push('Version : ' + data.version + ' (' + data.source + ')');
       if (data.device_type) {
-        const labels = {libreoffice:'LibreOffice', matisse:'Thunderbird (Matisse)', firefox:'Firefox', chrome:'Chrome'};
+        const labels = {libreoffice:'LibreOffice', matisse:'Thunderbird (Matisse)', pablo:'Thunderbird 31 (Pablo)', firefox:'Firefox', chrome:'Chrome'};
         checks.push('Type : ' + (labels[data.device_type] || data.device_type));
       }
       box.innerHTML = '<div class="dm-flash dm-flash--success" style="margin-bottom:0;">' +
@@ -575,17 +1132,52 @@ document.getElementById('nv-file-input').addEventListener('change', function() {
         if (rn) rn.value = data.release_notes;
       }
       if (data.device_type) {
-        const labels = {libreoffice:'LibreOffice', matisse:'Thunderbird', firefox:'Firefox', chrome:'Chrome'};
+        const labels = {libreoffice:'LibreOffice', matisse:'Thunderbird', pablo:'Thunderbird 31', firefox:'Firefox', chrome:'Chrome'};
         document.getElementById('nv-detected-type').textContent = labels[data.device_type] || data.device_type;
       }
       info.style.display = 'block';
-      btn.disabled = false;
+      nvRenderImportPreview(data);
+      if (github) {
+        // La release fait foi pour le numero : un paquet qui en annonce un autre est refuse.
+        if (github.version) {
+          document.getElementById('nv-version-input').value = github.version;
+          document.getElementById('nv-detected-version').textContent = github.version;
+        }
+        if (!data.release_notes && github.release_notes) {
+          const rn = document.querySelector('textarea[name="release_notes"]');
+          if (rn) rn.value = github.release_notes;
+        }
+        if (github.refusal && !nvRefusal) {
+          nvRefusal = github.refusal;
+          document.getElementById('nv-import-preview').insertAdjacentHTML('beforeend',
+            '<div style="color:#CE0500;font-weight:600;margin-top:0.5rem;">&#10007; ' + dmEsc(github.refusal.message) + '</div>');
+        }
+      }
+      // Un refus sans appel (signature absente ou invalide, version discordante) arrete ici.
+      // Un refus levable (signature non exigee pour ce plugin) attend que la case soit decochee.
+      btn.disabled = !!(nvRefusal && !nvRefusal.confirmable);
     })
     .catch(() => {
       box.innerHTML = '<div class="dm-flash dm-flash--warning" style="margin-bottom:0;">Analyse impossible — saisie manuelle</div>';
       btn.disabled = false;
     });
-});
+}
+
+// Verification GitHub demandee : la page se recharge seule quelques fois, le temps
+// que le worker releve — sauf si l'assistant est ouvert (une saisie serait perdue).
+(function() {
+  if (!document.getElementById('github-pending')) return;
+  const url = new URL(window.location.href);
+  const tries = parseInt(url.searchParams.get('gh_wait') || '0', 10) || 0;
+  if (tries >= 5) return;
+  url.searchParams.set('gh_wait', String(tries + 1));
+  url.searchParams.set('tab', 'versions');
+  url.searchParams.set('github', 'asked');
+  setTimeout(function() {
+    if (document.getElementById('new-version-form').style.display === 'block') return;
+    window.location.replace(url.toString());
+  }, 6000);
+})();
 
 // Environment card selection
 document.getElementById('nv-env-cards').addEventListener('click', function(e) {
@@ -638,6 +1230,86 @@ function nvToggleTarget() {
   }
 }
 
+function nvToggleKind() {
+  const exp = document.querySelector('input[name=campaign_kind]:checked')?.value === 'experiment';
+  document.getElementById('nv-kind-hint').style.display = exp ? 'block' : 'none';
+  const all = document.querySelector('input[name=target_mode][value=all]');
+  const pct = document.querySelector('input[name=target_mode][value=percent]');
+  all.disabled = exp;
+  pct.disabled = exp;
+  if (exp) {
+    document.getElementById('nv-target-details').open = true;
+    if (all.checked || pct.checked) {
+      document.querySelector('input[name=target_mode][value=existing]').checked = true;
+      nvToggleTarget();
+    }
+  }
+}
+
+// Ce que ferait « Publier et deployer » avec les choix en cours — lecture seule cote serveur.
+let nvPreviewSeq = 0;
+async function nvPreview() {
+  const form = document.getElementById('nv-form');
+  const box = document.getElementById('nv-preview');
+  const summary = document.getElementById('nv-preview-summary');
+  const details = document.getElementById('nv-preview-details');
+  const payload = {};
+  for (const [key, value] of new FormData(form).entries()) {
+    if (key !== 'binary') payload[key] = value;
+  }
+  const seq = ++nvPreviewSeq;
+  let data;
+  try {
+    const resp = await fetch('/admin/catalog/' + {{ plugin.id }} + '/deploy-preview', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+      credentials: 'same-origin',
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    data = await resp.json();
+  } catch (err) {
+    data = null;
+  }
+  if (seq !== nvPreviewSeq) return data;   // une saisie plus recente a relance le calcul
+  details.textContent = '';
+  if (!data) {
+    box.style.borderLeftColor = '#ccc';
+    summary.textContent = 'Apercu indisponible : le deploiement reste possible.';
+    return null;
+  }
+  const addLine = (text) => {
+    const li = document.createElement('li');
+    li.textContent = text;
+    details.appendChild(li);
+  };
+  if (!data.ok) {
+    box.style.borderLeftColor = '#CE0500';
+    summary.textContent = 'Deploiement impossible avec ces choix : ' + data.error;
+    return data;
+  }
+  box.style.borderLeftColor = data.eligible > 0 ? '#18753C' : '#CE0500';
+  summary.textContent = data.summary;
+  if (data.eligible > 0) {
+    for (const [reason, count] of Object.entries(data.reasons || {})) {
+      addLine(count + ' poste(s) non servi(s) : ' + data.reason_labels[reason]);
+    }
+  }
+  if ((data.supersedes || []).length) {
+    addLine('Remplace la campagne ordinaire en cours (version ' + data.supersedes.join(', ') + ').');
+  }
+  (data.notes || []).forEach(addLine);
+  return data;
+}
+
+let nvPreviewTimer = null;
+function nvSchedulePreview() {
+  clearTimeout(nvPreviewTimer);
+  nvPreviewTimer = setTimeout(nvPreview, 300);
+}
+document.getElementById('nv-step-3').addEventListener('input', nvSchedulePreview);
+document.getElementById('nv-step-3').addEventListener('change', nvSchedulePreview);
+
 function nvUpdateEstimate() {
   const h = parseInt(document.getElementById('nv-stage-hours').value) || 24;
   const totalH = h * 3;
@@ -676,6 +1348,10 @@ async function nvUploadFileChunked(file) {
   return uploadId;
 }
 
+let nvConfirmOverwrite = false;
+let nvKeepBootstrap = false;
+let nvConfirmRef = false;
+let nvConfirmPrerelease = false;
 async function nvSubmit(action) {
   const errBox = document.getElementById('nv-deploy-error');
   errBox.style.display = 'none';
@@ -689,13 +1365,29 @@ async function nvSubmit(action) {
     return;
   }
 
-  // Validate file
+  // Validate file (ou paquet tire de GitHub, deja depose cote serveur)
   const file = document.getElementById('nv-file-input').files[0];
-  if (!file) {
+  const github = file ? null : nvGithub;
+  if (!file && !github) {
     errBox.textContent = 'Le fichier du plugin est requis.';
     errBox.style.display = 'block';
     nvGoStep(1);
     return;
+  }
+
+  // Avant de creer la campagne : ce que le serveur ferait de ces choix (issue #132).
+  // Refus (cible incomplete, forme de version) : on s'arrete. Aucun poste : on demande.
+  if (action === 'deploy') {
+    const preview = await nvPreview();
+    if (preview && !preview.ok) {
+      errBox.textContent = preview.error;
+      errBox.style.display = 'block';
+      return;
+    }
+    if (preview && preview.ok && preview.eligible === 0 &&
+        !confirm(preview.summary + '\n\nCreer quand meme la campagne ?')) {
+      return;
+    }
   }
 
   // Validate prod confirmation
@@ -720,8 +1412,8 @@ async function nvSubmit(action) {
     'Upload du fichier...';
 
   try {
-    // 1. Upload file in chunks (WAF bypass)
-    const uploadId = await nvUploadFileChunked(file);
+    // 1. Upload file in chunks (WAF bypass) — rien a envoyer pour un paquet tire de GitHub
+    const uploadId = github ? github.upload_id : await nvUploadFileChunked(file);
 
     // 2. Collect form fields as JSON payload
     const form = document.getElementById('nv-form');
@@ -733,6 +1425,14 @@ async function nvSubmit(action) {
     }
     payload.action = action;
     payload.upload_id = uploadId;
+    if (nvConfirmOverwrite) payload.confirm_overwrite = true;
+    if (nvKeepBootstrap) payload.keep_bootstrap = true;
+    if (nvConfirmRef) payload.confirm_ref = true;
+    if (nvConfirmPrerelease) payload.confirm_prerelease = true;
+    // Signature d'origine (ADR-0006) : le contenu du .sig.json, joint au corps JSON.
+    const sigFile = document.getElementById('nv-signature-input').files[0];
+    if (sigFile) payload.signature = await sigFile.text();
+    else if (github && github.signature) payload.signature = github.signature;
 
     document.getElementById('nv-btn-deploy').innerHTML =
       '<span class="dm-spinner" style="width:14px;height:14px;border-width:2px;vertical-align:middle;margin-right:0.5rem;"></span>' +
@@ -744,17 +1444,62 @@ async function nvSubmit(action) {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload),
       credentials: 'same-origin',
-      redirect: 'manual',
+      redirect: 'follow',
     });
 
-    if (resp.type === 'opaqueredirect' || resp.status === 303 || resp.status === 302) {
-      window.location.href = resp.headers.get('Location') || window.location.href;
+    // Redirection suivie : resp.url est la page d'arrivee (onglet, bandeau de retour).
+    // En 'manual' elle etait opaque et la page se rechargeait sur place.
+    if (resp.redirected) {
+      window.location.href = resp.url;
     } else if (resp.ok) {
       window.location.reload();
     } else {
       const t = await resp.text();
       let msg = 'Erreur ' + resp.status;
       try { msg = JSON.parse(t).detail || msg; } catch {}
+      // Paquet signe dont la liste de DM n'est pas celle de l'instance (issue #133) :
+      // il ne peut pas etre reecrit ; le servir tel quel demande une confirmation.
+      if (resp.status === 409 && msg && msg.code === 'bootstrap_signed') {
+        if (!nvKeepBootstrap && confirm(msg.message + '\n\nServir ce paquet tel quel ?')) {
+          nvKeepBootstrap = true;
+          return nvSubmit(action);
+        }
+        msg = msg.message;
+      }
+      // Paquet construit depuis une reference hors de la liste acceptee (ADR-0006) :
+      // l'importer demande une confirmation, tracee au journal d'audit.
+      else if (resp.status === 409 && msg && msg.code === 'ref_not_allowed') {
+        if (!nvConfirmRef && confirm(msg.message)) {
+          nvConfirmRef = true;
+          return nvSubmit(action);
+        }
+        msg = msg.message;
+      }
+      // Pre-version en campagne ordinaire sur une production (issue #106).
+      else if (resp.status === 409 && msg && msg.code === 'prerelease_ordinary') {
+        if (!nvConfirmPrerelease && confirm(msg.message)) {
+          nvConfirmPrerelease = true;
+          return nvSubmit(action);
+        }
+        msg = msg.message;
+      }
+      // Refus sans appel de l'import (signature, version discordante, configuration de signature).
+      else if (resp.status === 422 && msg && msg.message) {
+        msg = msg.message;
+      }
+      // Signature non exigee pour ce plugin, mais la case n'a pas ete decochee.
+      else if (resp.status === 409 && msg && msg.code === 'signature_waivable') {
+        msg = msg.message;
+      }
+      // Numero deja publie par un autre plugin de meme type (issue #62) : pas de remplacement.
+      else if (resp.status === 409 && msg && msg.code === 'version_taken') {
+        msg = msg.message;
+      }
+      // Meme numero de version, binaire different : confirmation explicite (issue #132).
+      else if (resp.status === 409 && !nvConfirmOverwrite && confirm(msg + '\n\nRemplacer le binaire de cette version ?')) {
+        nvConfirmOverwrite = true;
+        return nvSubmit(action);
+      }
       errBox.textContent = msg;
       errBox.style.display = 'block';
       document.querySelectorAll('#nv-btn-deploy, [onclick*="nvSubmit"]').forEach(b => b.disabled = false);
