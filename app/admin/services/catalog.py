@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from ...services import host_bounds
+
 # ─── Plugins ──────────────────────────────────────────────────────────
 
 def list_plugins(cur, *, status: str = None, device_type: str = None,
@@ -236,6 +238,40 @@ def get_version_artifacts(cur, plugin_version_id: int) -> list[dict]:
     """, (plugin_version_id,))
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+
+
+def list_version_binaries(cur, version_ids) -> dict[int, list[dict]]:
+    """Binaires de chaque version : l'artefact principal et les variantes liées.
+
+    Une version peut porter un binaire par plage de versions de l'hôte (le paquet
+    Thunderbird 31 et le paquet Thunderbird 60 d'un même numéro) : la fiche les
+    liste avec leurs bornes. Clé : id de version ; valeurs : artifact_id,
+    platform_variant, min_host_version, max_host_version, filename.
+    """
+    ids = [int(v) for v in version_ids or []]
+    if not ids:
+        return {}
+    cur.execute("""
+        SELECT pv.id, a.id, COALESCE(a.platform_variant, ''), a.min_host_version,
+               a.max_host_version, a.s3_path
+        FROM plugin_versions pv JOIN artifacts a ON a.id = pv.artifact_id
+        WHERE pv.id = ANY(%s)
+        UNION
+        SELECT pva.plugin_version_id, a.id, COALESCE(a.platform_variant, ''), a.min_host_version,
+               a.max_host_version, a.s3_path
+        FROM plugin_version_artifacts pva JOIN artifacts a ON a.id = pva.artifact_id
+        WHERE pva.plugin_version_id = ANY(%s)
+    """, (ids, ids))
+    out: dict[int, list[dict]] = {}
+    for vid, aid, variant, low, high, path in cur.fetchall():
+        out.setdefault(vid, []).append({
+            "artifact_id": aid, "platform_variant": variant,
+            "min_host_version": low, "max_host_version": high,
+            "filename": (path or "").rsplit("/", 1)[-1],
+        })
+    for binaries in out.values():
+        binaries.sort(key=lambda b: (host_bounds.sort_key(b["min_host_version"]), b["artifact_id"]))
+    return out
 
 
 VERSION_STATUSES = ("draft", "published", "deprecated", "yanked", "experimental")

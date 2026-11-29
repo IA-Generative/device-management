@@ -433,3 +433,36 @@ def test_e2e_catalog_upload_publishes_each_range_and_deploys_both(site):
     assert rows == [("hote-0-60", None, "60", "active"), ("hote-60-x", "60", None, "active")]
     assert site.update_for(_TB31)["artifact_url"].endswith("-hote-0-60.xpi")
     assert site.update_for(_TB60)["artifact_url"].endswith("-hote-60-x.xpi")
+
+
+def test_e2e_plugin_page_lists_each_binary_with_its_range(site):
+    """Fiche admin, onglet Versions : chaque binaire d'un numéro avec sa plage d'hôte.
+
+    Sans cette liste, rien sur la fiche ne dit qu'un numéro sert Thunderbird 31 et
+    Thunderbird 60 par deux paquets distincts.
+    """
+    _admin_session(site)
+    plugin_id = site.sql("SELECT id FROM plugins WHERE slug = %s", (_SLUG,))[0][0]
+    for marker, bounds in (("tb31", {"max_host_version": "32"}),
+                           ("tb60", {"min_host_version": "60", "max_host_version": "61"})):
+        res = site.http.post(
+            f"/admin/catalog/{plugin_id}/versions/upload", follow_redirects=False,
+            data={"version": "5.0.0", "action": "deploy", "target_mode": "all",
+                  "deploy_strategy": "patch_all", **bounds},
+            files={"binary": ("paquet.xpi", _xpi(marker), "application/octet-stream")})
+        assert res.status_code in (200, 303), res.text
+    page = site.http.get(f"/admin/catalog/{plugin_id}?tab=versions")
+    assert page.status_code == 200
+    first = page.text.index("hôte &lt; 32")
+    second = page.text.index("hôte 60 à 61 (exclu)")
+    assert first < second
+    assert "-5.0.0-hote-0-32.xpi" in page.text and "-5.0.0-hote-60-61.xpi" in page.text
+
+
+def test_e2e_plugin_page_shows_no_range_list_without_bounds(site):
+    _admin_session(site)
+    plugin_id = site.sql("SELECT id FROM plugins WHERE slug = %s", (_SLUG,))[0][0]
+    assert site.deploy("6.0.0", "paquet-sans-bornes").status_code == 201
+    page = site.http.get(f"/admin/catalog/{plugin_id}?tab=versions")
+    assert page.status_code == 200
+    assert "dm-version-host-binaries" not in page.text
