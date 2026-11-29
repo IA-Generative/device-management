@@ -6,6 +6,40 @@ il ne porte ni détail d'infrastructure ni détail technique fin (ceux-là viven
 documentation). Historique reconstitué le 2026-09-28 depuis les commits, puis reformulé ; les versions
 suivantes seront tenues par release-please. Titres au format `## [X.Y.Z] - date`.
 
+## [0.11.0](https://github.com/IA-Generative/device-management/compare/v0.10.2...v0.11.0) (2026-11-29)
+
+
+### Nouveautés
+
+* **api:** clés d'API personnelles pour appeler l'API du DM ([#158](https://github.com/IA-Generative/device-management/issues/158)) ([c21ce67](https://github.com/IA-Generative/device-management/commit/c21ce67a4b3596c987cb4503c5e12ee4f4a66627))
+* **campagnes:** demander le redémarrage du logiciel après l'installation (restart_required) ([#151](https://github.com/IA-Generative/device-management/issues/151)) ([22f560f](https://github.com/IA-Generative/device-management/commit/22f560f378533b29d454be1345bb232995b36645))
+* **campagnes:** un plugin sert un binaire par plage de versions de l'hôte ([#170](https://github.com/IA-Generative/device-management/issues/170)) ([bdadf39](https://github.com/IA-Generative/device-management/commit/bdadf39f3d9ea68dd4eab8f3592c2190eafa7c45))
+* **catalogue:** inviter à un essai, annoncer la candidate en « Préversion » ([#150](https://github.com/IA-Generative/device-management/issues/150)) ([e89972c](https://github.com/IA-Generative/device-management/commit/e89972c3dca85960376348d6cb5f52143970b95a))
+* **catalogue:** la fiche liste les binaires d'une version avec leur plage d'hôte ([#171](https://github.com/IA-Generative/device-management/issues/171)) ([7277d73](https://github.com/IA-Generative/device-management/commit/7277d73513a14cbc8586195d95f2c631d1c74d60))
+* **catalogue:** lire les releases GitHub d'un plugin et les importer par l'assistant ([#155](https://github.com/IA-Generative/device-management/issues/155)) ([fb7c68e](https://github.com/IA-Generative/device-management/commit/fb7c68e26763252022a000152350f2ceef3b6b9f))
+* **config:** clés de config.json imposées par le déploiement via les values du chart (DM_CONFIG_OVERRIDES) ([#129](https://github.com/IA-Generative/device-management/issues/129)) ([84cfc48](https://github.com/IA-Generative/device-management/commit/84cfc481b217465f60e24fbbbd33b10adcfcaa5f))
+* **libreoffice:** une pré-version s'annonce en chiffres dans le flux natif et s'importe ainsi ([#156](https://github.com/IA-Generative/device-management/issues/156)) ([a2a1f15](https://github.com/IA-Generative/device-management/commit/a2a1f1570992e43528faee78f28151d48fb1339f))
+* **outils:** protocole passthrough du relais, pour la fonctionnalité Éloignement ([#163](https://github.com/IA-Generative/device-management/issues/163)) ([5f3caab](https://github.com/IA-Generative/device-management/commit/5f3caabae46d0fc3e48f3abe6eba00e39b663cea))
+* **paquets:** chaîne de confiance — origine vérifiée, paquet adapté puis signé par le DM ([#149](https://github.com/IA-Generative/device-management/issues/149)) ([cfca751](https://github.com/IA-Generative/device-management/commit/cfca751927f1068d8b0c23a13457b0254092cd9d))
+* **paquets:** lever l'exigence de signature d'origine à l'envoi pour un plugin qui ne signe pas encore ([#157](https://github.com/IA-Generative/device-management/issues/157)) ([bf3c30b](https://github.com/IA-Generative/device-management/commit/bf3c30b480ac831449332612b4bbced450be0a9a))
+* **tools:** relais d'outils /tools/v1 vers les services MirAI (REST et MCP), identité de la personne ([#123](https://github.com/IA-Generative/device-management/issues/123)) ([c3e6809](https://github.com/IA-Generative/device-management/commit/c3e680940895e5878b06300c3894ec8e538f914b))
+* **word:** servir le complément Word sous /addins/word/ ([#164](https://github.com/IA-Generative/device-management/issues/164)) ([e4d0ca6](https://github.com/IA-Generative/device-management/commit/e4d0ca6d0a51227be0e68dc09855b6786f4ba827))
+* **word:** télécharger le complément Word depuis le catalogue, avec la marche à suivre ([#165](https://github.com/IA-Generative/device-management/issues/165)) ([067d977](https://github.com/IA-Generative/device-management/commit/067d9778b13827fd20531eee29a7add11c5b4336))
+
+
+### Corrections
+
+* **admin:** suivre la redirection après un envoi, enregistrer le gabarit du paquet ([#136](https://github.com/IA-Generative/device-management/issues/136)) ([b11d5bb](https://github.com/IA-Generative/device-management/commit/b11d5bbbfe796024fea431e788d548385971fa9f))
+* **artefacts:** un artefact appartient à son plugin, plus à tout son type ([#167](https://github.com/IA-Generative/device-management/issues/167)) ([467e5d2](https://github.com/IA-Generative/device-management/commit/467e5d2e7e05f479ce56cc4f97fc9284cf20180f))
+* **catalogue:** le DM connaît le plugin Thunderbird 31 « pablo » ([#166](https://github.com/IA-Generative/device-management/issues/166)) ([39e0ae6](https://github.com/IA-Generative/device-management/commit/39e0ae6996d8a2742dc266b7d2ca55cb680822c0))
+* **chart:** adresse interne du composant d'administration posée par le chart ([#148](https://github.com/IA-Generative/device-management/issues/148)) ([0c85a85](https://github.com/IA-Generative/device-management/commit/0c85a859c9451988e2c1ffe13ad840ca5d03c0a6))
+* **chart:** une seule déclaration de DATABASE_ADMIN_URL par conteneur ([#144](https://github.com/IA-Generative/device-management/issues/144)) ([e0b5062](https://github.com/IA-Generative/device-management/commit/e0b5062aaf68913ea9b67d01d876b1c027cc9d7d))
+* **config:** l'adresse vérifiée à l'enrôlement prime sur l'en-tête X-User-Email ([#140](https://github.com/IA-Generative/device-management/issues/140)) ([7bcb6b3](https://github.com/IA-Generative/device-management/commit/7bcb6b318a5a45f12e9615330e7a665ebbc69b1b))
+* **config:** les repères de télémétrie d'un gabarit restent résolus ([#159](https://github.com/IA-Generative/device-management/issues/159)) ([5d672f3](https://github.com/IA-Generative/device-management/commit/5d672f37faa8485abe8b5c899f7bdd219c604145))
+* **deploiement:** guider l'envoi d'une version, pré-versions ordonnées, menu Campagnes ([#134](https://github.com/IA-Generative/device-management/issues/134)) ([e94bc67](https://github.com/IA-Generative/device-management/commit/e94bc6709f06b19bd759622cd2889287dd740cb6))
+* **paquets:** un paquet servi par un DM ramène ses postes vers ce DM ([#135](https://github.com/IA-Generative/device-management/issues/135)) ([f9ca209](https://github.com/IA-Generative/device-management/commit/f9ca2092da0ea45caa6066605f7d43f7e1e49094))
+* **tools:** une redirection de l'amont (302 vers /login) devient unavailable, jamais un 200 ([#126](https://github.com/IA-Generative/device-management/issues/126)) ([226fbde](https://github.com/IA-Generative/device-management/commit/226fbdee15b29810a1ab5fcdc8aaa287c60398f9))
+
 ## [0.10.2](https://github.com/IA-Generative/device-management/compare/v0.10.1...v0.10.2) (2026-11-11)
 
 
