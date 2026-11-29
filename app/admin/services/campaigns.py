@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 
-from ...services import update_rules
+from ...services import host_bounds, update_rules
 from ...services.versions import unorderable_version_message
 
 
@@ -29,6 +29,7 @@ def list_campaigns(cur, *, status: str = None, limit: int = 50,
                COALESCE(c.is_experiment, false) AS is_experiment, c.priority,
                co.name AS cohort_name,
                a.version AS artifact_version, a.device_type,
+               a.min_host_version, a.max_host_version,
                ra.version AS rollback_version
         FROM campaigns c
         LEFT JOIN cohorts co ON co.id = c.target_cohort_id
@@ -39,13 +40,18 @@ def list_campaigns(cur, *, status: str = None, limit: int = 50,
         LIMIT %s OFFSET %s
     """, params)
     cols = [d[0] for d in cur.description]
-    return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+    items = [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+    for item in items:
+        item["host_label"] = host_bounds.label(item.get("min_host_version"), item.get("max_host_version"),
+                                               host_bounds.host_name(item.get("device_type")))
+    return items
 
 
 def get_campaign(cur, campaign_id: int) -> dict | None:
     cur.execute("""
         SELECT c.*, co.name AS cohort_name, co.type AS cohort_type,
                a.version AS artifact_version, a.device_type, a.checksum,
+               a.min_host_version, a.max_host_version,
                ra.version AS rollback_version
         FROM campaigns c
         LEFT JOIN cohorts co ON co.id = c.target_cohort_id
@@ -57,7 +63,11 @@ def get_campaign(cur, campaign_id: int) -> dict | None:
     if not row:
         return None
     cols = [d[0] for d in cur.description]
-    return dict(zip(cols, row, strict=False))
+    campaign = dict(zip(cols, row, strict=False))
+    campaign["host_label"] = host_bounds.label(campaign.get("min_host_version"),
+                                               campaign.get("max_host_version"),
+                                               host_bounds.host_name(campaign.get("device_type")))
+    return campaign
 
 
 def get_campaign_stats(cur, campaign_id: int) -> dict:
@@ -105,7 +115,8 @@ def get_campaign_events(cur, campaign_id: int, limit: int = 20) -> list[dict]:
 
 def autocomplete_superseded(cur, *, plugin_id, is_experiment: bool,
                             target_cohort_id, exclude_id: int = None,
-                            campaign_type: str = "plugin_update") -> None:
+                            campaign_type: str = "plugin_update",
+                            artifact_id: int = None) -> None:
     """Auto-complète UNIQUEMENT la campagne que la nouvelle remplace, pour permettre
     la coexistence des branches d'expérimentation.
 
@@ -122,16 +133,40 @@ def autocomplete_superseded(cur, *, plugin_id, is_experiment: bool,
       - EXPÉRIENCE (is_experiment=true) → ne complète que l'expé active
         même-plugin/même-cohorte (re-déploiement d'un bras) ; les autres bras,
         le rollout général et les expés d'autres cohortes sont intacts.
+
+    Bornes de version d'hôte : `artifact_id` est l'artefact de la nouvelle campagne.
+    Une campagne dont l'artefact sert une plage d'hôte DISJOINTE de la sienne
+    (le paquet Thunderbird 31 face au paquet Thunderbird 60) n'est pas remplacée :
+    les deux coexistent et /config sert à chaque poste celle de son hôte. Un
+    artefact sans bornes recouvre tout (comportement historique).
     """
     cur.execute("""
-        UPDATE campaigns SET status = 'completed', updated_at = NOW()
-        WHERE status IN ('active','paused') AND type = %(type)s
-          AND COALESCE(is_experiment, false) = %(is_exp)s
-          AND (%(is_exp)s = false OR target_cohort_id IS NOT DISTINCT FROM %(cohort)s)
-          AND (plugin_id = %(pid)s OR (%(is_exp)s = false AND plugin_id IS NULL))
-          AND (%(exclude)s::int IS NULL OR id <> %(exclude)s)
+        SELECT c.id, a.min_host_version, a.max_host_version
+        FROM campaigns c LEFT JOIN artifacts a ON a.id = c.artifact_id
+        WHERE c.status IN ('active','paused') AND c.type = %(type)s
+          AND COALESCE(c.is_experiment, false) = %(is_exp)s
+          AND (%(is_exp)s = false OR c.target_cohort_id IS NOT DISTINCT FROM %(cohort)s)
+          AND (c.plugin_id = %(pid)s OR (%(is_exp)s = false AND c.plugin_id IS NULL))
+          AND (%(exclude)s::int IS NULL OR c.id <> %(exclude)s)
     """, {"type": campaign_type, "is_exp": is_experiment, "cohort": target_cohort_id,
           "pid": plugin_id, "exclude": exclude_id})
+    candidates = cur.fetchall()
+    if not candidates:
+        return
+    new_min = new_max = None
+    if artifact_id is not None:
+        cur.execute("SELECT min_host_version, max_host_version FROM artifacts WHERE id = %s",
+                    (artifact_id,))
+        row = cur.fetchone()
+        if row:
+            new_min, new_max = row
+    superseded = [cid for cid, old_min, old_max in candidates
+                  if host_bounds.overlap(new_min, new_max, old_min, old_max)]
+    if superseded:
+        cur.execute("""
+            UPDATE campaigns SET status = 'completed', updated_at = NOW()
+            WHERE id = ANY(%s)
+        """, (superseded,))
 
 
 def create_campaign(cur, *, name: str, description: str = "", type: str = "plugin_update",
@@ -146,7 +181,7 @@ def create_campaign(cur, *, name: str, description: str = "", type: str = "plugi
     # arms and the general rollout can coexist. See autocomplete_superseded.
     if status == "active":
         autocomplete_superseded(cur, plugin_id=plugin_id, is_experiment=is_experiment,
-                                target_cohort_id=target_cohort_id)
+                                target_cohort_id=target_cohort_id, artifact_id=artifact_id)
     cur.execute("""
         INSERT INTO campaigns (name, description, type, artifact_id,
                               rollback_artifact_id, target_cohort_id,
@@ -170,13 +205,14 @@ def update_campaign_status(cur, campaign_id: int, new_status: str) -> bool:
     """
     if new_status == "active":
         cur.execute("""
-            SELECT plugin_id, COALESCE(is_experiment, false), target_cohort_id
+            SELECT plugin_id, COALESCE(is_experiment, false), target_cohort_id, artifact_id
             FROM campaigns WHERE id = %s AND type = 'plugin_update'
         """, (campaign_id,))
         row = cur.fetchone()
         if row:
             autocomplete_superseded(cur, plugin_id=row[0], is_experiment=row[1],
-                                    target_cohort_id=row[2], exclude_id=campaign_id)
+                                    target_cohort_id=row[2], exclude_id=campaign_id,
+                                    artifact_id=row[3])
     cur.execute("""
         UPDATE campaigns SET status = %s, updated_at = NOW()
         WHERE id = %s
@@ -471,6 +507,35 @@ def plugin_id_for_artifact(cur, artifact_id) -> int | None:
 
 # ── La version générale est-elle portée par une campagne ? (issue #132) ──────
 
+def version_binaries(cur, version_id: int, main_artifact_id) -> list[tuple]:
+    """(artifact_id, min_host, max_host) des binaires que porte une version.
+
+    Le binaire principal (plugin_versions.artifact_id), plus les binaires bornés
+    par version d'hôte liés à la version (plugin_version_artifacts) : le paquet
+    Thunderbird 31 et le paquet Thunderbird 60 d'un même numéro. Si leurs plages
+    se recouvrent, /config ne saurait pas lequel servir : seul le principal compte.
+    """
+    if main_artifact_id is None:
+        return []
+    cur.execute("""
+        SELECT a.id, a.min_host_version, a.max_host_version
+        FROM artifacts a
+        WHERE a.id = %(main)s
+           OR a.id IN (SELECT artifact_id FROM plugin_version_artifacts
+                       WHERE plugin_version_id = %(vid)s)
+        ORDER BY a.id
+    """, {"main": main_artifact_id, "vid": version_id})
+    rows = cur.fetchall()
+    main = [r for r in rows if r[0] == main_artifact_id]
+    bounded = [r for r in rows if r[0] != main_artifact_id and (r[1] or r[2])]
+    chosen = main + bounded
+    for i, first in enumerate(chosen):
+        for second in chosen[i + 1:]:
+            if host_bounds.overlap(first[1], first[2], second[1], second[2]):
+                return main
+    return chosen
+
+
 def general_version_coverage(cur, plugin_id: int) -> dict | None:
     """État de diffusion par /config de la version générale d'un plugin.
 
@@ -481,6 +546,8 @@ def general_version_coverage(cur, plugin_id: int) -> dict | None:
       - "full"    : une campagne active non ciblée porte cette version ;
       - "partial" : seulement des campagnes ciblées (cohorte) ;
       - "none"    : aucune campagne active ne la porte.
+    Version à plusieurs binaires bornés par version d'hôte (version_binaries) :
+    "full" seulement si chacun a sa campagne active non ciblée.
     """
     cur.execute("""
         SELECT pv.id, pv.version, pv.artifact_id, p.device_type
@@ -492,7 +559,7 @@ def general_version_coverage(cur, plugin_id: int) -> dict | None:
         return None
     version_id, version, artifact_id, device_type = row
     cur.execute("""
-        SELECT c.target_cohort_id
+        SELECT c.target_cohort_id, c.artifact_id
         FROM campaigns c LEFT JOIN artifacts a ON a.id = c.artifact_id
         WHERE c.status = 'active' AND c.type = 'plugin_update'
           AND (c.plugin_id = %(pid)s
@@ -500,8 +567,15 @@ def general_version_coverage(cur, plugin_id: int) -> dict | None:
                    AND (a.plugin_id IS NULL OR a.plugin_id = %(pid)s)))
           AND (c.version_id = %(vid)s OR a.version = %(version)s)
     """, {"pid": plugin_id, "dt": device_type, "vid": version_id, "version": version})
-    targets = [r[0] for r in cur.fetchall()]
-    if any(t is None for t in targets):
+    rows = cur.fetchall()
+    targets = [r[0] for r in rows]
+    binaries = version_binaries(cur, version_id, artifact_id)
+    if len(binaries) > 1:
+        untargeted = {r[1] for r in rows if r[0] is None}
+        full = all(b[0] in untargeted for b in binaries)
+    else:
+        full = any(t is None for t in targets)
+    if full:
         coverage = "full"
     elif targets:
         coverage = "partial"
@@ -523,6 +597,9 @@ def create_default_campaign(cur, *, plugin_id: int, version_id: int,
     « Tous les utilisateurs » et la stratégie « Patch all ». Comme toute release
     générale, elle clôt la campagne ordinaire active précédente du plugin
     (autocomplete_superseded) et laisse les expérimentations en place.
+
+    Version à plusieurs binaires bornés par version d'hôte (version_binaries) :
+    une campagne par binaire, qui coexistent. Renvoie celle du binaire principal.
     """
     cur.execute("""
         SELECT pv.version, pv.status, pv.artifact_id, p.name
@@ -540,12 +617,18 @@ def create_default_campaign(cur, *, plugin_id: int, version_id: int,
     unreadable = unorderable_version_message(version)
     if unreadable:
         raise DefaultCampaignError(unreadable)
-    campaign_id = create_campaign(
-        cur, name=f"MaJ {plugin_name} {version} [tout le parc]", type="plugin_update",
-        artifact_id=artifact_id, target_cohort_id=None, status="active",
-        created_by=created_by, plugin_id=plugin_id)
-    cur.execute("UPDATE campaigns SET version_id = %s WHERE id = %s", (version_id, campaign_id))
-    return campaign_id
+    binaries = version_binaries(cur, version_id, artifact_id)
+    main_campaign = None
+    for binary_id, min_host, max_host in binaries:
+        bounds = host_bounds.label(min_host, max_host) if len(binaries) > 1 else ""
+        campaign_id = create_campaign(
+            cur, name=f"MaJ {plugin_name} {version} [tout le parc{', ' + bounds if bounds else ''}]",
+            type="plugin_update", artifact_id=binary_id, target_cohort_id=None, status="active",
+            created_by=created_by, plugin_id=plugin_id)
+        cur.execute("UPDATE campaigns SET version_id = %s WHERE id = %s", (version_id, campaign_id))
+        if binary_id == artifact_id:
+            main_campaign = campaign_id
+    return main_campaign
 
 
 def list_campaigns_api(cur, *, plugin_slug: str = None, status: str = None,
