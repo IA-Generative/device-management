@@ -54,6 +54,20 @@
       <div class="dm-hint" id="version-hint"></div>
     </div>
 
+    {# Bornes de version du logiciel hôte : un binaire par plage (ex. Thunderbird 31 et 60). #}
+    <div class="dm-form-row">
+      <label class="dm-label">Version du logiciel hôte servie (facultatif)</label>
+      <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+        <span>à partir de</span>
+        <input type="text" name="min_host_version" class="dm-input" placeholder="ex : 60" style="max-width:110px;">
+        <span>jusqu'à (exclue)</span>
+        <input type="text" name="max_host_version" class="dm-input" placeholder="ex : 60" style="max-width:110px;">
+      </div>
+      <div class="dm-hint">Laisser vide pour servir toutes les versions. Pour publier sous un même numéro
+        le paquet Thunderbird 31 (« jusqu'à 60 ») et le paquet Thunderbird 60 (« à partir de 60 ») :
+        deux déploiements, un par binaire. Chaque poste reçoit celui de son logiciel.</div>
+    </div>
+
     <div class="dm-form-actions">
       <button type="button" class="dm-btn dm-btn--primary" onclick="goStep(2)" id="btn-step2" disabled>Suivant</button>
     </div>
@@ -153,7 +167,7 @@
           <select name="rollback_artifact_id" class="dm-select" style="max-width:400px;">
             <option value="">Aucun</option>
             {% for a in artifacts %}
-            <option value="{{ a.id }}">{{ a.plugin_slug or a.device_type }}/{{ a.version }} (ID:{{ a.id }})</option>
+            <option value="{{ a.id }}">{{ a.plugin_slug or a.device_type }}/{{ a.version }}{% if a.host_label %} — {{ a.host_label }}{% endif %} (ID:{{ a.id }})</option>
             {% endfor %}
           </select>
         </div>

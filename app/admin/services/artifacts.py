@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 
-from ...services import package_import
+from ...services import host_bounds, package_import
 
 ALLOWED_EXTENSIONS = {".oxt", ".xpi", ".crx"}
 MAX_UPLOAD_SIZE = 100 * 1024 * 1024  # 100 MB
@@ -17,6 +17,7 @@ def list_artifacts(cur) -> list[dict]:
         SELECT a.id, a.device_type, a.platform_variant, a.version,
                a.checksum, a.is_active, a.released_at, a.changelog_url,
                a.s3_path, a.plugin_id, p.slug AS plugin_slug,
+               a.min_host_version, a.max_host_version,
                COUNT(c.id) AS campaign_count
         FROM artifacts a
         LEFT JOIN plugins p ON p.id = a.plugin_id
@@ -25,13 +26,19 @@ def list_artifacts(cur) -> list[dict]:
         ORDER BY a.released_at DESC
     """)
     cols = [d[0] for d in cur.description]
-    return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+    items = [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+    for item in items:
+        # « Thunderbird < 60 » : distingue deux binaires bornés d'un même numéro.
+        item["host_label"] = host_bounds.label(item.get("min_host_version"), item.get("max_host_version"),
+                                               host_bounds.host_name(item.get("device_type")))
+    return items
 
 
 def get_artifact(cur, artifact_id: int) -> dict | None:
     cur.execute("""
         SELECT id, device_type, platform_variant, version, checksum,
-               is_active, released_at, changelog_url, s3_path, plugin_id
+               is_active, released_at, changelog_url, s3_path, plugin_id,
+               min_host_version, max_host_version
         FROM artifacts WHERE id = %s
     """, (artifact_id,))
     row = cur.fetchone()
@@ -143,12 +150,18 @@ def check_overwrite(cur, *, device_type: str, platform_variant: str, version: st
 def create_artifact(cur, *, device_type: str, platform_variant: str,
                     version: str, s3_path: str, checksum: str,
                     changelog_url: str = None, bootstrap_info: dict | None = None,
-                    plugin_id: int | None = None) -> int:
+                    plugin_id: int | None = None, min_host_version: str | None = None,
+                    max_host_version: str | None = None) -> int:
     """Crée ou remplace l'artefact de ce plugin pour ce numéro ; renvoie son id.
 
     `bootstrap_info` : relevé de l'import (`package_import.import_package`). Il est
     réparti en trois colonnes : la liste de DM du paquet (issue #133), l'enveloppe
     signée du paquet servi et sa provenance (ADR-0006).
+
+    `min_host_version` / `max_host_version` : plage [min, max[ des versions de
+    l'hôte que ce binaire sert (app.services.host_bounds), réécrite à chaque envoi.
+    Deux binaires bornés d'un même numéro se distinguent par leur variante
+    (host_bounds.variant), à calculer par l'appelant.
 
     Aucun `ON CONFLICT (colonnes)` : l'écriture ne nomme pas de contrainte, et
     fonctionne donc avant comme après l'entrée du plugin dans la clé d'unicité.
@@ -157,7 +170,8 @@ def create_artifact(cur, *, device_type: str, platform_variant: str,
     payload = (s3_path, checksum, changelog_url or None,
                json.dumps(bootstrap) if bootstrap else None,
                json.dumps(signature) if signature else None,
-               json.dumps(provenance) if provenance else None)
+               json.dumps(provenance) if provenance else None,
+               min_host_version or None, max_host_version or None)
 
     def _own_row() -> int | None:
         rows = _same_number_rows(cur, device_type=device_type,
@@ -176,6 +190,8 @@ def create_artifact(cur, *, device_type: str, platform_variant: str,
                 bootstrap_info = %s,
                 signature = %s,
                 provenance = %s,
+                min_host_version = %s,
+                max_host_version = %s,
                 plugin_id = COALESCE(plugin_id, %s),
                 released_at = NOW()
             WHERE id = %s
@@ -189,8 +205,8 @@ def create_artifact(cur, *, device_type: str, platform_variant: str,
     cur.execute("""
         INSERT INTO artifacts (device_type, platform_variant, version, plugin_id,
                               s3_path, checksum, changelog_url, bootstrap_info,
-                              signature, provenance)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                              signature, provenance, min_host_version, max_host_version)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT DO NOTHING
         RETURNING id
     """, (device_type, platform_variant or "", version, plugin_id, *payload))

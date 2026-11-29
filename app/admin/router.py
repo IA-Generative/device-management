@@ -31,7 +31,7 @@ from .. import runtime_config as rcfg
 from ..services import api_keys as api_keys_svc
 from ..services import binaries as binaries_svc
 from ..services import github_releases as github_svc
-from ..services import package_bootstrap, package_config, package_import
+from ..services import host_bounds, package_bootstrap, package_config, package_import
 from ..services.crypto import encrypt_secret, secrets_encryption_available
 from ..services.versions import (
     PRERELEASE_ORDINARY_CODE,
@@ -1667,6 +1667,22 @@ async def api_extract_version(request: Request, binary: UploadFile | None = File
     })
 
 
+def _host_target(min_host_version, max_host_version, platform_variant="") -> dict:
+    """Bornes d'hôte d'un binaire envoyé et sa variante, vérifiées (400 sinon).
+
+    {variant, min, max} : `variant` est celle donnée ou celle dérivée des bornes
+    (app.services.host_bounds), sûre dans un nom de fichier.
+    """
+    try:
+        low, high = host_bounds.normalize(min_host_version, max_host_version)
+    except host_bounds.HostBoundsError as e:
+        raise HTTPException(400, str(e)) from e
+    variant = host_bounds.variant(platform_variant, low, high)
+    if variant:
+        variant = safe_segment(variant, "platform_variant")
+    return {"variant": variant, "min": low, "max": high}
+
+
 def _resolve_deploy_plugin(cur, device_type: str, plugin_id: str) -> dict | None:
     """Plugin du catalogue que vise un envoi par l'assistant de déploiement (issue #62).
 
@@ -1712,12 +1728,17 @@ async def deploy_create(request: Request,
                         confirm_prerelease: str = Form(""),
                         adapt_config: str = Form("1"),
                         plugin_id: str = Form(""),
+                        min_host_version: str = Form(""),
+                        max_host_version: str = Form(""),
                         signature: UploadFile | None = File(None),
                         binary: UploadFile = File(...)):
     # 1. Upload artifact
     error = artifacts_svc.validate_upload(binary.filename or "", binary.size or 0)
     if error:
         raise HTTPException(400, error)
+    # Plage de versions de l'hôte que ce binaire sert (facultative) : le paquet
+    # Thunderbird 31 et le paquet Thunderbird 60 d'un même numéro coexistent.
+    host = _host_target(min_host_version, max_host_version)
 
     data = await binary.read()
     if len(data) > artifacts_svc.MAX_UPLOAD_SIZE:
@@ -1762,14 +1783,15 @@ async def deploy_create(request: Request,
     # Fichier au nom du plugin quand il est connu : deux plugins de même type ne
     # s'écrasent pas sur disque, et le nom suit celui de la fiche du catalogue.
     _safe_name = (_plugin_slug or name or device_type).strip().lower().replace(" ", "-")
+    _variant_part = f"-{host['variant']}" if host["variant"] else ""
     data, bootstrap_info = _prepare_package(
-        data, keep_bootstrap, version=version, filename=f"{_safe_name}-{version}{_ext}",
+        data, keep_bootstrap, version=version, filename=f"{_safe_name}-{version}{_variant_part}{_ext}",
         build_signature=await _signature_input(signature), confirm_ref=confirm_ref)
     _note_config_report(bootstrap_info, config_report)
 
     checksum = artifacts_svc.compute_checksum(data)
     binaries_dir = os.getenv("DM_LOCAL_BINARIES_DIR", "/data/content/binaries")
-    rel_path = f"{device_type}/{_safe_name}-{version}{_ext}"
+    rel_path = f"{device_type}/{_safe_name}-{version}{_variant_part}{_ext}"
     local_path = f"{binaries_dir}/{rel_path}"
 
     conn = get_db_connection()
@@ -1787,7 +1809,7 @@ async def deploy_create(request: Request,
                 raise HTTPException(409, {"code": PRERELEASE_ORDINARY_CODE, "message": prerelease_warning})
             try:
                 overwritten = artifacts_svc.check_overwrite(
-                    cur, device_type=device_type, platform_variant="", version=version,
+                    cur, device_type=device_type, platform_variant=host["variant"], version=version,
                     checksum=checksum, confirmed=_form_truthy(confirm_overwrite),
                     plugin_id=deploy_plugin["id"] if deploy_plugin else None)
             except artifacts_svc.ArtifactConflict as e:
@@ -1806,10 +1828,11 @@ async def deploy_create(request: Request,
             with open(local_path, "wb") as f:
                 f.write(data)
             artifact_id = artifacts_svc.create_artifact(
-                cur, device_type=device_type, platform_variant="",
+                cur, device_type=device_type, platform_variant=host["variant"],
                 version=version, s3_path=local_path, checksum=checksum,
                 bootstrap_info=bootstrap_info,
                 plugin_id=deploy_plugin["id"] if deploy_plugin else None,
+                min_host_version=host["min"], max_host_version=host["max"],
             )
 
             # 3. Campaign
@@ -3472,6 +3495,12 @@ async def catalog_version_upload(request: Request, plugin_id: int):
         raise HTTPException(400, "Missing version")
     if len(data) > artifacts_svc.MAX_UPLOAD_SIZE:
         raise HTTPException(400, "Fichier trop volumineux (>100 Mo)")
+    # Bornes d'hôte : portées par l'artefact, qui sert alors seulement les postes de
+    # cette plage. Un binaire borné sans variante en reçoit une dérivée des bornes,
+    # pour coexister avec l'autre binaire du même numéro.
+    host = _host_target(min_host_version, max_host_version, platform_variant)
+    platform_variant = host["variant"]
+    min_host_version, max_host_version = host["min"] or "", host["max"] or ""
 
     # Branche expérimentale (pull opt-in) : version publiée en 'experimental'
     # (jamais servie comme latest main), portant un tag + ses questions clés ; on
@@ -3603,6 +3632,7 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                 cur, device_type=device_type, platform_variant=platform_variant,
                 version=version, s3_path=local_path, checksum=checksum,
                 bootstrap_info=bootstrap_info, plugin_id=plugin_id,
+                min_host_version=host["min"], max_host_version=host["max"],
             )
 
             # 5. Create version. 'published' (main, immédiat) OU 'experimental'

@@ -59,7 +59,7 @@
       {# priority ne se lit que face a une autre campagne : afficher le 0 par
          defaut n'apprendrait rien et brouillerait la colonne. #}
       <td>{% if c.priority %}<strong>{{ c.priority }}</strong>{% else %}<span style="color:#888;">-</span>{% endif %}</td>
-      <td>{{ c.device_type or '' }} {{ c.artifact_version or '-' }}</td>
+      <td>{{ c.device_type or '' }} {{ c.artifact_version or '-' }}{% if c.host_label %}<br><small>{{ c.host_label }}</small>{% endif %}</td>
       <td>{{ c.urgency }}</td>
       <td>{{ c.created_at.strftime('%d/%m/%Y') if c.created_at else '-' }}</td>
       <td>

@@ -835,7 +835,11 @@ La sélection est déterministe :
 2. **Filtre par cohorte** — campagnes non ciblées (`target_cohort_id IS NULL`) + campagnes
    ciblant une cohorte à laquelle le device appartient.
 3. **Tri** : `campagne ciblée` avant `campagne générale` → puis `priority` décroissante →
-   puis `created_at` décroissante. **La première l'emporte.**
+   puis `created_at` décroissante.
+4. **Filtre par version d'hôte** — la première campagne, dans cet ordre, dont l'artefact sert
+   la version du logiciel hôte du device (`X-Platform-Version` dans `[min_host_version,
+   max_host_version[`). Un device écarté par la première passe à la suivante. **Celle-là
+   l'emporte.**
 
 Conséquence pratique : **un bras ciblé bat toujours le rollout général**. C'est ce qui permet
 au stable et aux expérimentations de coexister sans se supprimer l'un l'autre. `priority` ne sert
@@ -851,6 +855,24 @@ automatiquement les campagnes qu'elle remplace — mais **uniquement dans sa pro
 
 Un device qui appartient à plusieurs cohortes ciblées reçoit le bras de plus forte `priority`.
 Les devices hors de toute cohorte d'expé ne voient jamais qu'une version : celle du rollout général.
+
+**Un binaire par version d'hôte.** Un même plugin peut publier, sous un même numéro, un binaire
+par plage de versions du logiciel hôte — par exemple le paquet Thunderbird 31 et le paquet
+Thunderbird 60 tirés du même code. Chacun est envoyé avec ses bornes (`min_host_version` incluse,
+`max_host_version` exclue) :
+
+```bash
+curl -H "X-Admin-Token: …" -F binary=@iassistant-tb31.xpi -F version=2.0.0 \
+     -F max_host_version=60 https://<dm>/api/plugins/matisse/deploy
+curl -H "X-Admin-Token: …" -F binary=@iassistant-tb60.xpi -F version=2.0.0 \
+     -F min_host_version=60 https://<dm>/api/plugins/matisse/deploy
+```
+
+Ce sont deux artefacts (variante dérivée des bornes, `hote-0-60` et `hote-60-x`, ou celle donnée
+par `platform_variant`) et deux campagnes : l'auto-complétion ne clôt une campagne que si les
+plages d'hôte des deux artefacts se recouvrent. Un artefact sans bornes recouvre tout. Le lien
+`artifact_url` de la directive désigne le fichier de CE binaire, jamais `slug-version`. Côté
+plugin : même slug, même `device_type`, et `X-Platform-Version` envoyé à chaque `/config`.
 
 ---
 

@@ -287,14 +287,17 @@
         </div>
         <div class="dm-grid-2">
           <div class="dm-form-row">
-            <label class="dm-label">Version hote min</label>
+            <label class="dm-label">Version hote min (incluse)</label>
             <input type="text" name="min_host_version" class="dm-input" placeholder="7.4">
           </div>
           <div class="dm-form-row">
-            <label class="dm-label">Version hote max</label>
+            <label class="dm-label">Version hote max (exclue)</label>
             <input type="text" name="max_host_version" class="dm-input" placeholder="">
           </div>
         </div>
+        <div class="dm-hint" style="margin-top:-0.5rem;margin-bottom:1rem;">Le binaire n'est servi qu'aux postes
+          dont le logiciel hôte est dans cette plage. Un même numéro peut porter un binaire par plage
+          (ex. Thunderbird 31 : max 60 ; Thunderbird 60 : min 60) : envoyez-les l'un après l'autre.</div>
 
         {# Branche experimentale (pull opt-in) — renseigner pour un prototype #}
         <div class="dm-form-row">

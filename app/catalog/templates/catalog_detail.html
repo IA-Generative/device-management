@@ -92,6 +92,13 @@
       {% endif %}
     {% elif word_manifest_url %}
       <a href="{{ word_manifest_url }}" class="fr-btn">Télécharger le complément Word (.xml)</a>
+    {% elif plugin.latest_version and host_binaries %}
+      {# Un binaire par plage de versions du logiciel hôte : au visiteur de choisir le sien. #}
+      {% for b in host_binaries %}
+      <a href="{{ b.url }}" class="fr-btn{% if not loop.first %} fr-btn--secondary{% endif %}">
+        Telecharger v{{ plugin.latest_version }} pour {{ b.label }}{% if file_ext %} (.{{ file_ext }}){% endif %}
+      </a>
+      {% endfor %}
     {% elif plugin.latest_version %}
       <a href="/catalog/{{ plugin.slug }}/download" class="fr-btn">
         Telecharger v{{ plugin.latest_version }}{% if file_ext %} (.{{ file_ext }}){% endif %}

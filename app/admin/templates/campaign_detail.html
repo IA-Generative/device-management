@@ -23,7 +23,7 @@
       {% endif %}
       <span style="color: #666; font-size: 0.875rem;">
         Cohorte: {{ campaign.cohort_name or '-' }}
-        | Artifact: {{ campaign.device_type or '' }} {{ campaign.artifact_version or '-' }}
+        | Artifact: {{ campaign.device_type or '' }} {{ campaign.artifact_version or '-' }}{% if campaign.host_label %} ({{ campaign.host_label }}){% endif %}
         | Urgence: {{ campaign.urgency }}
       </span>
     </div>

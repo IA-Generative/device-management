@@ -57,6 +57,7 @@ from .postgres_queue import PostgresQueue, QueueJob
 from .s3 import s3_client
 from .services import api_keys as _api_keys
 from .services import health as _health
+from .services import host_bounds as _host_bounds
 from .services import links as _links
 from .services import package_bootstrap as _package_bootstrap
 from .services import package_config as _package_config
@@ -1405,7 +1406,9 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
               c.created_at AS campaign_created_at,
               c.is_experiment,
               a.signature AS artifact_signature,
-              c.restart_required
+              c.restart_required,
+              a.platform_variant  AS artifact_variant,
+              ra.platform_variant AS rollback_variant
             FROM campaigns c
             LEFT JOIN artifacts a  ON a.id  = c.artifact_id
             LEFT JOIN artifacts ra ON ra.id = c.rollback_artifact_id
@@ -1425,7 +1428,6 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
             -- ciblé ; priority départage ; created_at en dernier ressort. Permet
             -- au rollout stable et aux campagnes d'expé cohorte de coexister.
             ORDER BY (c.target_cohort_id IS NOT NULL) DESC, c.priority DESC, c.created_at DESC
-            LIMIT 1
             """,
             {
                 "cohort_ids": cohort_filter if cohort_filter else [None],
@@ -1433,13 +1435,18 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
                 "device_type": device_type,
             },
         )
-        row = cur.fetchone()
+        rows = cur.fetchall()
     except Exception:
         # Typiquement une base en retard d'une migration : sans ce journal, plus
         # aucun poste ne reçoit de mise à jour et rien ne le dit.
         logger.exception("résolution de la campagne active impossible : aucune directive servie")
         return None
 
+    # Bornes de version d'hôte de l'artefact (colonnes 8 et 9) : la première
+    # campagne, dans l'ordre de précédence, dont l'artefact sert l'hôte du poste.
+    # Le paquet Thunderbird 31 et le paquet Thunderbird 60 d'un même plugin ont
+    # chacun leur campagne : un poste écarté par la première passe à la suivante.
+    row = next((r for r in rows if _host_bounds.admits(platform_version, r[8], r[9])), None)
     if not row:
         return None
 
@@ -1450,15 +1457,10 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
         rollback_s3_path, rollback_version, rollback_checksum,
         rollout_config, campaign_created_at, is_experiment, artifact_signature,
         restart_required,
-    ) = row
-
-    # Filter by host (platform) version compatibility
-    if platform_version and min_host_version:
-        if _parse_version_tuple(platform_version) < _parse_version_tuple(min_host_version):
-            return None
-    if platform_version and max_host_version:
-        if _parse_version_tuple(platform_version) >= _parse_version_tuple(max_host_version):
-            return None
+    ) = row[:18]
+    # Variante des artefacts (colonnes ajoutées en fin de ligne) : un binaire de
+    # variante ne se désigne pas par « slug-version » (voir _pinned_artifact_url).
+    artifact_variant, rollback_variant = (tuple(row[18:20]) + (None, None))[:2]
 
     deadline_iso: str | None = None
     if deadline_at is not None:
@@ -1487,6 +1489,8 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
         # Enveloppe signée du paquet servi (ADR-0006), None si le DM ne signe pas.
         "artifact_signature": artifact_signature if isinstance(artifact_signature, dict) else None,
         "restart_required": bool(restart_required),
+        "artifact_variant": str(artifact_variant or ""),
+        "rollback_variant": str(rollback_variant or ""),
     }
 
 
@@ -1534,7 +1538,7 @@ def _build_update_directive(
     if not _update_rules.rollout_admits(client_uuid, current_percent):
         return None  # Not yet eligible for this rollout stage
 
-    def _pinned_artifact_url(s3_path, version):
+    def _pinned_artifact_url(s3_path, version, variant=""):
         """URL épinglée sur la version visée par la directive, pour TOUTE
         directive : update ordinaire, expérimentation et rollback (issue #40).
 
@@ -1549,6 +1553,13 @@ def _build_update_directive(
         exact dans tous les modes.
         """
         ext = os.path.splitext(str(s3_path or ""))[1]
+        # Binaire de variante (ex. le paquet Thunderbird 31 et le paquet
+        # Thunderbird 60 d'un même numéro) : « slug-version » désigne le binaire
+        # principal de la version, pas forcément celui-ci. On le nomme par son
+        # fichier, que catalog_download_file sert exactement
+        # (_serve_variant_by_filename, avec repli sur l'admin comme le reste).
+        if device_name and ext in _CATALOG_KNOWN_EXT and variant:
+            return f"/catalog/{device_name}/download/{os.path.basename(str(s3_path))}"
         if device_name and ext in _CATALOG_KNOWN_EXT:
             return f"/catalog/{device_name}/download/{device_name}-{version}{ext}"
         return _binaries_route_url(s3_path)
@@ -1563,7 +1574,8 @@ def _build_update_directive(
             "current_version": plugin_version,
             "target_version": campaign["rollback_version"],
             "artifact_url": _pinned_artifact_url(campaign["rollback_s3_path"],
-                                                 campaign["rollback_version"]),
+                                                 campaign["rollback_version"],
+                                                 campaign.get("rollback_variant", "")),
             "checksum": campaign["rollback_checksum"],
             "urgency": campaign["urgency"],
             "changelog_url": campaign["changelog_url"],
@@ -1576,7 +1588,8 @@ def _build_update_directive(
         "action": "update",
         "current_version": plugin_version,
         "target_version": artifact_version,
-        "artifact_url": _pinned_artifact_url(campaign["artifact_s3_path"], artifact_version),
+        "artifact_url": _pinned_artifact_url(campaign["artifact_s3_path"], artifact_version,
+                                             campaign.get("artifact_variant", "")),
         "checksum": campaign["artifact_checksum"],
         "urgency": campaign["urgency"],
         "changelog_url": campaign["changelog_url"],
@@ -3865,6 +3878,13 @@ async def api_plugin_deploy(slug: str, request: Request):
       - adapt_config (bool, optional, défaut : oui): remplace les valeurs de
         configuration que le DM gouverne (LLM, Keycloak) par celles de cette
         instance (issue #107). « false » garde celles du paquet.
+      - min_host_version / max_host_version (str, optional): plage [min, max[ des
+        versions du logiciel hôte que ce binaire sert (ex. max_host_version=60 pour
+        le paquet Thunderbird 31, min_host_version=60 pour le paquet Thunderbird 60).
+        Deux binaires d'un même numéro, chacun borné, coexistent : /config sert à
+        chaque poste celui de son hôte (X-Platform-Version).
+      - platform_variant (str, optional): nom de la variante de ce binaire (ex.
+        tb31). Par défaut, dérivé des bornes (« hote-0-60 ») ; vide sans bornes.
     """
     if not _verify_admin_token(request):
         return _unauthorized(request)
@@ -3894,6 +3914,11 @@ async def api_plugin_deploy(slug: str, request: Request):
     restart_required = str(form.get("restart_required", "")).strip().lower() in ("1", "true", "on", "yes")
     if cohort_id not in (None, "") and not str(cohort_id).strip().isdigit():
         return JSONResponse({"ok": False, "error": "cohort_id must be an integer"}, status_code=400)
+    try:
+        host = _host_target(form.get("platform_variant"), form.get("min_host_version"),
+                            form.get("max_host_version"))
+    except ValueError as e:
+        return JSONResponse({"ok": False, "error": str(e), "code": "host_bounds"}, status_code=400)
 
     db_url = _db_url_bootstrap() or _db_url()
     if not psycopg2 or not db_url:
@@ -3905,8 +3930,27 @@ async def api_plugin_deploy(slug: str, request: Request):
         _deploy_plugin_db_work, slug, data, orig_filename, version, strategy, urgency, cohort_id, db_url,
         make_general, overwrite, keep_bootstrap, build_signature, confirm_ref, adapt_config,
         confirm_prerelease, restart_required, skip_signature,
-        getattr(request.state, "api_actor", None),
+        getattr(request.state, "api_actor", None), host,
     )
+
+
+def _host_target(platform_variant, min_host_version, max_host_version) -> dict:
+    """Variante et bornes d'hôte d'un binaire envoyé, vérifiées (ValueError sinon).
+
+    {variant, min, max} : `variant` est celle donnée ou celle dérivée des bornes
+    (app.services.host_bounds.variant), sûre dans un nom de fichier.
+    """
+    low, high = _host_bounds.normalize(min_host_version, max_host_version)
+    variant = _host_bounds.variant(platform_variant, low, high)
+    if variant:
+        try:
+            safe = _safe_segment(variant, "platform_variant")
+        except HTTPException:
+            safe = None
+        if safe != variant:
+            raise ValueError(f"Variante illisible (« {variant} ») : lettres, chiffres, point, "
+                             "tiret, « + » ou « _ », sans « / ».")
+    return {"variant": variant, "min": low, "max": high}
 
 
 async def _form_file_bytes(form, field: str) -> bytes | None:
@@ -3949,10 +3993,12 @@ def _deploy_plugin_db_work(
     make_general: bool = False, overwrite: bool = False, keep_bootstrap: bool = False,
     build_signature: bytes | None = None, confirm_ref: bool = False, adapt_config: bool = True,
     confirm_prerelease: bool = False, restart_required: bool = False, skip_signature: bool = False,
-    actor: dict | None = None,
+    actor: dict | None = None, host: dict | None = None,
 ):
     """Partie bloquante de POST /api/plugins/{slug}/deploy (DB + zip + persist
     binaire) — exécutée en threadpool par l'endpoint async."""
+    host = host or {"variant": "", "min": None, "max": None}
+    _variant_part = f"-{host['variant']}" if host["variant"] else ""
     import io as _io
     import zipfile as _zf
 
@@ -4018,7 +4064,7 @@ def _deploy_plugin_db_work(
             try:
                 cur.execute("SELECT alias FROM plugin_aliases WHERE plugin_id = %s", (plugin_id,))
                 data, bootstrap_info = _package_import.import_package(
-                    data, slug=slug, version=version, filename=f"{slug}-{version}{_ext}",
+                    data, slug=slug, version=version, filename=f"{slug}-{version}{_variant_part}{_ext}",
                     build_signature=build_signature, keep_bootstrap=keep_bootstrap,
                     confirm_ref=confirm_ref, slug_aliases=[row[0] for row in cur.fetchall()],
                     skip_signature=skip_signature)
@@ -4045,6 +4091,12 @@ def _deploy_plugin_db_work(
             # fichier de même nom pour le même numéro ne s'écrasent pas (issue #62).
             _slug_part = _safe_segment(slug, "slug")
             _stored = filename if filename.startswith(f"{_slug_part}-") else f"{_slug_part}-{filename}"
+            # La variante aussi : le paquet Thunderbird 31 et le paquet Thunderbird 60
+            # d'un même numéro, envoyés sous le même nom, ne s'écrasent pas.
+            if host["variant"]:
+                _stem, _dot, _suffix = _stored.rpartition(".")
+                _stored = (f"{_stem}-{host['variant']}.{_suffix}" if _dot
+                           else f"{_stored}-{host['variant']}")
             rel_path = f"{device_type}/{version}_{_stored}"
 
             # Contrôles AVANT de persister le binaire (issue #132). Cette route
@@ -4064,7 +4116,7 @@ def _deploy_plugin_db_work(
             from app.admin.services import artifacts as _artifacts_svc
             try:
                 _artifacts_svc.check_overwrite(
-                    cur, device_type=device_type, platform_variant="", version=version,
+                    cur, device_type=device_type, platform_variant=host["variant"], version=version,
                     checksum=checksum, confirmed=overwrite, plugin_id=plugin_id)
             except _artifacts_svc.ArtifactTaken as e:
                 return JSONResponse({"ok": False, "error": str(e), "code": e.code},
@@ -4085,9 +4137,9 @@ def _deploy_plugin_db_work(
 
             # 5. Upsert artifact — use the persisted reference as canonical
             artifact_id = _artifacts_svc.create_artifact(
-                cur, device_type=device_type, platform_variant="", version=version,
+                cur, device_type=device_type, platform_variant=host["variant"], version=version,
                 s3_path=binary_ref, checksum=checksum, bootstrap_info=bootstrap_info,
-                plugin_id=plugin_id)
+                plugin_id=plugin_id, min_host_version=host["min"], max_host_version=host["max"])
             bootstrap_info, package_signature, package_provenance = _package_import.split_info(bootstrap_info)
             _audit_package_import(cur, route="api.plugin_deploy", artifact_id=artifact_id, slug=slug,
                                   version=version, checksum=checksum, provenance=package_provenance,
@@ -4112,6 +4164,13 @@ def _deploy_plugin_db_work(
                 RETURNING id
             """, (plugin_id, version, artifact_id, release_notes))
             version_id = cur.fetchone()[0]
+            if host["variant"]:
+                # Binaire borné par version d'hôte : rattaché à la version comme
+                # variante, à côté de l'autre binaire du même numéro (campagne par
+                # défaut, fiche du catalogue).
+                _catalog_svc.link_version_artifact(
+                    cur, plugin_version_id=version_id, artifact_id=artifact_id,
+                    platform_variant=host["variant"])
             if make_general:
                 previous_general, _ = _catalog_svc.set_general_version(cur, plugin_id, version_id)
                 try:
@@ -4156,7 +4215,8 @@ def _deploy_plugin_db_work(
             # mais laisse coexister les campagnes d'expérimentation (is_experiment).
             from app.admin.services import campaigns as _campaigns_svc
             _campaigns_svc.autocomplete_superseded(
-                cur, plugin_id=plugin_id, is_experiment=False, target_cohort_id=None)
+                cur, plugin_id=plugin_id, is_experiment=False, target_cohort_id=None,
+                artifact_id=artifact_id)
 
             rollout_config = None
             if strategy == "canary":
@@ -4256,7 +4316,8 @@ def _create_campaign_db_work(body: dict, db_url: str):
                 _campaigns_svc.autocomplete_superseded(
                     cur, plugin_id=plugin_id, is_experiment=is_experiment,
                     target_cohort_id=target_cohort_id,
-                    campaign_type=body.get("type", "plugin_update"))
+                    campaign_type=body.get("type", "plugin_update"),
+                    artifact_id=artifact_id)
 
             cur.execute(
                 """
@@ -5705,12 +5766,15 @@ def _serve_variant_by_filename(slug: str, filename: str):
         if not pid:
             return None
         cur.execute("""
-            SELECT a.s3_path, a.checksum
-            FROM plugin_version_artifacts pva
-            JOIN artifacts a ON a.id = pva.artifact_id
-            JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
-            WHERE pv.plugin_id = %s
-        """, (pid,))
+            SELECT a.s3_path, a.checksum FROM artifacts a
+            WHERE a.id IN (SELECT pva.artifact_id
+                           FROM plugin_version_artifacts pva
+                           JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
+                           WHERE pv.plugin_id = %(pid)s)
+               -- Artefact de variante du plugin, même sans version de catalogue (envoi
+               -- par l'assistant) : la directive de mise à jour le désigne par son nom.
+               OR (a.plugin_id = %(pid)s AND COALESCE(a.platform_variant, '') <> '')
+        """, {"pid": pid})
         for s3_path, checksum in cur.fetchall():
             if s3_path and os.path.basename(s3_path) == filename:
                 return _serve_binary_path(s3_path, filename, checksum)
@@ -5728,12 +5792,13 @@ def _variant_signature_by_filename(slug: str, filename: str):
         if not pid:
             return None
         cur.execute("""
-            SELECT a.s3_path, a.signature
-            FROM plugin_version_artifacts pva
-            JOIN artifacts a ON a.id = pva.artifact_id
-            JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
-            WHERE pv.plugin_id = %s
-        """, (pid,))
+            SELECT a.s3_path, a.signature FROM artifacts a
+            WHERE a.id IN (SELECT pva.artifact_id
+                           FROM plugin_version_artifacts pva
+                           JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
+                           WHERE pv.plugin_id = %(pid)s)
+               OR (a.plugin_id = %(pid)s AND COALESCE(a.platform_variant, '') <> '')
+        """, {"pid": pid})
         for s3_path, signature in cur.fetchall():
             if s3_path and os.path.basename(s3_path) == filename and isinstance(signature, dict):
                 return signature
@@ -5877,6 +5942,23 @@ def catalog_detail(request: Request, slug: str, exp: str | None = None, v: str |
                 """, (p["id"], general))
                 vrow = cur.fetchone()
 
+            # Binaires de la version générale bornés par version d'hôte (le paquet
+            # Thunderbird 31 et le paquet Thunderbird 60) : la page ne sait pas quel
+            # logiciel a le visiteur, elle propose chacun avec sa plage.
+            host_rows = []
+            if general:
+                cur.execute("""
+                    SELECT a.s3_path, a.min_host_version, a.max_host_version
+                    FROM plugin_versions pv
+                    JOIN plugin_version_artifacts pva ON pva.plugin_version_id = pv.id
+                    JOIN artifacts a ON a.id = pva.artifact_id
+                    WHERE pv.plugin_id = %s AND pv.version = %s
+                      AND (a.min_host_version IS NOT NULL OR a.max_host_version IS NOT NULL)
+                      AND a.s3_path IS NOT NULL AND a.s3_path <> ''
+                    ORDER BY a.id
+                """, (p["id"], general))
+                host_rows = cur.fetchall()
+
             cur.execute(
                 "SELECT COUNT(DISTINCT client_uuid) FROM plugin_installations WHERE plugin_id=%s AND status='active'",
                 (p["id"],),
@@ -5936,6 +6018,13 @@ def catalog_detail(request: Request, slug: str, exp: str | None = None, v: str |
 
         device_type = p.get("device_type") or ""
         file_ext = _DEVICE_TYPE_EXT.get(device_type)
+        _host = _host_bounds.host_name(device_type)
+        host_binaries = sorted(
+            ({"label": _host_bounds.label(_min, _max, _host),
+              "url": f"/catalog/{p['slug']}/download/{os.path.basename(_path)}",
+              "min": _min}
+             for _path, _min, _max in host_rows),
+            key=lambda item: _host_bounds.sort_key(item["min"]))
 
         updated_at = p.get("updated_at")
         if updated_at:
@@ -5970,6 +6059,7 @@ def catalog_detail(request: Request, slug: str, exp: str | None = None, v: str |
         return _catalog_templates.TemplateResponse(request, "catalog_detail.html", {
             "request": request, "plugin": plugin, "file_ext": file_ext,
             "word_manifest_url": manifest_download_url() if device_type == "word" else None,
+            "host_binaries": host_binaries,
             "experiments": experiments,
             # Lien d'essai suivi (?exp=<tag>) : la page le dit d'emblée.
             "trial_tag": exp if experiments else None,
