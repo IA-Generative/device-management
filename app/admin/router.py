@@ -2910,44 +2910,83 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
 _EXTENSION_ID_RE = re.compile(r"[A-Za-z0-9._@{}-]{1,64}")
 
 
+def _changelog_saisi(texte: str) -> str:
+    """Changelog saisi dans un formulaire → valeur JSON de la colonne plugins.changelog.
+
+    Un tableau JSON est gardé tel quel ; un autre texte devient une seule entrée,
+    comme à la création ; un champ vide, une liste vide.
+    """
+    texte = (texte or "").strip()
+    if not texte:
+        return "[]"
+    try:
+        valeur = json.loads(texte)
+    except ValueError:
+        valeur = None
+    if not isinstance(valeur, list):
+        valeur = [{"version": "0.0.0", "changes": [texte]}]
+    return json.dumps(valeur, ensure_ascii=False)
+
+
+def _texte_normalise(texte: str) -> str:
+    """Le navigateur renvoie les sauts de ligne d'un formulaire en CRLF : comparer sans eux."""
+    return (texte or "").replace("\r\n", "\n").strip()
+
+
+def _vers_onglet_edition(plugin_id: int, *, erreur: str = "") -> RedirectResponse:
+    """Retour à l'onglet « Editer » de la fiche, avec le message d'erreur s'il y en a un."""
+    suite = f"erreur={urllib.parse.quote(erreur)}" if erreur else "enregistre=1"
+    return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=edit&{suite}", status_code=303)
+
+
 @router.post("/catalog/{plugin_id}/edit")
 @require_admin
 async def catalog_plugin_edit(request: Request, plugin_id: int,
                               name: str = Form(...), description: str = Form(""),
                               intent: str = Form(""), key_features: str = Form(""),
                               changelog: str = Form(""),
+                              changelog_affiche: str = Form(""),
                               category: str = Form("productivity"),
                               homepage_url: str = Form(""),
                               support_email: str = Form(""),
                               extension_id: str = Form(""),
                               publisher: str = Form("DNUM"),
                               visibility: str = Form("public")):
+    name = name.strip()
+    if not name:
+        return _vers_onglet_edition(plugin_id, erreur="Le nom est obligatoire.")
     features = [f.strip() for f in key_features.split(",") if f.strip()] if key_features else []
     extension_id = extension_id.strip()
     if extension_id and not _EXTENSION_ID_RE.fullmatch(extension_id):
-        raise HTTPException(400, "Identifiant d'extension invalide : 64 caractères au plus, "
-                                 "lettres, chiffres et . _ - @ { }")
+        return _vers_onglet_edition(plugin_id, erreur="Identifiant d'extension invalide : 64 caractères "
+                                                      "au plus, lettres, chiffres et . _ - @ { }")
+    champs = dict(name=name, description=description, intent=intent, key_features=features,
+                  category=category, homepage_url=homepage_url, support_email=support_email,
+                  extension_id=extension_id or None, publisher=publisher, visibility=visibility)
+    # La page affiche le changelog mis en forme en texte, pas le JSON de la colonne : le
+    # renvoyer tel quel échouait (colonne JSONB) et faisait perdre TOUTE la modification,
+    # nom compris. On ne le réécrit donc que si la personne l'a changé.
+    if _texte_normalise(changelog) != _texte_normalise(changelog_affiche):
+        champs["changelog"] = _changelog_saisi(changelog)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            catalog_svc.update_plugin(cur, plugin_id,
-                                      name=name, description=description, intent=intent,
-                                      key_features=features, changelog=changelog,
-                                      category=category, homepage_url=homepage_url,
-                                      support_email=support_email,
-                                      extension_id=extension_id or None,
-                                      publisher=publisher,
-                                      visibility=visibility)
+            if not catalog_svc.update_plugin(cur, plugin_id, **champs):
+                raise HTTPException(404, "Plugin non trouve")
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="plugin.update",
                       resource_type="plugin", resource_id=str(plugin_id),
-                      payload={"name": name},
+                      payload={"name": name, "changelog_modifie": "changelog" in champs},
                       ip=request.client.host if request.client else None)
             conn.commit()
-        return RedirectResponse(f"/admin/catalog/{plugin_id}", status_code=303)
+        return _vers_onglet_edition(plugin_id)
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
-        raise HTTPException(400, str(e)) from e
+        logger.warning("édition du plugin %s refusée : %s", plugin_id, e)
+        return _vers_onglet_edition(plugin_id, erreur=f"Modification non enregistrée : {str(e).splitlines()[0]}")
     finally:
         conn.close()
 
@@ -4562,17 +4601,22 @@ async def catalog_alias_stats(request: Request, plugin_id: int):
 @router.post("/catalog/{plugin_id}/logo")
 @require_admin
 async def catalog_upload_logo(request: Request, plugin_id: int,
-                              logo: UploadFile = File(...)):
+                              logo: UploadFile | None = File(None)):
     """Upload plugin logo/mascot."""
     allowed_ext = {".png", ".jpg", ".jpeg", ".svg", ".webp"}
-    filename = logo.filename or ""
+    filename = (logo.filename if logo else "") or ""
+    if not filename:
+        return _vers_onglet_edition(plugin_id, erreur="Choisissez d'abord un fichier d'image.")
     ext = os.path.splitext(filename)[1].lower()
     if ext not in allowed_ext:
-        return HTMLResponse(f'<div class="dm-flash dm-flash--error">Format non supporte ({ext}). Utiliser PNG, JPG, SVG ou WebP.</div>')
+        return _vers_onglet_edition(plugin_id, erreur=f"Format non supporté ({ext or 'sans extension'}) : "
+                                                      "utiliser PNG, JPG, SVG ou WebP.")
 
     data = await logo.read()
     if len(data) > 2 * 1024 * 1024:
-        return HTMLResponse('<div class="dm-flash dm-flash--error">Fichier trop volumineux (max 2 Mo).</div>')
+        return _vers_onglet_edition(plugin_id, erreur="Fichier trop volumineux (2 Mo au plus).")
+    if not data:
+        return _vers_onglet_edition(plugin_id, erreur="Le fichier est vide.")
 
     import base64 as _b64
     mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -4582,21 +4626,22 @@ async def catalog_upload_logo(request: Request, plugin_id: int,
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            plugin = catalog_svc.get_plugin(cur, plugin_id)
-            if not plugin:
+            if not catalog_svc.update_plugin(cur, plugin_id, icon_url=data_url):
                 raise HTTPException(404, "Plugin non trouve")
-
-            catalog_svc.update_plugin(cur, plugin_id, icon_url=data_url)
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="plugin.logo.upload",
                       resource_type="plugin", resource_id=str(plugin_id),
                       payload={"filename": filename, "size": len(data)},
                       ip=request.client.host if request.client else None)
             conn.commit()
-        return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=edit", status_code=303)
+        return _vers_onglet_edition(plugin_id)
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
-        return HTMLResponse(f'<div class="dm-flash dm-flash--error">Erreur: {e}</div>')
+        logger.warning("logo du plugin %s refusé : %s", plugin_id, e)
+        return _vers_onglet_edition(plugin_id, erreur=f"Logo non enregistré : {str(e).splitlines()[0]}")
     finally:
         conn.close()
 
