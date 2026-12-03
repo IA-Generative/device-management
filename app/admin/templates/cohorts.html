@@ -5,30 +5,19 @@
 
 <!-- Create cohort form -->
 <details style="margin-bottom: 1.5rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;">
-  <summary style="cursor: pointer; font-weight: 600;">+ Creer une cohorte</summary>
+  <summary style="cursor: pointer; font-weight: 600;">+ Creer une cohorte manuelle</summary>
   <form hx-post="/admin/cohorts" hx-target="#cohort-list" hx-swap="outerHTML"
         style="margin-top: 1rem;">
-    <div class="dm-grid-2">
-      <div class="dm-form-row">
-        <label class="dm-label" for="name">Nom</label>
-        <input class="dm-input" id="name" name="name" required placeholder="ex: pilotes-dsi">
-      </div>
-      <div class="dm-form-row">
-        <label class="dm-label" for="type">Type</label>
-        <select class="dm-select" id="type" name="type" style="width: 100%;">
-          <option value="manual">Manuel (liste emails/UUIDs)</option>
-          <option value="percentage">Pourcentage</option>
-          <option value="email_pattern">Pattern email (regex)</option>
-          <option value="keycloak_group">Groupe Keycloak</option>
-        </select>
-      </div>
+    <div class="dm-form-row">
+      <label class="dm-label" for="name">Nom</label>
+      <input class="dm-input" id="name" name="name" required placeholder="ex: pilotes-dsi">
     </div>
     <div class="dm-form-row">
       <label class="dm-label" for="description">Description</label>
       <input class="dm-input" id="description" name="description" placeholder="Description optionnelle">
     </div>
     <div class="dm-form-row">
-      <label class="dm-label" for="members">Membres (un par ligne, pour type manuel)</label>
+      <label class="dm-label" for="members">Membres (un par ligne)</label>
       <textarea class="dm-input" id="members" name="members" rows="3"
                 placeholder="email1@example.com&#10;email2@example.com"></textarea>
     </div>

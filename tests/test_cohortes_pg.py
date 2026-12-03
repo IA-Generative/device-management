@@ -189,3 +189,23 @@ def test_member_line_with_an_at_sign_is_an_address_when_members_are_added(base):
                          follow_redirects=False)
     assert res.status_code == 303
     assert _members_shown(base, cohort_id) == _MEMBERS
+
+
+# ── L'écran ne crée que ce qu'il sait créer complet ──────────────────────────
+
+def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
+    form = _page(base, "/admin/cohorts").split('hx-post="/admin/cohorts"')[1].split("</form>")[0]
+    assert 'name="type"' not in form
+    assert 'name="name"' in form and 'name="members"' in form
+
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    assert base.sql("SELECT type FROM cohorts WHERE name = 'it-cohortes-saisie'") == [("manual",)]
+    assert _members_shown(base, _cohort_id(base, "it-cohortes-saisie")) == {("email", _ALICE)}
+
+
+@pytest.mark.parametrize("type", ["percentage", "email_pattern", "keycloak_group", "inconnu"])
+def test_cohort_of_another_type_is_refused_and_nothing_is_created(base, type):
+    res = _create_cohort(base, "it-cohortes-refusee", type=type, members=_ALICE)
+    assert res.status_code == 400
+    assert "manuelle" in res.json()["detail"]
+    assert base.sql("SELECT count(*) FROM cohorts WHERE name = 'it-cohortes-refusee'") == [(0,)]

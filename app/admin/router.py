@@ -890,16 +890,19 @@ async def cohorts_list(request: Request):
 @router.post("/cohorts")
 @require_admin
 async def cohorts_create(request: Request, name: str = Form(...),
-                         type: str = Form(...), description: str = Form(""),
+                         type: str = Form("manual"), description: str = Form(""),
                          members: str = Form("")):
+    # Les autres types exigent une configuration que cet écran ne saisit pas :
+    # créés ici, ils n'admettaient personne.
+    if type != "manual":
+        raise HTTPException(400, "Cet écran ne crée que des cohortes manuelles.")
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             cohort_id = cohorts_svc.create_cohort(
                 cur, name=name, description=description, type=type,
             )
-            if type == "manual":
-                cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
+            cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
 
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.create",
