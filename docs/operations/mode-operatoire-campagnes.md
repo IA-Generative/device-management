@@ -193,8 +193,8 @@ VALUES (
 > **Config illisible.** Une cohorte dont `config` ne se lit pas pour son type (`percentage` absent
 > ou non entier, `pattern` absent ou non compilable, `group_name` absent ou vide) n'admet personne.
 > Le serveur la laisse de côté, journalise un WARNING `cohort <id> (<nom>, type <type>) ignored:
-> <raison>` (au plus une fois toutes les 10 minutes par cohorte et par processus) et évalue les autres cohortes
-> normalement.
+> <raison>` (au plus une fois toutes les 10 minutes par cohorte, par raison et par processus) et évalue
+> les autres cohortes normalement.
 
 ---
 
