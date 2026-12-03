@@ -35,6 +35,7 @@ _INVALID = [
     ("percentage", {"percentage": "abc"}, "percentage is not an integer"),
     ("percentage", {"percentage": 12.5}, "percentage is not an integer"),
     ("percentage", {"percentage": True}, "percentage is not an integer"),
+    ("percentage", {"percentage": [10]}, "percentage is not an integer"),
     ("percentage", {"percentage": ""}, "percentage is missing"),
     ("percentage", {}, "percentage is missing"),
     ("percentage", [5], "config is not a JSON object"),
@@ -48,7 +49,7 @@ _INVALID = [
     ("keycloak_group", {"group_name": ""}, "group_name is missing"),
 ]
 
-# (type, config lisible, adresse du poste, admis ?) : évaluée comme avant, sans journal.
+# (type, config lisible, adresse du poste, admis ?) : aucune n'est journalisée.
 _READABLE = [
     ("percentage", {"percentage": 0}, "alice@example.org", False),
     ("percentage", {"percentage": -5}, "alice@example.org", False),
@@ -126,6 +127,22 @@ def test_readable_config_is_evaluated_without_a_warning(fixt, mod, caplog, ctype
         matched = mod._resolve_device_cohorts(fixt.cur, email=email, client_uuid=str(uuid.uuid4()))
     assert (cohort in matched) is admitted
     assert _warnings_about(caplog, "it-cohortes-lisible") == []
+
+
+def test_reach_count_agrees_with_config_on_a_percentage_that_is_not_an_integer(fixt, mod):
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    devices = [fixt.device("0.9.0") for _ in range(40)]
+    # Tronqué à 99, ce pourcentage admettrait presque tous les postes.
+    cohort = _cohort(fixt.cur, "it-cohortes-invalide", "percentage", {"percentage": 99.5})
+    campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
+
+    served = [u for u in devices if cohort in mod._resolve_device_cohorts(fixt.cur, email="", client_uuid=u)]
+    reach = campaigns.campaign_reach(fixt.cur, campaign_id)
+
+    assert served == []
+    assert reach["eligible"] == 0
+    assert any("ne contient personne" in note for note in reach["notes"])
 
 
 @pytest.fixture

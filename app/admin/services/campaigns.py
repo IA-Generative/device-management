@@ -263,10 +263,7 @@ def _cohort_matcher(cur, cohort_id, cohort_type, cohort_config):
             (emails if id_type == "email" else uuids).add(str(id_value))
         return (lambda u, e: (e or "") in emails or (u or "") in uuids), None
     if cohort_type == "percentage":
-        try:
-            pct = int(config.get("percentage", 0))
-        except (TypeError, ValueError):
-            pct = 0
+        pct = update_rules.cohort_percentage(config.get("percentage")) or 0
         note = None
         if pct <= 0:
             note = "La cohorte « pourcentage » visée n'a pas de pourcentage : elle ne contient personne."

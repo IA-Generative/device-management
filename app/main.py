@@ -1153,19 +1153,6 @@ def _warn_invalid_cohort(cohort_id: int, name: str, ctype: str, reason: str) -> 
     logger.warning("cohort %s (%s, type %s) ignored: %s", cohort_id, name, ctype, reason)
 
 
-def _cohort_percentage(raw) -> int | None:
-    """The percentage of a cohort config as an integer, or None when it is not one.
-
-    int() alone would truncate 12.5 to 12 and read true as 1.
-    """
-    if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
-        return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
-
-
 def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
     """Return a list of cohort IDs the device belongs to.
 
@@ -1229,7 +1216,7 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
             if raw_pct is None or raw_pct == "":
                 _warn_invalid_cohort(cohort_id, name, ctype, "percentage is missing")
                 continue
-            pct = _cohort_percentage(raw_pct)
+            pct = _update_rules.cohort_percentage(raw_pct)
             if pct is None:
                 _warn_invalid_cohort(cohort_id, name, ctype, "percentage is not an integer")
                 continue
