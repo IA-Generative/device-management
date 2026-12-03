@@ -535,6 +535,10 @@ client, la directive a exactement la même forme ; **deux règles changent** :
 | `artifact_url` | `/catalog/{slug}/download` (dernière main) | `/catalog/{slug}/download/{slug}-{version}.{ext}` (épinglée) |
 | Effet d'un downgrade | passe par le `rollback` déclaré | la cible est servie telle quelle |
 
+**Cible obligatoire.** Une campagne d'expérimentation vise une cohorte existante, non `percentage`
+(voir le mode opératoire, §3.3). Le formulaire de campagne et `POST /api/campaigns` refusent les
+autres cibles avec un 400.
+
 **Ordre des versions en campagne générale.** Le serveur compare les pré-versions comme semver :
 `1.6.0-rc.2` < `1.6.0-rc.10` < `1.6.0`, la partie numérique d'un identifiant étant lue comme un
 nombre (`rc2` < `rc10`) et les métadonnées de build (`+abc`) ignorées. Une « rc » en campagne
@@ -822,6 +826,9 @@ sequenceDiagram
 
     API-->>P: 200 JSON
 ```
+
+Une cohorte dont `config` ne se lit pas pour son type n'admet personne : elle est ignorée avec un
+WARNING, et les autres cohortes sont évaluées normalement.
 
 ### 6.1 Précédence — une seule campagne gagne
 

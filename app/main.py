@@ -52,6 +52,7 @@ from . import observability as _observability
 from . import resilience as _resilience
 from . import runtime_config
 from .admin.services import catalog as _catalog_svc
+from .admin.services import cohorts as _cohorts_svc
 from .admin.services import communications as _comms_svc
 from .postgres_queue import PostgresQueue, QueueJob
 from .s3 import s3_client
@@ -1119,6 +1120,12 @@ _KC_GROUP_CACHE: dict[str, tuple[float, set]] = {}
 _KC_GROUP_CACHE_TTL = 300.0  # 5 minutes
 _KC_GROUP_CACHE_LOCK = threading.Lock()
 
+# /config evaluates every cohort for every request of every device: a cohort
+# whose config cannot be read is reported once per interval, not once per request.
+_INVALID_COHORT_LOG_INTERVAL = 600.0
+_INVALID_COHORT_LOGGED_AT: dict[tuple[int, str], float] = {}
+_INVALID_COHORT_LOG_LOCK = threading.Lock()
+
 
 # ---- Enriched config helpers
 
@@ -1136,16 +1143,29 @@ def _infer_platform_variant(platform_type: str, platform_version: str, manifest_
     return None
 
 
+def _warn_invalid_cohort(cohort_id: int, name: str, ctype: str, reason: str) -> None:
+    now = time.monotonic()
+    with _INVALID_COHORT_LOG_LOCK:
+        last = _INVALID_COHORT_LOGGED_AT.get((cohort_id, reason))
+        if last is not None and now - last < _INVALID_COHORT_LOG_INTERVAL:
+            return
+        _INVALID_COHORT_LOGGED_AT[(cohort_id, reason)] = now
+    logger.warning("cohort %s (%s, type %s) ignored: %s", cohort_id, name, ctype, reason)
+
+
 def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
     """Return a list of cohort IDs the device belongs to.
 
     Gracefully returns [] if the migration tables don't exist yet.
     Uses a single JOIN to resolve manual cohorts instead of N+1 queries.
+    A cohort whose config cannot be read for its type admits nobody and is
+    logged; the other cohorts are still evaluated.
     """
     try:
-        cur.execute("SELECT id, type, config FROM cohorts")
+        cur.execute("SELECT id, type, config, name FROM cohorts")
         cohorts = cur.fetchall()
     except Exception:
+        logger.exception("cohorts could not be read: the device is treated as outside every cohort")
         return []
 
     if not cohorts:
@@ -1170,38 +1190,62 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
             )
             manual_matched = {row[0] for row in cur.fetchall()}
         except Exception:
-            pass
+            logger.exception("cohort members could not be read: manual cohorts admit nobody for this request")
 
     matched: list[int] = []
     for row in cohorts:
         cohort_id, ctype, cconfig = row[0], row[1], row[2] or {}
-        if isinstance(cconfig, str):
-            try:
-                cconfig = json.loads(cconfig)
-            except Exception:
-                cconfig = {}
+        name = row[3] if len(row) > 3 else ""
 
         if ctype == "manual":
             if cohort_id in manual_matched:
                 matched.append(cohort_id)
+            continue
 
-        elif ctype == "percentage":
-            pct = int(cconfig.get("percentage", 0))
+        if isinstance(cconfig, str):
+            try:
+                cconfig = json.loads(cconfig)
+            except (ValueError, RecursionError):
+                pass
+        if not isinstance(cconfig, dict):
+            _warn_invalid_cohort(cohort_id, name, ctype, "config is not a JSON object")
+            continue
+
+        if ctype == "percentage":
+            raw_pct = cconfig.get("percentage")
+            if raw_pct is None or raw_pct == "":
+                _warn_invalid_cohort(cohort_id, name, ctype, "percentage is missing")
+                continue
+            pct = _update_rules.cohort_percentage(raw_pct)
+            if pct is None:
+                _warn_invalid_cohort(cohort_id, name, ctype, "percentage is not an integer")
+                continue
             if _update_rules.percentage_cohort_admits(client_uuid, pct):
                 matched.append(cohort_id)
 
         elif ctype == "email_pattern":
-            pattern = str(cconfig.get("pattern", ""))
-            if pattern:
-                try:
-                    if re.match(pattern, email or "", re.IGNORECASE):
-                        matched.append(cohort_id)
-                except Exception:
-                    pass
+            raw_pattern = cconfig.get("pattern")
+            pattern = "" if raw_pattern is None else str(raw_pattern)
+            if not pattern:
+                _warn_invalid_cohort(cohort_id, name, ctype, "pattern is missing")
+                continue
+            try:
+                admitted = re.match(pattern, email or "", re.IGNORECASE)
+            except Exception:
+                # Not only re.error: a huge repeat count raises OverflowError,
+                # deep nesting RecursionError.
+                _warn_invalid_cohort(cohort_id, name, ctype, "pattern does not compile")
+                continue
+            if admitted:
+                matched.append(cohort_id)
 
         elif ctype == "keycloak_group":
-            group_name = str(cconfig.get("group_name", ""))
-            if group_name and email:
+            raw_group = cconfig.get("group_name")
+            group_name = "" if raw_group is None else str(raw_group)
+            if not group_name:
+                _warn_invalid_cohort(cohort_id, name, ctype, "group_name is missing")
+                continue
+            if email:
                 now = time.time()
                 group_emails: set | None = None
                 with _KC_GROUP_CACHE_LOCK:
@@ -3219,6 +3263,8 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                         except Exception:
                             logger.debug("campaign_device_status upsert skipped (table may not exist)")
         except Exception:
+            logger.exception("config enrichment failed: update directive, cohort flags and "
+                             "communications are left out of this response")
             update_directive = None
             flags = {}
             communications = []
@@ -3283,6 +3329,8 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                 finally:
                     conn.close()
             except Exception:
+                logger.exception("config enrichment failed: update directive, flags and "
+                                 "communications are left out of this response")
                 update_directive = None
                 flags = {}
                 forced_flags = {}
@@ -4307,6 +4355,8 @@ def _create_campaign_db_work(body: dict, db_url: str):
             is_experiment = bool(body.get("is_experiment", False))
             priority = int(body.get("priority", 0) or 0)
             target_cohort_id = body.get("target_cohort_id")
+            if is_experiment:
+                _cohorts_svc.validate_experiment_cohort(cur, target_cohort_id)
 
             # Auto-complétion scopée (voir campaigns_svc.autocomplete_superseded) :
             # une release générale supersede les non-expé du plugin ; une expé ne
@@ -4346,6 +4396,8 @@ def _create_campaign_db_work(body: dict, db_url: str):
             campaign_id = cur.fetchone()[0]
         conn.close()
         return JSONResponse({"ok": True, "campaign_id": campaign_id}, status_code=201)
+    except _cohorts_svc.TargetError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 

@@ -1,0 +1,351 @@
+"""Intégration (vrai Postgres) — le ciblage par cohorte ne tombe plus en panne en silence.
+
+Une cohorte mal configurée retirait la directive de mise à jour, les flags et
+les communications à tous les postes, sans journal : `/config` évalue toutes
+les cohortes pour chaque poste, et l'erreur de l'une emportait la réponse.
+
+Marqué `integration`. Même montage que tests/test_deploy_guidance_pg.py.
+"""
+# ruff: noqa: F811 — les fixtures importées sont redéclarées en paramètres de test
+from __future__ import annotations
+
+import json
+import logging
+import re
+import uuid
+
+import pytest
+
+from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
+    _SLUG,
+    _TOKEN,
+    _db_url,
+    _page,
+    fixt,
+    mod,
+    site,
+)
+
+pytestmark = pytest.mark.integration
+
+_ALICE = "alice@example.org"
+
+# (type, config illisible pour ce type, motif journalisé)
+_INVALID = [
+    ("percentage", {"percentage": "abc"}, "percentage is not an integer"),
+    ("percentage", {"percentage": 12.5}, "percentage is not an integer"),
+    ("percentage", {"percentage": True}, "percentage is not an integer"),
+    ("percentage", {"percentage": [10]}, "percentage is not an integer"),
+    ("percentage", {"percentage": ""}, "percentage is missing"),
+    ("percentage", {}, "percentage is missing"),
+    ("percentage", [5], "config is not a JSON object"),
+    ("email_pattern", {}, "pattern is missing"),
+    ("email_pattern", {"pattern": ""}, "pattern is missing"),
+    ("email_pattern", {"pattern": None}, "pattern is missing"),
+    ("email_pattern", {"pattern": "("}, "pattern does not compile"),
+    # Refusé par `re` avec une autre exception que re.error.
+    ("email_pattern", {"pattern": "a{99999999999}"}, "pattern does not compile"),
+    ("email_pattern", "pas un objet", "config is not a JSON object"),
+    ("keycloak_group", {}, "group_name is missing"),
+    ("keycloak_group", {"group_name": ""}, "group_name is missing"),
+]
+
+# (type, config lisible, adresse du poste, admis ?) : aucune n'est journalisée.
+_READABLE = [
+    ("percentage", {"percentage": 0}, "alice@example.org", False),
+    ("percentage", {"percentage": -5}, "alice@example.org", False),
+    ("percentage", {"percentage": 150}, "alice@example.org", True),
+    ("percentage", {"percentage": "100"}, "alice@example.org", True),
+    ("percentage", {"percentage": 100.0}, "alice@example.org", True),
+    # Config enregistrée comme une chaîne JSON qui contient l'objet.
+    ("percentage", json.dumps({"percentage": 100}), "alice@example.org", True),
+    ("email_pattern", {"pattern": r".*@example\.org"}, "alice@example.org", True),
+    ("email_pattern", {"pattern": r".*@example\.org"}, "bob@example.com", False),
+    # Un motif qui n'est pas du texte est lu comme son écriture.
+    ("email_pattern", {"pattern": 123}, "123.alice@example.org", True),
+    ("keycloak_group", {"group_name": "pilotes"}, "alice@example.org", False),
+]
+
+
+def _cohort(cur, name: str, type: str, config, members=()) -> int:
+    cur.execute("INSERT INTO cohorts (name, description, type, config) VALUES (%s, '', %s, %s) RETURNING id",
+                (name, type, json.dumps(config)))
+    cohort_id = cur.fetchone()[0]
+    for id_type, value in members:
+        cur.execute("INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value) VALUES (%s, %s, %s)",
+                    (cohort_id, id_type, value))
+    return cohort_id
+
+
+@pytest.mark.parametrize("ctype, config", [(ctype, config) for ctype, config, _ in _INVALID])
+def test_invalid_cohort_is_left_out_and_the_valid_ones_still_match(fixt, mod, ctype, config):
+    # Lue en premier : les cohortes qui la suivent doivent rester évaluées.
+    broken = _cohort(fixt.cur, "it-cohortes-invalide", ctype, config)
+    manual = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("email", _ALICE)])
+    everyone = _cohort(fixt.cur, "it-cohortes-tous", "percentage", {"percentage": 100})
+    pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": r".*@example\.org"})
+
+    matched = mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=str(uuid.uuid4()))
+
+    assert {manual, everyone, pattern} <= set(matched)
+    assert broken not in matched
+
+
+def _warnings_about(caplog, cohort_name: str) -> list[str]:
+    return [r.getMessage() for r in caplog.records
+            if r.name == "device-management" and r.levelno == logging.WARNING
+            and cohort_name in r.getMessage()]
+
+
+@pytest.mark.parametrize("ctype, config, reason", _INVALID)
+def test_invalid_cohort_is_logged_once_per_ten_minutes(fixt, mod, caplog, monkeypatch, ctype, config, reason):
+    clock = [50_000.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+    broken = _cohort(fixt.cur, "it-cohortes-invalide", ctype, config)
+    client_uuid = str(uuid.uuid4())
+
+    def resolve():
+        mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=client_uuid)
+
+    with caplog.at_level(logging.WARNING, logger="device-management"):
+        resolve()
+        resolve()
+        [message] = _warnings_about(caplog, "it-cohortes-invalide")
+        assert message == f"cohort {broken} (it-cohortes-invalide, type {ctype}) ignored: {reason}"
+        assert _ALICE not in message and client_uuid not in message
+
+        clock[0] += 599
+        resolve()
+        assert len(_warnings_about(caplog, "it-cohortes-invalide")) == 1
+        clock[0] += 2
+        resolve()
+        assert len(_warnings_about(caplog, "it-cohortes-invalide")) == 2
+
+
+@pytest.mark.parametrize("ctype, config, email, admitted", _READABLE)
+def test_readable_config_is_evaluated_without_a_warning(fixt, mod, caplog, ctype, config, email, admitted):
+    cohort = _cohort(fixt.cur, "it-cohortes-lisible", ctype, config)
+    with caplog.at_level(logging.WARNING, logger="device-management"):
+        matched = mod._resolve_device_cohorts(fixt.cur, email=email, client_uuid=str(uuid.uuid4()))
+    assert (cohort in matched) is admitted
+    assert _warnings_about(caplog, "it-cohortes-lisible") == []
+
+
+def test_reach_count_agrees_with_config_on_a_percentage_that_is_not_an_integer(fixt, mod):
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    devices = [fixt.device("0.9.0") for _ in range(40)]
+    # Tronqué à 99, ce pourcentage admettrait presque tous les postes.
+    cohort = _cohort(fixt.cur, "it-cohortes-invalide", "percentage", {"percentage": 99.5})
+    campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
+
+    served = [u for u in devices if cohort in mod._resolve_device_cohorts(fixt.cur, email="", client_uuid=u)]
+    reach = campaigns.campaign_reach(fixt.cur, campaign_id)
+
+    assert served == []
+    assert reach["eligible"] == 0
+    assert any("ne contient personne" in note for note in reach["notes"])
+
+
+def test_reach_count_agrees_with_config_on_a_null_pattern(fixt, mod):
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    # Lu comme du texte, un motif nul deviendrait l'expression « None », que cette adresse satisfait.
+    email = "none.dupont@example.org"
+    device = fixt.device("0.9.0", email=email)
+    cohort = _cohort(fixt.cur, "it-cohortes-invalide", "email_pattern", {"pattern": None})
+    campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
+
+    served = cohort in mod._resolve_device_cohorts(fixt.cur, email=email, client_uuid=device)
+    reach = campaigns.campaign_reach(fixt.cur, campaign_id)
+
+    assert not served
+    assert reach["eligible"] == 0
+    assert any("vide ou invalide" in note for note in reach["notes"])
+
+
+@pytest.fixture
+def base(site):
+    """`site`, débarrassé avant et après de ce que ces tests écrivent hors de son plugin."""
+    def clean():
+        site.sql("DELETE FROM communications WHERE title LIKE %s", ("it-cohortes-%",))
+        site.sql("DELETE FROM feature_flags WHERE plugin_slug = %s", (_SLUG,))
+        site.sql("DELETE FROM campaigns WHERE target_cohort_id IN (SELECT id FROM cohorts WHERE name LIKE %s)",
+                 ("it-cohortes-%",))
+        site.sql("DELETE FROM cohorts WHERE name LIKE %s", ("it-cohortes-%",))
+    clean()
+    try:
+        yield site
+    finally:
+        clean()
+
+
+def _config(site, *, email: str = "", plugin_version: str = "0.9.0") -> dict:
+    headers = {"X-Plugin-Version": plugin_version, "X-Platform-Type": "thunderbird",
+               "X-Platform-Version": "140.0", "X-Client-UUID": str(uuid.uuid4())}
+    if email:
+        headers["X-User-Email"] = email
+    res = site.http.get(f"/config/{_SLUG}/config.json", headers=headers)
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
+    # Créée avant les autres, donc lue en premier.
+    base.sql("INSERT INTO cohorts (name, description, type, config) VALUES ('it-cohortes-invalide', '', 'percentage', %s)",
+             (json.dumps({"percentage": "abc"}),))
+    assert base.upload("1.0.0", target_mode="emails", emails=_ALICE).status_code == 303
+    [(pilots,)] = base.sql("SELECT target_cohort_id FROM campaigns WHERE plugin_id = %s", (base.plugin_id,))
+    [(flag,)] = base.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) RETURNING id",
+                         (_SLUG,))
+    base.sql("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, true)", (flag, pilots))
+    base.sql("""INSERT INTO communications (type, title, body, target_cohort_id, status)
+                VALUES ('announcement', 'it-cohortes-annonce', 'Pour les pilotes', %s, 'active')""", (pilots,))
+
+    body = _config(base, email=_ALICE)
+
+    assert body["update"]["target_version"] == "1.0.0"
+    assert body["features"]["it_cohortes_pilote"] is True
+    assert "it-cohortes-annonce" in [c["title"] for c in body["communications"]]
+
+
+# Plus de 30 caractères et des tirets : rangée comme UUID d'installation avant.
+_LONG_ADDRESS = "jean-pierre.dupont-martin@interieur.gouv.fr"
+_UUID = "3f2b8c1e-9d4a-4e6f-8a1b-2c3d4e5f6a7b"
+_MEMBER_LINES = f"{_LONG_ADDRESS}\n{_UUID}\n  alice@example.org  \n\npilote\nposte-de-recette-sans-arobase-0001\n"
+_MEMBERS = {("email", _LONG_ADDRESS), ("client_uuid", _UUID), ("email", "alice@example.org"),
+            # Sans arobase, le classement d'avant reste : tiret et plus de 30 caractères = UUID.
+            ("email", "pilote"), ("client_uuid", "poste-de-recette-sans-arobase-0001")}
+
+
+def _create_cohort(site, name: str, **fields):
+    _page(site, "/admin/cohorts")     # pose la session d'administration
+    return site.http.post("/admin/cohorts", data={"name": name, **fields}, follow_redirects=False)
+
+
+def _cohort_id(site, name: str) -> int:
+    [(cohort_id,)] = site.sql("SELECT id FROM cohorts WHERE name = %s", (name,))
+    return cohort_id
+
+
+def _members_shown(site, cohort_id: int) -> set:
+    html = _page(site, f"/admin/cohorts/{cohort_id}")
+    return set(re.findall(r"<td>(email|client_uuid)</td>\s*<td><code>([^<]+)</code></td>", html))
+
+
+def test_member_line_with_an_at_sign_is_an_address_when_the_cohort_is_created(base):
+    assert _create_cohort(base, "it-cohortes-saisie", type="manual", members=_MEMBER_LINES).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    assert _members_shown(base, cohort_id) == _MEMBERS
+
+    assert base.upload("1.0.0", target_mode="existing", cohort_id=str(cohort_id)).status_code == 303
+    assert _config(base, email=_LONG_ADDRESS)["update"]["target_version"] == "1.0.0"
+    assert _config(base, email="bob@example.org")["update"] is None
+
+
+def test_member_line_with_an_at_sign_is_an_address_when_members_are_added(base):
+    assert _create_cohort(base, "it-cohortes-saisie", type="manual").status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    res = base.http.post(f"/admin/cohorts/{cohort_id}/members", data={"members": _MEMBER_LINES},
+                         follow_redirects=False)
+    assert res.status_code == 303
+    assert _members_shown(base, cohort_id) == _MEMBERS
+
+
+def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
+    form = _page(base, "/admin/cohorts").split('hx-post="/admin/cohorts"')[1].split("</form>")[0]
+    assert 'name="type"' not in form
+    assert 'name="name"' in form and 'name="members"' in form
+
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    assert base.sql("SELECT type FROM cohorts WHERE name = 'it-cohortes-saisie'") == [("manual",)]
+    assert _members_shown(base, _cohort_id(base, "it-cohortes-saisie")) == {("email", _ALICE)}
+
+
+@pytest.mark.parametrize("type", ["percentage", "email_pattern", "keycloak_group", "inconnu"])
+def test_cohort_of_another_type_is_refused_and_nothing_is_created(base, type):
+    res = _create_cohort(base, "it-cohortes-refusee", type=type, members=_ALICE)
+    assert res.status_code == 400
+    assert "manuelle" in res.json()["detail"]
+    assert base.sql("SELECT count(*) FROM cohorts WHERE name = 'it-cohortes-refusee'") == [(0,)]
+
+
+_REFUSED_TARGETS = [
+    ("none", "pas tout le parc"),
+    ("unknown", "Cohorte introuvable"),
+    ("percentage", "cohorte en pourcentage"),
+]
+
+
+@pytest.fixture
+def targets(base):
+    """Un artefact publié et les cibles possibles d'une campagne : {nom: target_cohort_id}."""
+    assert base.upload("1.0.0", action="publish_only").status_code == 303
+    [(base.artifact_id,)] = base.sql("SELECT artifact_id FROM plugin_versions WHERE plugin_id = %s",
+                                     (base.plugin_id,))
+    insert = "INSERT INTO cohorts (name, description, type, config) VALUES (%s, '', %s, %s) RETURNING id"
+    [(pilots,)] = base.sql(insert, ("it-cohortes-pilotes", "manual", "{}"))
+    [(share,)] = base.sql(insert, ("it-cohortes-dix", "percentage", json.dumps({"percentage": 10})))
+    base.targets = {"none": None, "unknown": 2147483000, "percentage": share, "manual": pilots}
+    return base
+
+
+def _campaigns_created(site) -> list:
+    return site.sql("""SELECT status, is_experiment, target_cohort_id FROM campaigns
+                       WHERE name = 'it-cohortes-essai'""")
+
+
+def _campaign_form(site, target: str, **fields):
+    cohort_id = site.targets[target]
+    _page(site, "/admin/campaigns")     # pose la session d'administration
+    return site.http.post("/admin/campaigns", follow_redirects=False, data={
+        "name": "it-cohortes-essai", "artifact_id": str(site.artifact_id),
+        "target_cohort_id": "" if cohort_id is None else str(cohort_id), **fields})
+
+
+@pytest.mark.parametrize("start_status", ["draft", "active"])
+@pytest.mark.parametrize("target, message", _REFUSED_TARGETS)
+def test_campaign_form_refuses_an_experiment_without_an_explicit_cohort(targets, target, message, start_status):
+    res = _campaign_form(targets, target, is_experiment="true", start_status=start_status)
+    assert res.status_code == 400
+    assert message in res.json()["detail"]
+    assert _campaigns_created(targets) == []
+
+
+def test_campaign_form_creates_an_experiment_on_a_manual_cohort_and_ordinary_campaigns(targets):
+    assert _campaign_form(targets, "manual", is_experiment="true", start_status="active").status_code == 303
+    assert _campaigns_created(targets) == [("active", True, targets.targets["manual"])]
+    targets.sql("DELETE FROM campaigns WHERE name = 'it-cohortes-essai'")
+
+    for target in ("none", "percentage"):
+        assert _campaign_form(targets, target).status_code == 303
+    assert sorted(_campaigns_created(targets), key=str) == sorted(
+        [("draft", False, None), ("draft", False, targets.targets["percentage"])], key=str)
+
+
+def _campaign_api(site, target: str, **body):
+    return site.http.post("/api/campaigns", headers={"X-Admin-Token": _TOKEN}, json={
+        "name": "it-cohortes-essai", "plugin_id": site.plugin_id, "artifact_id": site.artifact_id,
+        "target_cohort_id": site.targets[target], **body})
+
+
+@pytest.mark.parametrize("status", ["draft", "active"])
+@pytest.mark.parametrize("target, message", [*_REFUSED_TARGETS, ("not-a-number", "Cohorte invalide")])
+def test_campaign_api_refuses_an_experiment_without_an_explicit_cohort(targets, target, message, status):
+    targets.targets["not-a-number"] = "pilotes"
+    res = _campaign_api(targets, target, is_experiment=True, status=status)
+    assert res.status_code == 400
+    body = res.json()
+    assert body["ok"] is False and message in body["error"]
+    assert _campaigns_created(targets) == []
+
+
+def test_campaign_api_creates_an_experiment_on_a_manual_cohort_and_ordinary_campaigns(targets):
+    assert _campaign_api(targets, "manual", is_experiment=True, status="active").status_code == 201
+    assert _campaigns_created(targets) == [("active", True, targets.targets["manual"])]
+    targets.sql("DELETE FROM campaigns WHERE name = 'it-cohortes-essai'")
+
+    for target in ("none", "percentage"):
+        assert _campaign_api(targets, target).status_code == 201
+    assert sorted(_campaigns_created(targets), key=str) == sorted(
+        [("draft", False, None), ("draft", False, targets.targets["percentage"])], key=str)

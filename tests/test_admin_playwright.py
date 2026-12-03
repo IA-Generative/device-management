@@ -117,7 +117,6 @@ def test_create_cohort(page: Page):
     # Open create form
     page.click("details summary")
     page.fill("#name", "test-cohort-e2e")
-    page.select_option("#type", "manual")
     page.fill("#description", "Playwright test cohort")
     page.fill("#members", "test1@example.com\ntest2@example.com")
     page.click("button:has-text('Creer')")
