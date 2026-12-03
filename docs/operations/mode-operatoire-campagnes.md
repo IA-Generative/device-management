@@ -142,9 +142,9 @@ change. Mettre `DM_GITHUB_POLL_INTERVAL=0` coupe le relevé périodique sur un s
 
 ## 2. Créer et gérer les cohortes
 
-L'écran « Cohortes » de l'administration ne crée que des cohortes manuelles (§2.1), et y enregistre une ligne contenant `@` comme adresse. Les autres types se créent en SQL, comme ci-dessous, ou, pour un pourcentage, par l'assistant de déploiement.
+L'écran « Cohortes » de l'administration ne crée que des cohortes manuelles (§2.1), et y enregistre chaque ligne comme une adresse : une ligne sans `@` fait refuser toute la saisie. Les autres types se créent en SQL, comme ci-dessous, ou, pour un pourcentage, par l'assistant de déploiement.
 
-### 2.1 Cohorte manuelle (liste d'emails/UUIDs)
+### 2.1 Cohorte manuelle (liste d'emails)
 
 ```sql
 INSERT INTO cohorts (name, description, type, config)
@@ -156,6 +156,12 @@ VALUES
   (<cohort_id>, 'email', 'alice@example.com'),
   (<cohort_id>, 'email', 'bob@example.com');
 ```
+
+Un membre est une adresse, comparée sans tenir compte de la casse : deux installations de la même
+personne reçoivent la même chose. Un membre `client_uuid` n'admet plus personne. La migration 016
+(et `db/schema.sql`, rejoué au démarrage hors chart) a remplacé ceux dont l'adresse était connue,
+par la paire relais ou par le dernier appel `/config` ; la page de la cohorte affiche les autres
+avec la mention « ignoré », et il reste à y ajouter l'adresse de la personne.
 
 ### 2.2 Cohorte pourcentage (canary progressif)
 
@@ -186,8 +192,7 @@ VALUES (
     'keycloak_group',
     '{"group_name": "direction-si"}'
 );
--- La synchronisation depuis Keycloak se fait automatiquement (cache 5min)
--- ou manuellement via POST /admin/cohorts/<id>/sync-keycloak
+-- L'appartenance à ce groupe n'est pas encore évaluée : aucun poste n'est servi.
 ```
 
 > **Config illisible.** Une cohorte dont `config` ne se lit pas pour son type (`percentage` absent
@@ -261,7 +266,7 @@ VALUES (<flag_id>, <cohort_all_id>, false, NULL);
 > **Coexistence.** Une campagne `is_experiment = true` **coexiste** avec le rollout
 > général : créer/activer l'une ne complète PAS l'autre. On peut donc pousser une
 > future version main (RC) à une cohorte de testeurs pendant que le stable continue
-> de tourner. Utiliser une cohorte **manuelle / email_pattern / groupe Keycloak** —
+> de tourner. Utiliser une cohorte **manuelle / email_pattern** —
 > **pas `percentage`** (deux cohortes % se recouvrent au lieu de partitionner). Le formulaire de
 > campagne et `POST /api/campaigns` refusent une campagne d'expérimentation qui ne vise pas une
 > cohorte existante non `percentage`, quel que soit son statut (400, avec le message de l'assistant).
@@ -640,7 +645,7 @@ tail -f ~/log.txt | grep -E "DM bootstrap|update|feature|enrich"
 
 # Questions à vérifier :
 # 1. Le plugin envoie-t-il X-Plugin-Version ?
-# 2. Le client_uuid est-il dans la cohorte ?
+# 2. L'adresse du poste est-elle dans la cohorte ? Un poste sans adresse n'entre dans aucune cohorte manuelle, email_pattern ou Keycloak.
 # 3. La campagne est-elle en status='active' ?
 # 4. L'artifact est-il compatible avec la platform_version déclarée ?
 # 5. Une cohorte est-elle ignorée ? Côté DM, chercher « ignored: » (WARNING, avec la raison)
@@ -674,7 +679,7 @@ WHERE client_uuid = '<uuid_du_poste>'
 ORDER BY created_at DESC LIMIT 10;
 
 -- Vérifier l'appartenance à la cohorte (cohort manuelle)
-SELECT * FROM cohort_members WHERE identifier_value = '<email_ou_uuid>';
+SELECT * FROM cohort_members WHERE identifier_type = 'email' AND lower(identifier_value) = lower('<email>');
 ```
 
 ### Checksum mismatch
