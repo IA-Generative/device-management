@@ -208,6 +208,51 @@ def test_reach_count_agrees_with_config_on_a_null_pattern(fixt, mod):
     assert any("vide ou invalide" in note for note in reach["notes"])
 
 
+def test_config_reach_and_preview_agree_on_an_address_whatever_its_case(fixt, mod):
+    from app.admin.services import campaigns, cohorts
+    _, artifact_id = fixt.version("1.0.0")
+    device = fixt.device("0.9.0", email="ALICE@example.org")
+    fixt.device("0.9.0", email="bob@example.org")
+    cohort = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {})
+    cohorts.add_members(fixt.cur, cohort, cohorts.parse_member_lines("  Alice@Example.org \n"))
+    campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
+
+    def previewed(target) -> int:
+        return campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.1.0",
+                                            target=target)["eligible"]
+
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email=" alice@EXAMPLE.org ", client_uuid=device)
+    assert campaigns.campaign_reach(fixt.cur, campaign_id)["eligible"] == 1
+    assert previewed(("cohort", cohort)) == 1
+    assert previewed(("emails", ["Alice@Example.org"])) == 1
+
+
+def test_reach_counts_nobody_for_a_keycloak_group_and_says_why(fixt, mod):
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    devices = {email: fixt.device("0.9.0", email=email) for email in (_ALICE, "bob@example.org")}
+    cohort = _cohort(fixt.cur, "it-cohortes-groupe", "keycloak_group", {"group_name": "pilotes"})
+
+    reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(artifact_id, target_cohort_id=cohort))
+
+    assert reach["eligible"] == 0
+    assert any("pas encore évaluée" in note for note in reach["notes"])
+    for email, client_uuid in devices.items():
+        assert cohort not in mod._resolve_device_cohorts(fixt.cur, email=email, client_uuid=client_uuid)
+
+
+def test_reach_counts_nobody_for_a_device_without_address_in_a_pattern_cohort(fixt, mod):
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    device = fixt.device("0.9.0")
+    cohort = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": ".*"})
+
+    reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(artifact_id, target_cohort_id=cohort))
+
+    assert reach["eligible"] == 0
+    assert cohort not in mod._resolve_device_cohorts(fixt.cur, email="", client_uuid=device)
+
+
 @pytest.fixture
 def base(site):
     """`site`, débarrassé avant et après de ce que ces tests écrivent hors de son plugin."""
