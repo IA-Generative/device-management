@@ -142,6 +142,8 @@ change. Mettre `DM_GITHUB_POLL_INTERVAL=0` coupe le relevé périodique sur un s
 
 ## 2. Créer et gérer les cohortes
 
+L'écran « Cohortes » de l'administration ne crée que des cohortes manuelles (§2.1), et y enregistre une ligne contenant `@` comme adresse. Les autres types se créent en SQL, comme ci-dessous, ou, pour un pourcentage, par l'assistant de déploiement.
+
 ### 2.1 Cohorte manuelle (liste d'emails/UUIDs)
 
 ```sql
@@ -187,6 +189,12 @@ VALUES (
 -- La synchronisation depuis Keycloak se fait automatiquement (cache 5min)
 -- ou manuellement via POST /admin/cohorts/<id>/sync-keycloak
 ```
+
+> **Config illisible.** Une cohorte dont `config` ne se lit pas pour son type (`percentage` absent
+> ou non entier, `pattern` absent ou non compilable, `group_name` absent ou vide) n'admet personne.
+> Le serveur la laisse de côté, journalise un WARNING `cohort <id> (<nom>, type <type>) ignored:
+> <raison>` (au plus une fois toutes les 10 minutes par cohorte et par processus) et évalue les autres cohortes
+> normalement.
 
 ---
 
@@ -254,7 +262,10 @@ VALUES (<flag_id>, <cohort_all_id>, false, NULL);
 > général : créer/activer l'une ne complète PAS l'autre. On peut donc pousser une
 > future version main (RC) à une cohorte de testeurs pendant que le stable continue
 > de tourner. Utiliser une cohorte **manuelle / email_pattern / groupe Keycloak** —
-> **pas `percentage`** (deux cohortes % se recouvrent au lieu de partitionner).
+> **pas `percentage`** (deux cohortes % se recouvrent au lieu de partitionner). Le formulaire de
+> campagne et `POST /api/campaigns` refusent une campagne d'expérimentation qui ne vise pas une
+> cohorte existante non `percentage`, quel que soit son statut (400, avec le message de l'assistant).
+> Le SQL ci-dessous n'a pas ce contrôle.
 
 ```sql
 -- RC 1.6.0-rc1 servie à la cohorte de testeurs, en parallèle du rollout stable.
@@ -632,6 +643,9 @@ tail -f ~/log.txt | grep -E "DM bootstrap|update|feature|enrich"
 # 2. Le client_uuid est-il dans la cohorte ?
 # 3. La campagne est-elle en status='active' ?
 # 4. L'artifact est-il compatible avec la platform_version déclarée ?
+# 5. Une cohorte est-elle ignorée ? Côté DM, chercher « ignored: » (WARNING, avec la raison)
+# 6. Une erreur a-t-elle eu lieu pendant /config ? Chercher « config enrichment failed »,
+#    « cohorts could not be read » ou « cohort members could not be read » (trace incluse)
 ```
 
 **« Version générale » ne suffit pas.** La version générale n'alimente que les canaux natifs
