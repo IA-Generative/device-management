@@ -57,6 +57,7 @@ from .admin.services import communications as _comms_svc
 from .postgres_queue import PostgresQueue, QueueJob
 from .s3 import s3_client
 from .services import api_keys as _api_keys
+from .services import cohort_rules as _cohort_rules
 from .services import health as _health
 from .services import host_bounds as _host_bounds
 from .services import links as _links
@@ -1114,12 +1115,6 @@ _AUTH_JWKS_CLIENT_CACHE: dict[str, tuple[float, Any]] = {}
 _AUTH_JWKS_URI_CACHE: dict[str, tuple[float, str]] = {}
 _AUTH_CACHE_LOCK = threading.Lock()
 
-# ---- Keycloak group membership cache (for cohort resolution)
-# Structure: {group_name: (expiry_timestamp, set_of_emails)}
-_KC_GROUP_CACHE: dict[str, tuple[float, set]] = {}
-_KC_GROUP_CACHE_TTL = 300.0  # 5 minutes
-_KC_GROUP_CACHE_LOCK = threading.Lock()
-
 # /config evaluates every cohort for every request of every device: a cohort
 # whose config cannot be read is reported once per interval, not once per request.
 _INVALID_COHORT_LOG_INTERVAL = 600.0
@@ -1157,7 +1152,7 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
     """Return a list of cohort IDs the device belongs to.
 
     Gracefully returns [] if the migration tables don't exist yet.
-    Uses a single JOIN to resolve manual cohorts instead of N+1 queries.
+    Membership is decided by app.services.cohort_rules, as in the admin.
     A cohort whose config cannot be read for its type admits nobody and is
     logged; the other cohorts are still evaluated.
     """
@@ -1171,94 +1166,21 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
     if not cohorts:
         return []
 
-    # Batch-resolve manual cohorts in a single query (fixes N+1)
     manual_ids = [row[0] for row in cohorts if row[1] == "manual"]
     manual_matched: set[int] = set()
-    if manual_ids:
-        try:
-            placeholders = ",".join(["%s"] * len(manual_ids))
-            cur.execute(
-                f"""
-                SELECT DISTINCT cohort_id FROM cohort_members
-                WHERE cohort_id IN ({placeholders})
-                  AND (
-                    (identifier_type = 'email' AND lower(identifier_value) = lower(%s))
-                    OR (identifier_type = 'client_uuid' AND identifier_value = %s)
-                  )
-                """,
-                [*manual_ids, email, client_uuid],
-            )
-            manual_matched = {row[0] for row in cur.fetchall()}
-        except Exception:
-            logger.exception("cohort members could not be read: manual cohorts admit nobody for this request")
+    try:
+        manual_matched = _cohort_rules.manual_cohorts_admitting(cur, manual_ids, email)
+    except Exception:
+        logger.exception("cohort members could not be read: manual cohorts admit nobody for this request")
 
     matched: list[int] = []
     for row in cohorts:
-        cohort_id, ctype, cconfig = row[0], row[1], row[2] or {}
-        name = row[3] if len(row) > 3 else ""
-
-        if ctype == "manual":
-            if cohort_id in manual_matched:
-                matched.append(cohort_id)
-            continue
-
-        if isinstance(cconfig, str):
-            try:
-                cconfig = json.loads(cconfig)
-            except (ValueError, RecursionError):
-                pass
-        if not isinstance(cconfig, dict):
-            _warn_invalid_cohort(cohort_id, name, ctype, "config is not a JSON object")
-            continue
-
-        if ctype == "percentage":
-            raw_pct = cconfig.get("percentage")
-            if raw_pct is None or raw_pct == "":
-                _warn_invalid_cohort(cohort_id, name, ctype, "percentage is missing")
-                continue
-            pct = _update_rules.cohort_percentage(raw_pct)
-            if pct is None:
-                _warn_invalid_cohort(cohort_id, name, ctype, "percentage is not an integer")
-                continue
-            if _update_rules.percentage_cohort_admits(client_uuid, pct):
-                matched.append(cohort_id)
-
-        elif ctype == "email_pattern":
-            raw_pattern = cconfig.get("pattern")
-            pattern = "" if raw_pattern is None else str(raw_pattern)
-            if not pattern:
-                _warn_invalid_cohort(cohort_id, name, ctype, "pattern is missing")
-                continue
-            try:
-                admitted = re.match(pattern, email or "", re.IGNORECASE)
-            except Exception:
-                # Not only re.error: a huge repeat count raises OverflowError,
-                # deep nesting RecursionError.
-                _warn_invalid_cohort(cohort_id, name, ctype, "pattern does not compile")
-                continue
-            if admitted:
-                matched.append(cohort_id)
-
-        elif ctype == "keycloak_group":
-            raw_group = cconfig.get("group_name")
-            group_name = "" if raw_group is None else str(raw_group)
-            if not group_name:
-                _warn_invalid_cohort(cohort_id, name, ctype, "group_name is missing")
-                continue
-            if email:
-                now = time.time()
-                group_emails: set | None = None
-                with _KC_GROUP_CACHE_LOCK:
-                    cached = _KC_GROUP_CACHE.get(group_name)
-                    if cached and cached[0] > now:
-                        group_emails = cached[1]
-                if group_emails is None:
-                    # No live fetch in this implementation — cache miss yields empty set
-                    group_emails = set()
-                    with _KC_GROUP_CACHE_LOCK:
-                        _KC_GROUP_CACHE[group_name] = (now + _KC_GROUP_CACHE_TTL, group_emails)
-                if email.lower() in {e.lower() for e in group_emails}:
-                    matched.append(cohort_id)
+        cohort_id, ctype = row[0], row[1]
+        admits, reason = _cohort_rules.membership(ctype, row[2])
+        if reason:
+            _warn_invalid_cohort(cohort_id, row[3] if len(row) > 3 else "", ctype, reason)
+        elif admits(address=email, client_uuid=client_uuid, manual_member=cohort_id in manual_matched):
+            matched.append(cohort_id)
 
     return matched
 

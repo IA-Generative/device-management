@@ -4,6 +4,10 @@ Une cohorte mal configurée retirait la directive de mise à jour, les flags et
 les communications à tous les postes, sans journal : `/config` évalue toutes
 les cohortes pour chaque poste, et l'erreur de l'une emportait la réponse.
 
+Une cohorte désigne des personnes, par leur adresse : `/config` et
+l'administration décident de l'appartenance avec la même règle, et
+l'identifiant d'installation n'y entre que pour les cohortes « pourcentage ».
+
 Marqué `integration`. Même montage que tests/test_deploy_guidance_pg.py.
 """
 # ruff: noqa: F811 — les fixtures importées sont redéclarées en paramètres de test
@@ -131,6 +135,46 @@ def test_readable_config_is_evaluated_without_a_warning(fixt, mod, caplog, ctype
     assert _warnings_about(caplog, "it-cohortes-lisible") == []
 
 
+def test_two_installations_with_the_same_address_get_the_same_cohorts(fixt, mod):
+    manual = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("email", _ALICE)])
+    pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": r".*@example\.org"})
+
+    first, second = (mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=str(uuid.uuid4()))
+                     for _ in range(2))
+
+    assert first == second
+    assert {manual, pattern} <= set(first)
+
+
+def test_uuid_member_no_longer_admits_the_installation(fixt, mod):
+    client_uuid = str(uuid.uuid4())
+    cohort = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("client_uuid", client_uuid)])
+
+    assert cohort not in mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=client_uuid)
+
+
+def test_device_without_address_is_outside_manual_pattern_and_keycloak_cohorts(fixt, mod):
+    client_uuid = str(uuid.uuid4())
+    _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("client_uuid", client_uuid), ("email", "")])
+    _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": ".*"})
+    _cohort(fixt.cur, "it-cohortes-groupe", "keycloak_group", {"group_name": "pilotes"})
+    everyone = _cohort(fixt.cur, "it-cohortes-tous", "percentage", {"percentage": 100})
+
+    for address in ("", "   "):
+        assert mod._resolve_device_cohorts(fixt.cur, email=address, client_uuid=client_uuid) == [everyone]
+
+
+def test_invalid_pattern_cohort_is_still_reported_for_a_device_without_address(fixt, mod, caplog):
+    broken = _cohort(fixt.cur, "it-cohortes-invalide", "email_pattern", {"pattern": "("})
+
+    with caplog.at_level(logging.WARNING, logger="device-management"):
+        matched = mod._resolve_device_cohorts(fixt.cur, email="", client_uuid=str(uuid.uuid4()))
+
+    assert matched == []
+    assert _warnings_about(caplog, "it-cohortes-invalide") == [
+        f"cohort {broken} (it-cohortes-invalide, type email_pattern) ignored: pattern does not compile"]
+
+
 def test_reach_count_agrees_with_config_on_a_percentage_that_is_not_an_integer(fixt, mod):
     from app.admin.services import campaigns
     _, artifact_id = fixt.version("1.0.0")
@@ -207,6 +251,22 @@ def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
     assert body["update"]["target_version"] == "1.0.0"
     assert body["features"]["it_cohortes_pilote"] is True
     assert "it-cohortes-annonce" in [c["title"] for c in body["communications"]]
+
+
+def test_config_serves_an_untargeted_campaign_to_a_device_without_address(base):
+    [(everyone,)] = base.sql("INSERT INTO cohorts (name, description, type, config) "
+                             "VALUES ('it-cohortes-motif', '', 'email_pattern', %s) RETURNING id",
+                             (json.dumps({"pattern": ".*"}),))
+    [(flag,)] = base.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) RETURNING id",
+                         (_SLUG,))
+    base.sql("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, true)", (flag, everyone))
+    assert base.upload("1.0.0").status_code == 303
+
+    body = _config(base)
+
+    assert body["update"]["target_version"] == "1.0.0"
+    assert body["features"].get("it_cohortes_pilote") is not True
+    assert _config(base, email=_ALICE)["features"]["it_cohortes_pilote"] is True
 
 
 # Plus de 30 caractères et des tirets : rangée comme UUID d'installation avant.
