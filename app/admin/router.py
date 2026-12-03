@@ -898,15 +898,8 @@ async def cohorts_create(request: Request, name: str = Form(...),
             cohort_id = cohorts_svc.create_cohort(
                 cur, name=name, description=description, type=type,
             )
-            if type == "manual" and members.strip():
-                member_list = []
-                for line in members.strip().splitlines():
-                    val = line.strip()
-                    if not val:
-                        continue
-                    id_type = "client_uuid" if "-" in val and len(val) > 30 else "email"
-                    member_list.append((id_type, val))
-                cohorts_svc.add_members(cur, cohort_id, member_list)
+            if type == "manual":
+                cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
 
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.create",
@@ -947,14 +940,7 @@ async def cohort_add_members(request: Request, cohort_id: int,
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            member_list = []
-            for line in members.strip().splitlines():
-                val = line.strip()
-                if not val:
-                    continue
-                id_type = "client_uuid" if "-" in val and len(val) > 30 else "email"
-                member_list.append((id_type, val))
-            count = cohorts_svc.add_members(cur, cohort_id, member_list)
+            count = cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.add_members",
                       resource_type="cohort", resource_id=str(cohort_id),

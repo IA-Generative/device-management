@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 
 import pytest
@@ -18,6 +19,7 @@ import pytest
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
     _SLUG,
     _db_url,
+    _page,
     fixt,
     mod,
     site,
@@ -142,3 +144,48 @@ def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
     assert body["update"]["target_version"] == "1.0.0"
     assert body["features"]["it_cohortes_pilote"] is True
     assert "it-cohortes-annonce" in [c["title"] for c in body["communications"]]
+
+
+# ── Saisie des membres ───────────────────────────────────────────────────────
+
+# Plus de 30 caractères et des tirets : rangée comme UUID d'installation avant.
+_LONG_ADDRESS = "jean-pierre.dupont-martin@interieur.gouv.fr"
+_UUID = "3f2b8c1e-9d4a-4e6f-8a1b-2c3d4e5f6a7b"
+_MEMBER_LINES = f"{_LONG_ADDRESS}\n{_UUID}\n  alice@example.org  \n\npilote\nposte-de-recette-sans-arobase-0001\n"
+_MEMBERS = {("email", _LONG_ADDRESS), ("client_uuid", _UUID), ("email", "alice@example.org"),
+            # Sans arobase, le classement d'avant reste : tiret et plus de 30 caractères = UUID.
+            ("email", "pilote"), ("client_uuid", "poste-de-recette-sans-arobase-0001")}
+
+
+def _create_cohort(site, name: str, **fields):
+    _page(site, "/admin/cohorts")     # pose la session d'administration
+    return site.http.post("/admin/cohorts", data={"name": name, **fields}, follow_redirects=False)
+
+
+def _cohort_id(site, name: str) -> int:
+    [(cohort_id,)] = site.sql("SELECT id FROM cohorts WHERE name = %s", (name,))
+    return cohort_id
+
+
+def _members_shown(site, cohort_id: int) -> set:
+    html = _page(site, f"/admin/cohorts/{cohort_id}")
+    return set(re.findall(r"<td>(email|client_uuid)</td>\s*<td><code>([^<]+)</code></td>", html))
+
+
+def test_member_line_with_an_at_sign_is_an_address_when_the_cohort_is_created(base):
+    assert _create_cohort(base, "it-cohortes-saisie", type="manual", members=_MEMBER_LINES).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    assert _members_shown(base, cohort_id) == _MEMBERS
+
+    assert base.upload("1.0.0", target_mode="existing", cohort_id=str(cohort_id)).status_code == 303
+    assert _config(base, email=_LONG_ADDRESS)["update"]["target_version"] == "1.0.0"
+    assert _config(base, email="bob@example.org")["update"] is None
+
+
+def test_member_line_with_an_at_sign_is_an_address_when_members_are_added(base):
+    assert _create_cohort(base, "it-cohortes-saisie", type="manual").status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    res = base.http.post(f"/admin/cohorts/{cohort_id}/members", data={"members": _MEMBER_LINES},
+                         follow_redirects=False)
+    assert res.status_code == 303
+    assert _members_shown(base, cohort_id) == _MEMBERS
