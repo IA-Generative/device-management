@@ -1123,7 +1123,7 @@ _KC_GROUP_CACHE_LOCK = threading.Lock()
 # /config evaluates every cohort for every request of every device: a cohort
 # whose config cannot be read is reported once per interval, not once per request.
 _INVALID_COHORT_LOG_INTERVAL = 600.0
-_INVALID_COHORT_LOGGED_AT: dict[int, float] = {}
+_INVALID_COHORT_LOGGED_AT: dict[tuple[int, str], float] = {}
 _INVALID_COHORT_LOG_LOCK = threading.Lock()
 
 
@@ -1146,11 +1146,24 @@ def _infer_platform_variant(platform_type: str, platform_version: str, manifest_
 def _warn_invalid_cohort(cohort_id: int, name: str, ctype: str, reason: str) -> None:
     now = time.monotonic()
     with _INVALID_COHORT_LOG_LOCK:
-        last = _INVALID_COHORT_LOGGED_AT.get(cohort_id)
+        last = _INVALID_COHORT_LOGGED_AT.get((cohort_id, reason))
         if last is not None and now - last < _INVALID_COHORT_LOG_INTERVAL:
             return
-        _INVALID_COHORT_LOGGED_AT[cohort_id] = now
+        _INVALID_COHORT_LOGGED_AT[(cohort_id, reason)] = now
     logger.warning("cohort %s (%s, type %s) ignored: %s", cohort_id, name, ctype, reason)
+
+
+def _cohort_percentage(raw) -> int | None:
+    """The percentage of a cohort config as an integer, or None when it is not one.
+
+    int() alone would truncate 12.5 to 12 and read true as 1.
+    """
+    if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
@@ -1205,7 +1218,7 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
         if isinstance(cconfig, str):
             try:
                 cconfig = json.loads(cconfig)
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
         if not isinstance(cconfig, dict):
             _warn_invalid_cohort(cohort_id, name, ctype, "config is not a JSON object")
@@ -1216,31 +1229,34 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
             if raw_pct is None or raw_pct == "":
                 _warn_invalid_cohort(cohort_id, name, ctype, "percentage is missing")
                 continue
-            try:
-                pct = int(raw_pct)
-            except (TypeError, ValueError):
+            pct = _cohort_percentage(raw_pct)
+            if pct is None:
                 _warn_invalid_cohort(cohort_id, name, ctype, "percentage is not an integer")
                 continue
             if _update_rules.percentage_cohort_admits(client_uuid, pct):
                 matched.append(cohort_id)
 
         elif ctype == "email_pattern":
-            pattern = cconfig.get("pattern")
-            if not pattern or not isinstance(pattern, str):
-                _warn_invalid_cohort(cohort_id, name, ctype, "pattern is missing or is not a string")
+            raw_pattern = cconfig.get("pattern")
+            pattern = "" if raw_pattern is None else str(raw_pattern)
+            if not pattern:
+                _warn_invalid_cohort(cohort_id, name, ctype, "pattern is missing")
                 continue
             try:
                 admitted = re.match(pattern, email or "", re.IGNORECASE)
-            except re.error:
+            except Exception:
+                # Not only re.error: a huge repeat count raises OverflowError,
+                # deep nesting RecursionError.
                 _warn_invalid_cohort(cohort_id, name, ctype, "pattern does not compile")
                 continue
             if admitted:
                 matched.append(cohort_id)
 
         elif ctype == "keycloak_group":
-            group_name = cconfig.get("group_name")
-            if not group_name or not isinstance(group_name, str):
-                _warn_invalid_cohort(cohort_id, name, ctype, "group_name is missing or is not a string")
+            raw_group = cconfig.get("group_name")
+            group_name = "" if raw_group is None else str(raw_group)
+            if not group_name:
+                _warn_invalid_cohort(cohort_id, name, ctype, "group_name is missing")
                 continue
             if email:
                 now = time.time()

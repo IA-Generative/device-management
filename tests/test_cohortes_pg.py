@@ -30,18 +30,38 @@ pytestmark = pytest.mark.integration
 
 _ALICE = "alice@example.org"
 
-# (type, config illisible pour ce type, mot attendu dans le motif journalisé)
+# (type, config illisible pour ce type, motif journalisé)
 _INVALID = [
-    ("percentage", {"percentage": "abc"}, "percentage"),
-    ("percentage", {"percentage": ""}, "percentage"),
-    ("percentage", {}, "percentage"),
-    ("percentage", [5], "JSON object"),
-    ("email_pattern", {}, "pattern"),
-    ("email_pattern", {"pattern": ""}, "pattern"),
-    ("email_pattern", {"pattern": "("}, "pattern"),
-    ("email_pattern", "pas un objet", "JSON object"),
-    ("keycloak_group", {}, "group_name"),
-    ("keycloak_group", {"group_name": ""}, "group_name"),
+    ("percentage", {"percentage": "abc"}, "percentage is not an integer"),
+    ("percentage", {"percentage": 12.5}, "percentage is not an integer"),
+    ("percentage", {"percentage": True}, "percentage is not an integer"),
+    ("percentage", {"percentage": ""}, "percentage is missing"),
+    ("percentage", {}, "percentage is missing"),
+    ("percentage", [5], "config is not a JSON object"),
+    ("email_pattern", {}, "pattern is missing"),
+    ("email_pattern", {"pattern": ""}, "pattern is missing"),
+    ("email_pattern", {"pattern": "("}, "pattern does not compile"),
+    # Refusé par `re` avec une autre exception que re.error.
+    ("email_pattern", {"pattern": "a{99999999999}"}, "pattern does not compile"),
+    ("email_pattern", "pas un objet", "config is not a JSON object"),
+    ("keycloak_group", {}, "group_name is missing"),
+    ("keycloak_group", {"group_name": ""}, "group_name is missing"),
+]
+
+# (type, config lisible, adresse du poste, admis ?) : évaluée comme avant, sans journal.
+_READABLE = [
+    ("percentage", {"percentage": 0}, "alice@example.org", False),
+    ("percentage", {"percentage": -5}, "alice@example.org", False),
+    ("percentage", {"percentage": 150}, "alice@example.org", True),
+    ("percentage", {"percentage": "100"}, "alice@example.org", True),
+    ("percentage", {"percentage": 100.0}, "alice@example.org", True),
+    # Config enregistrée comme une chaîne JSON qui contient l'objet.
+    ("percentage", json.dumps({"percentage": 100}), "alice@example.org", True),
+    ("email_pattern", {"pattern": r".*@example\.org"}, "alice@example.org", True),
+    ("email_pattern", {"pattern": r".*@example\.org"}, "bob@example.com", False),
+    # Un motif qui n'est pas du texte est lu comme son écriture.
+    ("email_pattern", {"pattern": 123}, "123.alice@example.org", True),
+    ("keycloak_group", {"group_name": "pilotes"}, "alice@example.org", False),
 ]
 
 
@@ -55,8 +75,8 @@ def _cohort(cur, name: str, type: str, config, members=()) -> int:
     return cohort_id
 
 
-@pytest.mark.parametrize("ctype, config, _reason", _INVALID)
-def test_invalid_cohort_is_left_out_and_the_valid_ones_still_match(fixt, mod, ctype, config, _reason):
+@pytest.mark.parametrize("ctype, config", [(ctype, config) for ctype, config, _ in _INVALID])
+def test_invalid_cohort_is_left_out_and_the_valid_ones_still_match(fixt, mod, ctype, config):
     manual = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("email", _ALICE)])
     everyone = _cohort(fixt.cur, "it-cohortes-tous", "percentage", {"percentage": 100})
     pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": r".*@example\.org"})
@@ -88,7 +108,7 @@ def test_invalid_cohort_is_logged_once_per_ten_minutes(fixt, mod, caplog, monkey
         resolve()
         resolve()
         [message] = _warnings_about(caplog, "it-cohortes-invalide")
-        assert str(broken) in message and ctype in message and reason in message
+        assert message == f"cohort {broken} (it-cohortes-invalide, type {ctype}) ignored: {reason}"
         assert _ALICE not in message and client_uuid not in message
 
         clock[0] += 599
@@ -99,9 +119,14 @@ def test_invalid_cohort_is_logged_once_per_ten_minutes(fixt, mod, caplog, monkey
         assert len(_warnings_about(caplog, "it-cohortes-invalide")) == 2
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# De bout en bout — HTTP, données validées en base
-# ═════════════════════════════════════════════════════════════════════════════
+@pytest.mark.parametrize("ctype, config, email, admitted", _READABLE)
+def test_readable_config_is_evaluated_without_a_warning(fixt, mod, caplog, ctype, config, email, admitted):
+    cohort = _cohort(fixt.cur, "it-cohortes-lisible", ctype, config)
+    with caplog.at_level(logging.WARNING, logger="device-management"):
+        matched = mod._resolve_device_cohorts(fixt.cur, email=email, client_uuid=str(uuid.uuid4()))
+    assert (cohort in matched) is admitted
+    assert _warnings_about(caplog, "it-cohortes-lisible") == []
+
 
 @pytest.fixture
 def base(site):
@@ -147,8 +172,6 @@ def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
     assert "it-cohortes-annonce" in [c["title"] for c in body["communications"]]
 
 
-# ── Saisie des membres ───────────────────────────────────────────────────────
-
 # Plus de 30 caractères et des tirets : rangée comme UUID d'installation avant.
 _LONG_ADDRESS = "jean-pierre.dupont-martin@interieur.gouv.fr"
 _UUID = "3f2b8c1e-9d4a-4e6f-8a1b-2c3d4e5f6a7b"
@@ -192,8 +215,6 @@ def test_member_line_with_an_at_sign_is_an_address_when_members_are_added(base):
     assert _members_shown(base, cohort_id) == _MEMBERS
 
 
-# ── L'écran ne crée que ce qu'il sait créer complet ──────────────────────────
-
 def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
     form = _page(base, "/admin/cohorts").split('hx-post="/admin/cohorts"')[1].split("</form>")[0]
     assert 'name="type"' not in form
@@ -211,8 +232,6 @@ def test_cohort_of_another_type_is_refused_and_nothing_is_created(base, type):
     assert "manuelle" in res.json()["detail"]
     assert base.sql("SELECT count(*) FROM cohorts WHERE name = 'it-cohortes-refusee'") == [(0,)]
 
-
-# ── Une expérimentation vise une cohorte explicite, par toutes les routes ────
 
 _REFUSED_TARGETS = [
     ("none", "pas tout le parc"),
@@ -256,7 +275,7 @@ def test_campaign_form_refuses_an_experiment_without_an_explicit_cohort(targets,
     assert _campaigns_created(targets) == []
 
 
-def test_campaign_form_still_creates_what_it_created(targets):
+def test_campaign_form_creates_an_experiment_on_a_manual_cohort_and_ordinary_campaigns(targets):
     assert _campaign_form(targets, "manual", is_experiment="true", start_status="active").status_code == 303
     assert _campaigns_created(targets) == [("active", True, targets.targets["manual"])]
     targets.sql("DELETE FROM campaigns WHERE name = 'it-cohortes-essai'")
@@ -284,7 +303,7 @@ def test_campaign_api_refuses_an_experiment_without_an_explicit_cohort(targets, 
     assert _campaigns_created(targets) == []
 
 
-def test_campaign_api_still_creates_what_it_created(targets):
+def test_campaign_api_creates_an_experiment_on_a_manual_cohort_and_ordinary_campaigns(targets):
     assert _campaign_api(targets, "manual", is_experiment=True, status="active").status_code == 201
     assert _campaigns_created(targets) == [("active", True, targets.targets["manual"])]
     targets.sql("DELETE FROM campaigns WHERE name = 'it-cohortes-essai'")
