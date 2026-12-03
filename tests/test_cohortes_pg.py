@@ -13,14 +13,17 @@ Marqué `integration`. Même montage que tests/test_deploy_guidance_pg.py.
 # ruff: noqa: F811 — les fixtures importées sont redéclarées en paramètres de test
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
+import os
 import re
 import uuid
 
 import pytest
 
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
+    _REPO_ROOT,
     _SLUG,
     _TOKEN,
     _db_url,
@@ -520,3 +523,132 @@ def test_campaign_api_creates_an_experiment_on_a_manual_cohort_and_ordinary_camp
         assert _campaign_api(targets, target).status_code == 201
     assert sorted(_campaigns_created(targets), key=str) == sorted(
         [("draft", False, None), ("draft", False, targets.targets["percentage"])], key=str)
+
+
+class _Op:
+    """Tient lieu d'alembic.op : les ordres de la migration partent sur le curseur du test."""
+    as_sql = False
+
+    def __init__(self, cur):
+        self.cur = cur
+
+    def get_context(self):
+        return self
+
+    def get_bind(self):
+        return self
+
+    def exec_driver_sql(self, sql):
+        self.cur.execute(sql)
+        return self
+
+    @property
+    def rowcount(self):
+        return self.cur.rowcount
+
+    def scalar(self):
+        return self.cur.fetchone()[0]
+
+
+@pytest.fixture
+def migration(fixt):
+    """La migration 016, branchée sur la transaction du test, sans autre membre UUID en base."""
+    path = os.path.join(_REPO_ROOT, "alembic", "versions", "016_cohort_members_addresses.py")
+    spec = importlib.util.spec_from_file_location("it_migration_016", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.op = _Op(fixt.cur)
+    fixt.cur.execute("DELETE FROM cohort_members WHERE identifier_type = 'client_uuid'")
+    return module
+
+
+def _relay_pair(cur, client_uuid: str, email: str, *, age_days: int, revoked: bool = False) -> None:
+    cur.execute("""
+        INSERT INTO relay_clients (client_uuid, email, relay_client_id, relay_key_hash, created_at, revoked_at)
+        VALUES (%s, %s, %s, 'x', now() - make_interval(days => %s), CASE WHEN %s THEN now() END)
+    """, (client_uuid, email, f"it-cohortes-{uuid.uuid4()}", age_days, revoked))
+
+
+def _members(cur, cohort_id: int) -> set:
+    cur.execute("SELECT identifier_type, identifier_value FROM cohort_members WHERE cohort_id = %s", (cohort_id,))
+    return set(cur.fetchall())
+
+
+def _migration_log(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "alembic.runtime.migration"]
+
+
+def test_migration_replaces_uuid_members_by_the_known_address(fixt, migration, caplog):
+    enrolled, revoked, seen, known_member, unknown, upper, no_address, twin_a, twin_b = (
+        str(uuid.uuid4()) for _ in range(9))
+    not_a_uuid = "poste-de-recette-sans-arobase-0001"
+    # La paire en cours l'emporte sur une paire révoquée plus récente et sur l'adresse vue par /config.
+    _relay_pair(fixt.cur, enrolled, "Enrolled@Example.org", age_days=10)
+    _relay_pair(fixt.cur, enrolled, "old@example.org", age_days=1, revoked=True)
+    fixt.device("0.9.0", email="other@example.org", client_uuid=enrolled)
+    _relay_pair(fixt.cur, revoked, "older@example.org", age_days=5, revoked=True)
+    _relay_pair(fixt.cur, revoked, "latest@example.org", age_days=1, revoked=True)
+    fixt.device("0.9.0", email="seen@example.org", client_uuid=seen)
+    _relay_pair(fixt.cur, known_member, "alice@example.org", age_days=1)
+    _relay_pair(fixt.cur, upper, "upper@example.org", age_days=1)
+    fixt.device("0.9.0", email="", client_uuid=no_address)
+    _relay_pair(fixt.cur, twin_a, "twin@example.org", age_days=1)
+    _relay_pair(fixt.cur, twin_b, "Twin@example.org", age_days=2)
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[
+        ("email", "ALICE@example.org"), ("client_uuid", enrolled), ("client_uuid", revoked), ("client_uuid", seen),
+        ("client_uuid", known_member), ("client_uuid", unknown), ("client_uuid", upper.upper()),
+        ("client_uuid", no_address), ("client_uuid", twin_a), ("client_uuid", twin_b), ("client_uuid", not_a_uuid)])
+    other_cohort = _cohort(fixt.cur, "it-cohortes-migration-bis", "manual", {}, members=[("client_uuid", seen)])
+    left = {("client_uuid", unknown), ("client_uuid", no_address), ("client_uuid", not_a_uuid)}
+
+    with caplog.at_level(logging.INFO, logger="alembic.runtime.migration"):
+        migration.upgrade()
+
+        members = _members(fixt.cur, cohort)
+        assert {m for m in members if m[0] == "client_uuid"} == left
+        addresses = {value for kind, value in members if kind == "email"}
+        assert sorted(a.lower() for a in addresses) == [
+            "alice@example.org", "enrolled@example.org", "latest@example.org",
+            "seen@example.org", "twin@example.org", "upper@example.org"]
+        assert {"ALICE@example.org", "Enrolled@Example.org"} <= addresses
+        assert _members(fixt.cur, other_cohort) == {("email", "seen@example.org")}
+        assert _migration_log(caplog) == [
+            "cohort_members: 8 UUID member(s) replaced by an address, 3 left without a known address"]
+
+        migration.upgrade()
+
+        assert _members(fixt.cur, cohort) == members
+        assert _migration_log(caplog)[1:] == [
+            "cohort_members: 0 UUID member(s) replaced by an address, 3 left without a known address"]
+
+    migration.downgrade()
+    assert _members(fixt.cur, cohort) == members
+
+
+def test_migrated_member_is_served_and_the_one_left_is_not(fixt, mod, migration):
+    enrolled, unknown = str(uuid.uuid4()), str(uuid.uuid4())
+    _relay_pair(fixt.cur, enrolled, _ALICE, age_days=1)
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {},
+                     members=[("client_uuid", enrolled), ("client_uuid", unknown)])
+
+    migration.upgrade()
+
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=enrolled)
+    assert cohort not in mod._resolve_device_cohorts(fixt.cur, email="bob@example.org", client_uuid=unknown)
+
+
+def test_migration_changes_nothing_without_uuid_members(fixt, migration, caplog):
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[("email", _ALICE)])
+
+    with caplog.at_level(logging.INFO, logger="alembic.runtime.migration"):
+        migration.upgrade()
+
+    assert _members(fixt.cur, cohort) == {("email", _ALICE)}
+    assert _migration_log(caplog) == [
+        "cohort_members: 0 UUID member(s) replaced by an address, 0 left without a known address"]
+
+
+def test_schema_sql_carries_the_statement_of_migration_016(migration):
+    with open(os.path.join(_REPO_ROOT, "db", "schema.sql"), encoding="utf-8") as f:
+        schema = " ".join(f.read().split())
+    assert " ".join(migration._REPLACE.split()) + ";" in schema
