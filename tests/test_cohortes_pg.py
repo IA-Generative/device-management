@@ -79,10 +79,11 @@ def _cohort(cur, name: str, type: str, config, members=()) -> int:
 
 @pytest.mark.parametrize("ctype, config", [(ctype, config) for ctype, config, _ in _INVALID])
 def test_invalid_cohort_is_left_out_and_the_valid_ones_still_match(fixt, mod, ctype, config):
+    # Lue en premier : les cohortes qui la suivent doivent rester évaluées.
+    broken = _cohort(fixt.cur, "it-cohortes-invalide", ctype, config)
     manual = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("email", _ALICE)])
     everyone = _cohort(fixt.cur, "it-cohortes-tous", "percentage", {"percentage": 100})
     pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": r".*@example\.org"})
-    broken = _cohort(fixt.cur, "it-cohortes-invalide", ctype, config)
 
     matched = mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=str(uuid.uuid4()))
 
@@ -190,6 +191,9 @@ def _config(site, *, email: str = "", plugin_version: str = "0.9.0") -> dict:
 
 
 def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
+    # Créée avant les autres, donc lue en premier.
+    base.sql("INSERT INTO cohorts (name, description, type, config) VALUES ('it-cohortes-invalide', '', 'percentage', %s)",
+             (json.dumps({"percentage": "abc"}),))
     assert base.upload("1.0.0", target_mode="emails", emails=_ALICE).status_code == 303
     [(pilots,)] = base.sql("SELECT target_cohort_id FROM campaigns WHERE plugin_id = %s", (base.plugin_id,))
     [(flag,)] = base.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) RETURNING id",
@@ -197,8 +201,6 @@ def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
     base.sql("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, true)", (flag, pilots))
     base.sql("""INSERT INTO communications (type, title, body, target_cohort_id, status)
                 VALUES ('announcement', 'it-cohortes-annonce', 'Pour les pilotes', %s, 'active')""", (pilots,))
-    base.sql("INSERT INTO cohorts (name, description, type, config) VALUES ('it-cohortes-invalide', '', 'percentage', %s)",
-             (json.dumps({"percentage": "abc"}),))
 
     body = _config(base, email=_ALICE)
 
