@@ -7,6 +7,7 @@
 <details style="margin-bottom: 1.5rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;">
   <summary style="cursor: pointer; font-weight: 600;">+ Creer une cohorte manuelle</summary>
   <form hx-post="/admin/cohorts" hx-target="#cohort-list" hx-swap="outerHTML"
+        hx-on::response-error="var m = 'Erreur ' + event.detail.xhr.status; try { m = JSON.parse(event.detail.xhr.responseText).detail || m; } catch (x) {} alert(m);"
         style="margin-top: 1rem;">
     <div class="dm-form-row">
       <label class="dm-label" for="name">Nom</label>
@@ -17,7 +18,7 @@
       <input class="dm-input" id="description" name="description" placeholder="Description optionnelle">
     </div>
     <div class="dm-form-row">
-      <label class="dm-label" for="members">Membres (un par ligne)</label>
+      <label class="dm-label" for="members">Membres (une adresse par ligne)</label>
       <textarea class="dm-input" id="members" name="members" rows="3"
                 placeholder="email1@example.com&#10;email2@example.com"></textarea>
     </div>

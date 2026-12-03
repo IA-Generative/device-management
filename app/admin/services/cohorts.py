@@ -54,20 +54,28 @@ def create_cohort(cur, *, name: str, description: str, type: str,
     return cur.fetchone()[0]
 
 
-def parse_member_lines(members: str) -> list[tuple[str, str]]:
-    """Membres saisis, un par ligne : [(identifier_type, identifier_value)].
+class MemberError(ValueError):
+    """Membres saisis refusés : une ligne n'est pas une adresse."""
 
-    Une valeur qui contient « @ » est une adresse : une adresse longue à tiret
-    était rangée comme UUID d'installation et ne correspondait à personne.
+
+def _address_lines(text: str) -> tuple[list[str], str]:
+    """(lignes non vides, celles sans « @ » prêtes à citer dans un refus)."""
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    refused = [line for line in lines if "@" not in line]
+    quoted = ", ".join(line if len(line) <= 40 else line[:40] + "…" for line in refused[:5])
+    return lines, quoted + (", …" if len(refused) > 5 else "")
+
+
+def parse_member_lines(members: str) -> list[tuple[str, str]]:
+    """Membres saisis, une adresse par ligne : [("email", adresse)].
+
+    Une ligne sans « @ » refuse toute la saisie (MemberError) : un identifiant
+    d'installation ou un nom, enregistré, ne désignerait personne.
     """
-    parsed = []
-    for line in members.splitlines():
-        val = line.strip()
-        if not val:
-            continue
-        looks_like_uuid = "@" not in val and "-" in val and len(val) > 30
-        parsed.append(("client_uuid" if looks_like_uuid else "email", val))
-    return parsed
+    lines, refused = _address_lines(members)
+    if refused:
+        raise MemberError(f"Un membre est une adresse. Ligne(s) sans « @ » : {refused}.")
+    return [("email", line) for line in lines]
 
 
 def add_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
@@ -137,7 +145,9 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
             raise TargetError("Cible « pourcentage » : indiquez un nombre entre 1 et 100.")
         return ("percent", pct)
     if mode == "emails":
-        email_list = [e.strip() for e in str(emails or "").splitlines() if e.strip()]
+        email_list, refused = _address_lines(emails)
+        if refused:
+            raise TargetError(f"Cible « adresses email » : ligne(s) sans « @ » : {refused}.")
         if not email_list:
             raise TargetError("Cible « adresses email » : la liste est vide. Saisissez au moins une adresse"
                               + ("." if experiment else ", ou sélectionnez « Tous les utilisateurs »."))

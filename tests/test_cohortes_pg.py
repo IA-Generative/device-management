@@ -317,10 +317,9 @@ def test_config_serves_an_untargeted_campaign_to_a_device_without_address(base):
 # Plus de 30 caractères et des tirets : rangée comme UUID d'installation avant.
 _LONG_ADDRESS = "jean-pierre.dupont-martin@interieur.gouv.fr"
 _UUID = "3f2b8c1e-9d4a-4e6f-8a1b-2c3d4e5f6a7b"
-_MEMBER_LINES = f"{_LONG_ADDRESS}\n{_UUID}\n  alice@example.org  \n\npilote\nposte-de-recette-sans-arobase-0001\n"
-_MEMBERS = {("email", _LONG_ADDRESS), ("client_uuid", _UUID), ("email", "alice@example.org"),
-            # Sans arobase, le classement d'avant reste : tiret et plus de 30 caractères = UUID.
-            ("email", "pilote"), ("client_uuid", "poste-de-recette-sans-arobase-0001")}
+_MEMBER_LINES = f"{_LONG_ADDRESS}\n  alice@example.org  \n\n"
+_MEMBERS = {("email", _LONG_ADDRESS), ("email", "alice@example.org")}
+_REFUSED_LINES = f"bob@example.org\npilote\n{_UUID}\n"
 
 
 def _create_cohort(site, name: str, **fields):
@@ -338,7 +337,20 @@ def _members_shown(site, cohort_id: int) -> set:
     return set(re.findall(r"<td>(email|client_uuid)</td>\s*<td><code>([^<]+)</code></td>", html))
 
 
-def test_member_line_with_an_at_sign_is_an_address_when_the_cohort_is_created(base):
+def _add_members(site, cohort_id: int, members: str):
+    return site.http.post(f"/admin/cohorts/{cohort_id}/members", data={"members": members},
+                          follow_redirects=False)
+
+
+def _refusal(res) -> str:
+    assert res.status_code == 400, res.text
+    detail = res.json()["detail"]
+    assert "pilote" in detail and _UUID in detail and "bob@example.org" not in detail
+    assert not detail.startswith("400")
+    return detail
+
+
+def test_member_lines_are_stored_as_addresses_when_the_cohort_is_created(base):
     assert _create_cohort(base, "it-cohortes-saisie", type="manual", members=_MEMBER_LINES).status_code == 303
     cohort_id = _cohort_id(base, "it-cohortes-saisie")
     assert _members_shown(base, cohort_id) == _MEMBERS
@@ -348,13 +360,54 @@ def test_member_line_with_an_at_sign_is_an_address_when_the_cohort_is_created(ba
     assert _config(base, email="bob@example.org")["update"] is None
 
 
-def test_member_line_with_an_at_sign_is_an_address_when_members_are_added(base):
+def test_member_lines_are_stored_as_addresses_when_members_are_added(base):
     assert _create_cohort(base, "it-cohortes-saisie", type="manual").status_code == 303
     cohort_id = _cohort_id(base, "it-cohortes-saisie")
-    res = base.http.post(f"/admin/cohorts/{cohort_id}/members", data={"members": _MEMBER_LINES},
-                         follow_redirects=False)
-    assert res.status_code == 303
+    assert _add_members(base, cohort_id, _MEMBER_LINES).status_code == 303
     assert _members_shown(base, cohort_id) == _MEMBERS
+
+
+def test_cohort_creation_refuses_a_line_without_an_at_sign_and_creates_nothing(base):
+    _refusal(_create_cohort(base, "it-cohortes-saisie", members=_REFUSED_LINES))
+    assert base.sql("SELECT count(*) FROM cohorts WHERE name = 'it-cohortes-saisie'") == [(0,)]
+
+
+def test_member_addition_refuses_a_line_without_an_at_sign_and_adds_nobody(base):
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    _refusal(_add_members(base, cohort_id, _REFUSED_LINES))
+    assert _members_shown(base, cohort_id) == {("email", _ALICE)}
+
+
+def test_deploy_refuses_an_address_list_with_a_line_without_an_at_sign(base):
+    before = base.sql("SELECT count(*) FROM cohorts")
+
+    _refusal(base.upload("1.0.0", target_mode="emails", emails=_REFUSED_LINES))
+    preview = base.http.post(f"/admin/catalog/{base.plugin_id}/deploy-preview", headers={"x-admin-token": _TOKEN},
+                             json={"version": "1.0.0", "target_mode": "emails", "emails": _REFUSED_LINES}).json()
+
+    assert preview["ok"] is False and "pilote" in preview["error"] and _UUID in preview["error"]
+    assert (base.versions(), base.active_campaigns(), base.stored_files()) == ({}, [], [])
+    assert base.sql("SELECT count(*) FROM cohorts") == before
+
+
+def test_refusal_names_five_lines_at_most_and_cuts_a_long_one():
+    from app.admin.services import cohorts
+    lines = [f"ligne-{n}" for n in range(7)] + ["x" * 500]
+    with pytest.raises(cohorts.MemberError) as refused:
+        cohorts.parse_member_lines("\n".join(lines))
+    message = str(refused.value)
+    assert "ligne-4" in message and "ligne-5" not in message
+    assert len(message) < 300
+
+
+@pytest.mark.parametrize("page, form", [("/admin/cohorts", 'hx-post="/admin/cohorts"'), (None, "/members")])
+def test_cohort_forms_show_a_refusal(base, page, form):
+    if page is None:
+        assert _create_cohort(base, "it-cohortes-saisie").status_code == 303
+        page = f"/admin/cohorts/{_cohort_id(base, 'it-cohortes-saisie')}"
+    tag = next(tag for tag in re.findall(r"<form[^>]*>", _page(base, page)) if form in tag)
+    assert "hx-on::response-error=" in tag and ".detail" in tag
 
 
 def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
