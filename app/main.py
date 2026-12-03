@@ -1194,7 +1194,8 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
 
     matched: list[int] = []
     for row in cohorts:
-        cohort_id, ctype, cconfig, name = row[0], row[1], row[2] or {}, row[3]
+        cohort_id, ctype, cconfig = row[0], row[1], row[2] or {}
+        name = row[3] if len(row) > 3 else ""
 
         if ctype == "manual":
             if cohort_id in manual_matched:
