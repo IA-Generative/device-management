@@ -28,7 +28,9 @@
   <tbody>
     {% for m in members %}
     <tr>
-      <td>{{ m.identifier_type }}</td>
+      <td>{{ m.identifier_type }}{% if m.identifier_type == 'client_uuid' %}
+        <span class="dm-badge dm-badge--warning"
+              title="Un identifiant d'installation ne désigne personne : ajoutez l'adresse de la personne.">ignoré</span>{% endif %}</td>
       <td><code>{{ m.identifier_value }}</code></td>
       <td>{{ m.added_at.strftime('%d/%m/%Y %H:%M') if m.added_at else '-' }}</td>
     </tr>

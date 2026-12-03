@@ -410,6 +410,19 @@ def test_cohort_forms_show_a_refusal(base, page, form):
     assert "hx-on::response-error=" in tag and ".detail" in tag
 
 
+def test_cohort_page_marks_a_uuid_member_as_ignored(base):
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    base.sql("INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value) VALUES (%s, 'client_uuid', %s)",
+             (cohort_id, _UUID))
+
+    rows = re.findall(r"<tr>.*?</tr>", _page(base, f"/admin/cohorts/{cohort_id}"), flags=re.S)
+
+    [uuid_row] = [row for row in rows if _UUID in row]
+    [address_row] = [row for row in rows if _ALICE in row]
+    assert "ignoré" in uuid_row and "ignoré" not in address_row
+
+
 def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
     form = _page(base, "/admin/cohorts").split('hx-post="/admin/cohorts"')[1].split("</form>")[0]
     assert 'name="type"' not in form
