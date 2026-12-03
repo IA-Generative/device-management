@@ -1316,6 +1316,8 @@ async def campaign_create(request: Request,
             # de l'artefact et n'apparaissait pas dans les déploiements du plugin.
             plugin_id = campaigns_svc.plugin_id_for_artifact(
                 cur, int(artifact_id) if artifact_id else None)
+            if is_experiment:
+                cohorts_svc.validate_experiment_cohort(cur, target_cohort_id)
             campaign_id = campaigns_svc.create_campaign(
                 cur,
                 name=name, description=description, type="plugin_update",

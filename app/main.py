@@ -52,6 +52,7 @@ from . import observability as _observability
 from . import resilience as _resilience
 from . import runtime_config
 from .admin.services import catalog as _catalog_svc
+from .admin.services import cohorts as _cohorts_svc
 from .admin.services import communications as _comms_svc
 from .postgres_queue import PostgresQueue, QueueJob
 from .s3 import s3_client
@@ -4350,6 +4351,8 @@ def _create_campaign_db_work(body: dict, db_url: str):
             is_experiment = bool(body.get("is_experiment", False))
             priority = int(body.get("priority", 0) or 0)
             target_cohort_id = body.get("target_cohort_id")
+            if is_experiment:
+                _cohorts_svc.validate_experiment_cohort(cur, target_cohort_id)
 
             # Auto-complétion scopée (voir campaigns_svc.autocomplete_superseded) :
             # une release générale supersede les non-expé du plugin ; une expé ne
@@ -4389,6 +4392,8 @@ def _create_campaign_db_work(body: dict, db_url: str):
             campaign_id = cur.fetchone()[0]
         conn.close()
         return JSONResponse({"ok": True, "campaign_id": campaign_id}, status_code=201)
+    except _cohorts_svc.TargetError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 

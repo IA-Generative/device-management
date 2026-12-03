@@ -18,6 +18,7 @@ import pytest
 
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
     _SLUG,
+    _TOKEN,
     _db_url,
     _page,
     fixt,
@@ -209,3 +210,86 @@ def test_cohort_of_another_type_is_refused_and_nothing_is_created(base, type):
     assert res.status_code == 400
     assert "manuelle" in res.json()["detail"]
     assert base.sql("SELECT count(*) FROM cohorts WHERE name = 'it-cohortes-refusee'") == [(0,)]
+
+
+# ── Une expérimentation vise une cohorte explicite, par toutes les routes ────
+
+_REFUSED_TARGETS = [
+    ("none", "pas tout le parc"),
+    ("unknown", "Cohorte introuvable"),
+    ("percentage", "cohorte en pourcentage"),
+]
+
+
+@pytest.fixture
+def targets(base):
+    """Un artefact publié et les cibles possibles d'une campagne : {nom: target_cohort_id}."""
+    assert base.upload("1.0.0", action="publish_only").status_code == 303
+    [(base.artifact_id,)] = base.sql("SELECT artifact_id FROM plugin_versions WHERE plugin_id = %s",
+                                     (base.plugin_id,))
+    insert = "INSERT INTO cohorts (name, description, type, config) VALUES (%s, '', %s, %s) RETURNING id"
+    [(pilots,)] = base.sql(insert, ("it-cohortes-pilotes", "manual", "{}"))
+    [(share,)] = base.sql(insert, ("it-cohortes-dix", "percentage", json.dumps({"percentage": 10})))
+    base.targets = {"none": None, "unknown": 2147483000, "percentage": share, "manual": pilots}
+    return base
+
+
+def _campaigns_created(site) -> list:
+    return site.sql("""SELECT status, is_experiment, target_cohort_id FROM campaigns
+                       WHERE name = 'it-cohortes-essai'""")
+
+
+def _campaign_form(site, target: str, **fields):
+    cohort_id = site.targets[target]
+    _page(site, "/admin/campaigns")     # pose la session d'administration
+    return site.http.post("/admin/campaigns", follow_redirects=False, data={
+        "name": "it-cohortes-essai", "artifact_id": str(site.artifact_id),
+        "target_cohort_id": "" if cohort_id is None else str(cohort_id), **fields})
+
+
+@pytest.mark.parametrize("start_status", ["draft", "active"])
+@pytest.mark.parametrize("target, message", _REFUSED_TARGETS)
+def test_campaign_form_refuses_an_experiment_without_an_explicit_cohort(targets, target, message, start_status):
+    res = _campaign_form(targets, target, is_experiment="true", start_status=start_status)
+    assert res.status_code == 400
+    assert message in res.json()["detail"]
+    assert _campaigns_created(targets) == []
+
+
+def test_campaign_form_still_creates_what_it_created(targets):
+    assert _campaign_form(targets, "manual", is_experiment="true", start_status="active").status_code == 303
+    assert _campaigns_created(targets) == [("active", True, targets.targets["manual"])]
+    targets.sql("DELETE FROM campaigns WHERE name = 'it-cohortes-essai'")
+
+    for target in ("none", "percentage"):
+        assert _campaign_form(targets, target).status_code == 303
+    assert sorted(_campaigns_created(targets), key=str) == sorted(
+        [("draft", False, None), ("draft", False, targets.targets["percentage"])], key=str)
+
+
+def _campaign_api(site, target: str, **body):
+    return site.http.post("/api/campaigns", headers={"X-Admin-Token": _TOKEN}, json={
+        "name": "it-cohortes-essai", "plugin_id": site.plugin_id, "artifact_id": site.artifact_id,
+        "target_cohort_id": site.targets[target], **body})
+
+
+@pytest.mark.parametrize("status", ["draft", "active"])
+@pytest.mark.parametrize("target, message", [*_REFUSED_TARGETS, ("not-a-number", "Cohorte invalide")])
+def test_campaign_api_refuses_an_experiment_without_an_explicit_cohort(targets, target, message, status):
+    targets.targets["not-a-number"] = "pilotes"
+    res = _campaign_api(targets, target, is_experiment=True, status=status)
+    assert res.status_code == 400
+    body = res.json()
+    assert body["ok"] is False and message in body["error"]
+    assert _campaigns_created(targets) == []
+
+
+def test_campaign_api_still_creates_what_it_created(targets):
+    assert _campaign_api(targets, "manual", is_experiment=True, status="active").status_code == 201
+    assert _campaigns_created(targets) == [("active", True, targets.targets["manual"])]
+    targets.sql("DELETE FROM campaigns WHERE name = 'it-cohortes-essai'")
+
+    for target in ("none", "percentage"):
+        assert _campaign_api(targets, target).status_code == 201
+    assert sorted(_campaigns_created(targets), key=str) == sorted(
+        [("draft", False, None), ("draft", False, targets.targets["percentage"])], key=str)

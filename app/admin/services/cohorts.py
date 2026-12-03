@@ -145,6 +145,17 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
     raise TargetError(f"Cible inconnue : {mode}.")
 
 
+def validate_experiment_cohort(cur, target_cohort_id) -> None:
+    """Garde des routes qui créent une campagne sans passer par l'assistant de
+    déploiement : une expérimentation y vise une cohorte existante, pas en
+    pourcentage. Sans cohorte, sa version serait épinglée pour tout le parc.
+    Lève TargetError, avec le message de l'assistant.
+    """
+    has_cohort = target_cohort_id is not None and str(target_cohort_id).strip() != ""
+    validate_deploy_target(cur, target_mode="existing" if has_cohort else "all",
+                           cohort_id=target_cohort_id, experiment=True)
+
+
 def resolve_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
                           emails: str = "", auto_name: str, auto_description: str = "",
                           experiment: bool = False) -> int | None:
