@@ -269,7 +269,8 @@ def _cohort_matcher(cur, cohort_id, cohort_type, cohort_config):
             note = "La cohorte « pourcentage » visée n'a pas de pourcentage : elle ne contient personne."
         return (lambda u, _e: update_rules.percentage_cohort_admits(u or "", pct)), note
     if cohort_type == "email_pattern":
-        pattern = str(config.get("pattern", ""))
+        raw_pattern = config.get("pattern")
+        pattern = "" if raw_pattern is None else str(raw_pattern)
         try:
             rx = re.compile(pattern, re.IGNORECASE) if pattern else None
         except re.error:

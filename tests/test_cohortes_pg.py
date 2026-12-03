@@ -41,6 +41,7 @@ _INVALID = [
     ("percentage", [5], "config is not a JSON object"),
     ("email_pattern", {}, "pattern is missing"),
     ("email_pattern", {"pattern": ""}, "pattern is missing"),
+    ("email_pattern", {"pattern": None}, "pattern is missing"),
     ("email_pattern", {"pattern": "("}, "pattern does not compile"),
     # Refusé par `re` avec une autre exception que re.error.
     ("email_pattern", {"pattern": "a{99999999999}"}, "pattern does not compile"),
@@ -143,6 +144,23 @@ def test_reach_count_agrees_with_config_on_a_percentage_that_is_not_an_integer(f
     assert served == []
     assert reach["eligible"] == 0
     assert any("ne contient personne" in note for note in reach["notes"])
+
+
+def test_reach_count_agrees_with_config_on_a_null_pattern(fixt, mod):
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    # Lu comme du texte, un motif nul deviendrait l'expression « None », que cette adresse satisfait.
+    email = "none.dupont@example.org"
+    device = fixt.device("0.9.0", email=email)
+    cohort = _cohort(fixt.cur, "it-cohortes-invalide", "email_pattern", {"pattern": None})
+    campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
+
+    served = cohort in mod._resolve_device_cohorts(fixt.cur, email=email, client_uuid=device)
+    reach = campaigns.campaign_reach(fixt.cur, campaign_id)
+
+    assert not served
+    assert reach["eligible"] == 0
+    assert any("vide ou invalide" in note for note in reach["notes"])
 
 
 @pytest.fixture
