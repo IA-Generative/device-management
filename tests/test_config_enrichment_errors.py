@@ -38,7 +38,8 @@ def _degraded_config(mod, caplog) -> dict:
 
 def test_config_logs_an_enrichment_failure_on_a_direct_connection(caplog):
     mod = _load_module()
-    with patch.object(mod.psycopg2, "connect", return_value=_connection_that_breaks()):
+    with patch.object(mod, "_pooled_conn", return_value=None), \
+         patch.object(mod.psycopg2, "connect", return_value=_connection_that_breaks()):
         _degraded_config(mod, caplog)
     [record] = _logged_errors(caplog, "config enrichment failed")
     assert "connexion perdue" in str(record.exc_info[1])
