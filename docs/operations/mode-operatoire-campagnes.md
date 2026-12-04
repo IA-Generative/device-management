@@ -159,9 +159,10 @@ VALUES
 
 Un membre est une adresse, comparée sans tenir compte de la casse : deux installations de la même
 personne reçoivent la même chose. Un membre `client_uuid` n'admet plus personne. La migration 016
-(et `db/schema.sql`, rejoué au démarrage hors chart) a remplacé ceux dont l'adresse était connue,
-par la paire relais ou par le dernier appel `/config` ; la page de la cohorte affiche les autres
-avec la mention « ignoré », et il reste à y ajouter l'adresse de la personne.
+(ou `db/schema.sql` au premier démarrage hors chart) a remplacé, une seule fois, ceux dont l'adresse
+était connue, par la paire relais ou par le dernier appel `/config` : le journal d'audit en garde la
+ligne `cohort.uuid_members_replaced`, avec le nombre de membres remplacés et restés. La page de la
+cohorte affiche les autres avec la mention « ignoré », et il reste à y ajouter l'adresse de la personne.
 
 ### 2.2 Cohorte pourcentage (canary progressif)
 

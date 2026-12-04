@@ -560,23 +560,21 @@ class _Op:
         self.cur.execute(sql)
         return self
 
-    @property
-    def rowcount(self):
-        return self.cur.rowcount
-
-    def scalar(self):
-        return self.cur.fetchone()[0]
+    def first(self):
+        return self.cur.fetchone()
 
 
 @pytest.fixture
 def migration(fixt):
-    """La migration 016, branchée sur la transaction du test, sans autre membre UUID en base."""
+    """La migration 016, branchée sur la transaction du test, sur une base qui ne l'a pas reçue
+    et ne tient aucun autre membre UUID."""
     path = os.path.join(_REPO_ROOT, "alembic", "versions", "016_cohort_members_addresses.py")
     spec = importlib.util.spec_from_file_location("it_migration_016", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.op = _Op(fixt.cur)
     fixt.cur.execute("DELETE FROM cohort_members WHERE identifier_type = 'client_uuid'")
+    fixt.cur.execute("DELETE FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced'")
     return module
 
 
@@ -633,11 +631,17 @@ def test_migration_replaces_uuid_members_by_the_known_address(fixt, migration, c
         assert _migration_log(caplog) == [
             "cohort_members: 8 UUID member(s) replaced by an address, 3 left without a known address"]
 
+        fixt.cur.execute("SELECT actor_email, resource_type, payload FROM admin_audit_log "
+                         "WHERE action = 'cohort.uuid_members_replaced'")
+        assert fixt.cur.fetchall() == [("migration", "cohort", {"replaced": 8, "left": 3})]
+
+        # Rejouée, elle ne lit plus les membres UUID restés : une adresse apprise depuis n'y change rien.
+        fixt.device("0.9.0", email="later@example.org", client_uuid=unknown)
         migration.upgrade()
 
         assert _members(fixt.cur, cohort) == members
         assert _migration_log(caplog)[1:] == [
-            "cohort_members: 0 UUID member(s) replaced by an address, 3 left without a known address"]
+            "cohort_members: UUID members were already replaced on this base, nothing changed"]
 
     migration.downgrade()
     assert _members(fixt.cur, cohort) == members

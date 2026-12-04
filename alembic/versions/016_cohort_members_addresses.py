@@ -15,9 +15,15 @@ récente, sinon la dernière que `/config` a vue (plugin_installations). Si
 l'adresse est déjà membre de la cohorte, à la casse près, seule la ligne UUID
 est retirée.
 
+Le remplacement se fait une seule fois par base. Il laisse une ligne au journal
+d'audit (`cohort.uuid_members_replaced`, avec les deux comptes), et cette ligne
+l'empêche de se refaire : db/schema.sql porte le même ordre et le rejoue à
+chaque démarrage hors chart, où il ne doit pas relire plus tard un membre UUID
+resté sans adresse. Sur une base vide, la migration 001 joue db/schema.sql : la
+ligne y est déjà écrite et cette migration ne change rien.
+
 Aucun changement de schéma. Idempotente, rejouable sur une base qui a déjà reçu
-db/schema.sql (qui porte le même ordre et le rejoue à chaque démarrage : un
-membre UUID resté sans adresse y est remplacé dès que son adresse est connue).
+db/schema.sql.
 
 Retour arrière : rien. Les UUID remplacés ne sont pas restaurés, et le code
 d'avant lit les adresses comme celui-ci.
@@ -50,6 +56,7 @@ _REPLACE = """
                ) AS address
           FROM cohort_members cm
          WHERE cm.identifier_type = 'client_uuid'
+           AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced')
       ) candidates
       WHERE address IS NOT NULL AND length(address) <= 255
     ), added AS (
@@ -62,24 +69,33 @@ _REPLACE = """
                   AND lower(m.identifier_value) = lower(k.address))
        ORDER BY k.cohort_id, lower(k.address), k.address
       ON CONFLICT DO NOTHING
+    ), removed AS (
+      DELETE FROM cohort_members cm USING known k
+       WHERE cm.identifier_type = 'client_uuid'
+         AND cm.cohort_id = k.cohort_id AND cm.identifier_value = k.installation
+      RETURNING 1
     )
-    DELETE FROM cohort_members cm USING known k
-     WHERE cm.identifier_type = 'client_uuid'
-       AND cm.cohort_id = k.cohort_id AND cm.identifier_value = k.installation
+    INSERT INTO admin_audit_log (actor_email, actor_sub, action, resource_type, payload)
+    SELECT 'migration', 'alembic-016', 'cohort.uuid_members_replaced', 'cohort',
+           jsonb_build_object(
+             'replaced', (SELECT count(*) FROM removed),
+             'left', (SELECT count(*) FROM cohort_members WHERE identifier_type = 'client_uuid')
+                     - (SELECT count(*) FROM removed))
+     WHERE NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced')
+    RETURNING (payload->>'replaced')::int, (payload->>'left')::int
 """
-
-_LEFT = "SELECT count(*) FROM cohort_members WHERE identifier_type = 'client_uuid'"
 
 
 def upgrade() -> None:
     if op.get_context().as_sql:
         op.execute(_REPLACE)
         return
-    bind = op.get_bind()
-    replaced = bind.exec_driver_sql(_REPLACE).rowcount
-    left = bind.exec_driver_sql(_LEFT).scalar()
-    logger.info("cohort_members: %s UUID member(s) replaced by an address, %s left without a known address",
-                replaced, left)
+    counts = op.get_bind().exec_driver_sql(_REPLACE).first()
+    if counts is None:
+        logger.info("cohort_members: UUID members were already replaced on this base, nothing changed")
+    else:
+        logger.info("cohort_members: %s UUID member(s) replaced by an address, %s left without a known address",
+                    *counts)
 
 
 def downgrade() -> None:

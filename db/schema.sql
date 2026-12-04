@@ -829,6 +829,8 @@ ALTER TABLE artifacts DROP CONSTRAINT IF EXISTS artifacts_device_type_platform_v
 -- désigné par un UUID d'installation est remplacé par l'adresse connue de cette
 -- installation (paire relais en cours, sinon la plus récente, sinon la dernière
 -- vue par /config). Sans adresse connue, il reste, ignoré (alembic 016).
+-- Une seule fois par base : la ligne laissée au journal d'audit empêche de le
+-- refaire, pour qu'un membre resté sans adresse ne soit pas relu à un démarrage suivant.
 WITH known AS (
   SELECT * FROM (
     SELECT cm.cohort_id, cm.identifier_value AS installation,
@@ -844,6 +846,7 @@ WITH known AS (
            ) AS address
       FROM cohort_members cm
      WHERE cm.identifier_type = 'client_uuid'
+       AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced')
   ) candidates
   WHERE address IS NOT NULL AND length(address) <= 255
 ), added AS (
@@ -856,7 +859,17 @@ WITH known AS (
               AND lower(m.identifier_value) = lower(k.address))
    ORDER BY k.cohort_id, lower(k.address), k.address
   ON CONFLICT DO NOTHING
+), removed AS (
+  DELETE FROM cohort_members cm USING known k
+   WHERE cm.identifier_type = 'client_uuid'
+     AND cm.cohort_id = k.cohort_id AND cm.identifier_value = k.installation
+  RETURNING 1
 )
-DELETE FROM cohort_members cm USING known k
- WHERE cm.identifier_type = 'client_uuid'
-   AND cm.cohort_id = k.cohort_id AND cm.identifier_value = k.installation;
+INSERT INTO admin_audit_log (actor_email, actor_sub, action, resource_type, payload)
+SELECT 'migration', 'alembic-016', 'cohort.uuid_members_replaced', 'cohort',
+       jsonb_build_object(
+         'replaced', (SELECT count(*) FROM removed),
+         'left', (SELECT count(*) FROM cohort_members WHERE identifier_type = 'client_uuid')
+                 - (SELECT count(*) FROM removed))
+ WHERE NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced')
+RETURNING (payload->>'replaced')::int, (payload->>'left')::int;
