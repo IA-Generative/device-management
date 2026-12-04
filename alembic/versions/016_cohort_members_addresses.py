@@ -47,7 +47,7 @@ logger = logging.getLogger("alembic.runtime.migration")
 _REPLACE = """
     WITH known AS (
       SELECT * FROM (
-        SELECT cm.cohort_id, cm.identifier_value AS installation,
+        SELECT cm.cohort_id, cm.identifier_value AS installation, cm.added_at,
                CASE WHEN position('@' in cm.identifier_value) > 0 THEN btrim(cm.identifier_value)
                ELSE COALESCE(
                  (SELECT btrim(rc.email::text) FROM relay_clients rc
@@ -65,14 +65,14 @@ _REPLACE = """
       ) candidates
       WHERE address IS NOT NULL AND length(address) <= 255
     ), added AS (
-      INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value)
-      SELECT DISTINCT ON (k.cohort_id, lower(k.address)) k.cohort_id, 'email', k.address
+      INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value, added_at)
+      SELECT DISTINCT ON (k.cohort_id, lower(k.address)) k.cohort_id, 'email', k.address, k.added_at
         FROM known k
        WHERE NOT EXISTS (
                SELECT 1 FROM cohort_members m
                 WHERE m.cohort_id = k.cohort_id AND m.identifier_type = 'email'
                   AND lower(m.identifier_value) = lower(k.address))
-       ORDER BY k.cohort_id, lower(k.address), k.address
+       ORDER BY k.cohort_id, lower(k.address), k.added_at, k.address
       ON CONFLICT DO NOTHING
     ), removed AS (
       DELETE FROM cohort_members cm USING known k

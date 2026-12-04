@@ -670,6 +670,20 @@ def test_migration_turns_an_address_filed_as_a_uuid_into_an_address_member(fixt,
     assert cohort in mod._resolve_device_cohorts(fixt.cur, email=_LONG_ADDRESS, client_uuid=str(uuid.uuid4()))
 
 
+def test_migration_keeps_the_date_the_member_was_added(fixt, migration):
+    # La page de la cohorte liste les membres du plus récent au plus ancien : daté du jour de la
+    # migration, un membre remplacé passerait devant les membres UUID restés, hors de la vue.
+    installation = fixt.device("0.9.0", email=_ALICE)
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[("client_uuid", installation)])
+    fixt.cur.execute("UPDATE cohort_members SET added_at = '2026-01-15T10:00:00+00' WHERE cohort_id = %s", (cohort,))
+
+    migration.upgrade()
+
+    fixt.cur.execute("SELECT identifier_type, identifier_value, added_at::date::text FROM cohort_members "
+                     "WHERE cohort_id = %s", (cohort,))
+    assert fixt.cur.fetchall() == [("email", _ALICE, "2026-01-15")]
+
+
 def test_migration_changes_nothing_without_uuid_members(fixt, migration, caplog):
     cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[("email", _ALICE)])
 
