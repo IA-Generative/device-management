@@ -46,7 +46,7 @@
 <details style="margin-top: 1rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;">
   <summary style="cursor: pointer; font-weight: 600;">+ Ajouter des membres</summary>
   <form hx-post="/admin/cohorts/{{ cohort.id }}/members" hx-swap="none"
-        hx-on::response-error="var m = 'Erreur ' + event.detail.xhr.status; try { m = JSON.parse(event.detail.xhr.responseText).detail || m; } catch (x) {} alert(m);"
+        data-refusal-alert
         style="margin-top: 0.5rem;">
     <div class="dm-form-row">
       <textarea class="dm-input" name="members" rows="3"

@@ -409,8 +409,12 @@ def test_cohort_forms_show_a_refusal(base, page, form):
     if page is None:
         assert _create_cohort(base, "it-cohortes-saisie").status_code == 303
         page = f"/admin/cohorts/{_cohort_id(base, 'it-cohortes-saisie')}"
-    tag = next(tag for tag in re.findall(r"<form[^>]*>", _page(base, page)) if form in tag)
-    assert "hx-on::response-error=" in tag and ".detail" in tag
+    html = _page(base, page)
+    tag = next(tag for tag in re.findall(r"<form[^>]*>", html) if form in tag)
+    assert "data-refusal-alert" in tag
+    assert "addEventListener('htmx:responseError'" in html
+    # La politique de sécurité de contenu de l'admin interdit eval, donc les gestionnaires hx-on.
+    assert "hx-on:" not in html
 
 
 def test_cohort_page_marks_a_uuid_member_as_ignored(base):
