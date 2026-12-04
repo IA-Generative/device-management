@@ -98,15 +98,17 @@ def membership(ctype: str, config) -> tuple[Callable[..., bool], str | None]:
 
 def manual_cohorts_admitting(cur, cohort_ids: list[int], address: str) -> set[int]:
     """Parmi les cohortes manuelles `cohort_ids`, celles dont `address` est membre."""
-    address = normalize_address(address)
+    address = str(address or "").strip()
     if not cohort_ids or not address:
         return set()
     placeholders = ",".join(["%s"] * len(cohort_ids))
+    # Les deux côtés passent par lower() de PostgreSQL : sous une locale C il ne
+    # touche que l'ASCII, et ne rendrait pas ce que rend str.lower().
     cur.execute(
         f"""
         SELECT DISTINCT cohort_id FROM cohort_members
         WHERE cohort_id IN ({placeholders})
-          AND identifier_type = 'email' AND lower(identifier_value) = %s
+          AND identifier_type = 'email' AND lower(identifier_value) = lower(%s)
         """,
         [*cohort_ids, address],
     )
@@ -116,7 +118,7 @@ def manual_cohorts_admitting(cur, cohort_ids: list[int], address: str) -> set[in
 def manual_member_addresses(cur, cohort_id: int) -> frozenset[str]:
     """Adresses membres d'une cohorte manuelle, telles que normalize_address les rend."""
     cur.execute(
-        "SELECT lower(identifier_value) FROM cohort_members WHERE cohort_id = %s AND identifier_type = 'email'",
+        "SELECT identifier_value FROM cohort_members WHERE cohort_id = %s AND identifier_type = 'email'",
         (cohort_id,),
     )
-    return frozenset(row[0] for row in cur.fetchall())
+    return frozenset(normalize_address(row[0]) for row in cur.fetchall())

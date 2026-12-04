@@ -230,6 +230,20 @@ def test_config_reach_and_preview_agree_on_an_address_whatever_its_case(fixt, mo
     assert previewed(("emails", ["Alice@Example.org"])) == 1
 
 
+def test_address_with_an_accented_capital_is_admitted_as_the_person_wrote_it(fixt, mod):
+    # Sous une locale C, PostgreSQL ne met en minuscules que l'ASCII : les deux côtés
+    # de la comparaison doivent passer par la même fonction.
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    address = "Élodie.Martin@Example.org"
+    device = fixt.device("0.9.0", email=address)
+    cohort = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("email", address)])
+    campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
+
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email=address, client_uuid=device)
+    assert campaigns.campaign_reach(fixt.cur, campaign_id)["eligible"] == 1
+
+
 def test_reach_counts_nobody_for_a_keycloak_group_and_says_why(fixt, mod):
     from app.admin.services import campaigns
     _, artifact_id = fixt.version("1.0.0")
