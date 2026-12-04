@@ -231,6 +231,7 @@ document.addEventListener('htmx:responseError', function(e) {
   if (!e.detail.elt || !e.detail.elt.closest('[data-refusal-alert]')) return;
   var msg = 'Erreur ' + e.detail.xhr.status;
   try { msg = JSON.parse(e.detail.xhr.responseText).detail || msg; } catch(x) {}
+  if (msg && typeof msg === 'object') msg = msg.message || JSON.stringify(msg);
   alert(msg);
 });
 </script>
