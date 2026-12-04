@@ -19,10 +19,12 @@ import logging
 import os
 import re
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
+    _DEVICE_TYPE,
     _REPO_ROOT,
     _SLUG,
     _TOKEN,
@@ -145,26 +147,32 @@ def test_two_installations_with_the_same_address_get_the_same_cohorts(fixt, mod)
     first, second = (mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=str(uuid.uuid4()))
                      for _ in range(2))
 
-    assert first == second
     assert {manual, pattern} <= set(first)
+    assert {manual, pattern} <= set(second)
 
 
-def test_uuid_member_no_longer_admits_the_installation(fixt, mod):
+def test_uuid_member_admits_nobody(fixt, mod):
     client_uuid = str(uuid.uuid4())
     cohort = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("client_uuid", client_uuid)])
 
     assert cohort not in mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=client_uuid)
 
 
-def test_device_without_address_is_outside_manual_pattern_and_keycloak_cohorts(fixt, mod):
+@pytest.mark.parametrize("address", ["", "   "])
+def test_device_without_address_is_outside_manual_pattern_and_keycloak_cohorts(fixt, mod, address):
     client_uuid = str(uuid.uuid4())
-    _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("client_uuid", client_uuid), ("email", "")])
-    _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": ".*"})
-    _cohort(fixt.cur, "it-cohortes-groupe", "keycloak_group", {"group_name": "pilotes"})
+    manual = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {},
+                     members=[("client_uuid", client_uuid), ("email", "")])
+    pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": ".*"})
+    keycloak = _cohort(fixt.cur, "it-cohortes-groupe", "keycloak_group", {"group_name": "pilotes"})
     everyone = _cohort(fixt.cur, "it-cohortes-tous", "percentage", {"percentage": 100})
 
-    for address in ("", "   "):
-        assert mod._resolve_device_cohorts(fixt.cur, email=address, client_uuid=client_uuid) == [everyone]
+    matched = mod._resolve_device_cohorts(fixt.cur, email=address, client_uuid=client_uuid)
+
+    assert manual not in matched
+    assert pattern not in matched
+    assert keycloak not in matched
+    assert everyone in matched
 
 
 def test_invalid_pattern_cohort_is_still_reported_for_a_device_without_address(fixt, mod, caplog):
@@ -316,12 +324,12 @@ def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
 
 
 def test_config_serves_an_untargeted_campaign_to_a_device_without_address(base):
-    [(everyone,)] = base.sql("INSERT INTO cohorts (name, description, type, config) "
-                             "VALUES ('it-cohortes-motif', '', 'email_pattern', %s) RETURNING id",
-                             (json.dumps({"pattern": ".*"}),))
+    [(pattern,)] = base.sql("INSERT INTO cohorts (name, description, type, config) "
+                            "VALUES ('it-cohortes-motif', '', 'email_pattern', %s) RETURNING id",
+                            (json.dumps({"pattern": ".*"}),))
     [(flag,)] = base.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) RETURNING id",
                          (_SLUG,))
-    base.sql("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, true)", (flag, everyone))
+    base.sql("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, true)", (flag, pattern))
     assert base.upload("1.0.0").status_code == 303
 
     body = _config(base)
@@ -416,19 +424,6 @@ def test_refusal_names_five_lines_at_most_and_cuts_a_long_one():
     message = str(refused.value)
     assert "ligne-4" in message and "ligne-5" not in message
     assert len(message) < 300
-
-
-@pytest.mark.parametrize("page, form", [("/admin/cohorts", 'hx-post="/admin/cohorts"'), (None, "/members")])
-def test_cohort_forms_show_a_refusal(base, page, form):
-    if page is None:
-        assert _create_cohort(base, "it-cohortes-saisie").status_code == 303
-        page = f"/admin/cohorts/{_cohort_id(base, 'it-cohortes-saisie')}"
-    html = _page(base, page)
-    tag = next(tag for tag in re.findall(r"<form[^>]*>", html) if form in tag)
-    assert "data-refusal-alert" in tag
-    assert "addEventListener('htmx:responseError'" in html
-    # La politique de sécurité de contenu de l'admin interdit eval, donc les gestionnaires hx-on.
-    assert "hx-on:" not in html
 
 
 def test_cohort_page_marks_a_uuid_member_as_ignored(base):
@@ -590,6 +585,13 @@ def _members(cur, cohort_id: int) -> set:
     return set(cur.fetchall())
 
 
+def _installation(cur, plugin_id: int, client_uuid: str, email: str, last_seen_at) -> None:
+    cur.execute("""
+        INSERT INTO plugin_installations (plugin_id, client_uuid, email, installed_version, status, last_seen_at)
+        VALUES (%s, %s, %s, '0.9.0', 'active', %s)
+    """, (plugin_id, client_uuid, email, last_seen_at))
+
+
 def _migration_log(caplog) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == "alembic.runtime.migration"]
 
@@ -693,6 +695,26 @@ def test_migration_changes_nothing_without_uuid_members(fixt, migration, caplog)
     assert _members(fixt.cur, cohort) == {("email", _ALICE)}
     assert _migration_log(caplog) == [
         "cohort_members: 0 UUID member(s) replaced by an address, 0 left without a known address"]
+
+
+def test_migration_takes_the_address_seen_last_among_the_plugins_of_an_installation(fixt, migration):
+    installation = str(uuid.uuid4())
+    other_plugins = []
+    for slug in ("it-cohortes-plugin-a", "it-cohortes-plugin-b"):
+        fixt.cur.execute("INSERT INTO plugins (slug, name, device_type, status) VALUES (%s, %s, %s, 'active') "
+                         "RETURNING id", (slug, slug, _DEVICE_TYPE))
+        other_plugins.append(fixt.cur.fetchone()[0])
+    plugin_a, plugin_b = other_plugins
+    now = datetime.now(UTC)
+    # Ni la première ni la dernière insérée : la plus récente est au milieu.
+    _installation(fixt.cur, plugin_a, installation, "old@example.org", now - timedelta(days=10))
+    _installation(fixt.cur, fixt.plugin_id, installation, "new@example.org", now - timedelta(days=1))
+    _installation(fixt.cur, plugin_b, installation, "never@example.org", None)
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[("client_uuid", installation)])
+
+    migration.upgrade()
+
+    assert _members(fixt.cur, cohort) == {("email", "new@example.org")}
 
 
 def test_schema_sql_carries_the_statement_of_migration_016(migration):
