@@ -659,6 +659,17 @@ def test_migrated_member_is_served_and_the_one_left_is_not(fixt, mod, migration)
     assert cohort not in mod._resolve_device_cohorts(fixt.cur, email="bob@example.org", client_uuid=unknown)
 
 
+def test_migration_turns_an_address_filed_as_a_uuid_into_an_address_member(fixt, mod, migration):
+    # Une adresse longue à tiret a longtemps été rangée comme UUID d'installation.
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[
+        ("client_uuid", _LONG_ADDRESS), ("email", _ALICE), ("client_uuid", "ALICE@example.org")])
+
+    migration.upgrade()
+
+    assert _members(fixt.cur, cohort) == {("email", _LONG_ADDRESS), ("email", _ALICE)}
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email=_LONG_ADDRESS, client_uuid=str(uuid.uuid4()))
+
+
 def test_migration_changes_nothing_without_uuid_members(fixt, migration, caplog):
     cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[("email", _ALICE)])
 

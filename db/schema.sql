@@ -834,7 +834,8 @@ ALTER TABLE artifacts DROP CONSTRAINT IF EXISTS artifacts_device_type_platform_v
 WITH known AS (
   SELECT * FROM (
     SELECT cm.cohort_id, cm.identifier_value AS installation,
-           COALESCE(
+           CASE WHEN position('@' in cm.identifier_value) > 0 THEN btrim(cm.identifier_value)
+           ELSE COALESCE(
              (SELECT btrim(rc.email::text) FROM relay_clients rc
                WHERE rc.client_uuid::text = lower(cm.identifier_value)
                  AND btrim(rc.email::text) <> ''
@@ -843,7 +844,7 @@ WITH known AS (
                WHERE pi.client_uuid = cm.identifier_value
                  AND btrim(COALESCE(pi.email, '')) <> ''
                ORDER BY pi.last_seen_at DESC NULLS LAST LIMIT 1)
-           ) AS address
+           ) END AS address
       FROM cohort_members cm
      WHERE cm.identifier_type = 'client_uuid'
        AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced')
