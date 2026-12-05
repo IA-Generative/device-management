@@ -179,6 +179,31 @@ def test_service_en_panne_disparait_les_autres_restent():
     assert noms == {"mesreunions__chercher"}
 
 
+def test_outil_declare_absent_de_l_amont_est_signale(caplog):
+    """Un outil du registre que l'amont ne sert plus disparaissait sans un mot (et le
+    service entier s'il n'en restait aucun)."""
+    registre = json.loads(json.dumps(REGISTRE))
+    registre["services"][1]["tools"]["proposer_sources"] = {"acts": False}
+    _, client, _amonts = _setup(registre=registre)
+    with caplog.at_level(logging.INFO, logger="device-management.tools"):
+        res = client.get("/tools/v1", headers=_entetes(client))
+    assert res.status_code == 200
+    alertes = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("mescollections ne sert pas 1 outil(s) déclaré(s) : proposer_sources" in m for m in alertes), alertes
+
+
+def test_service_refuse_a_la_decouverte_avertit_une_fois_puis_en_info(caplog):
+    """Le cas de la prod : l'amont refuse le jeton (client non admis), le service disparaît.
+    Une ligne WARNING le dit, sans en écrire une à chaque démarrage de poste."""
+    _, client, amonts = _setup()
+    amonts.statut_collections = 403
+    with caplog.at_level(logging.INFO, logger="device-management.tools"):
+        for _ in range(3):
+            assert client.get("/tools/v1", headers=_entetes(client)).status_code == 200
+    lignes = [r for r in caplog.records if "mescollections absent de la découverte (forbidden)" in r.getMessage()]
+    assert [r.levelno for r in lignes] == [logging.WARNING, logging.INFO, logging.INFO]
+
+
 # ── Appel REST ────────────────────────────────────────────────────────────────
 
 def test_appel_rest_porte_l_identite_de_la_personne():

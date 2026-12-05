@@ -4987,6 +4987,126 @@ def _api_internal_url() -> tuple[str | None, str]:
     return None, "aucune source"
 
 
+# Variables fixées par le déploiement, affichées en lecture seule sur la page de debug.
+# Les clés modifiables (runtime_config.EDITABLE_KEYS) sont dans la table éditable, pas ici.
+_VARIABLES_DE_DEPLOIEMENT = (
+    "PUBLIC_BASE_URL", "DM_APP_ENV", "DM_CONFIG_PROFILE", "DM_PORT", "DM_RUNTIME_MODE",
+    "DM_RELAY_ENABLED", "DM_TELEMETRY_ENABLED",
+    "KEYCLOAK_ISSUER_URL", "KEYCLOAK_REALM", "KEYCLOAK_CLIENT_ID",
+    "KEYCLOAK_REDIRECT_URI", "KEYCLOAK_ALLOWED_REDIRECT_URI",
+    "LLM_BASE_URL", "LLM_API_TOKEN", "DEFAULT_MODEL_NAME",
+    "API_BASE", "RELAY_ASSISTANT_BASE_URL", "COMPTE_RENDU_URL",
+    "COMU_URL", "TELEMETRY_ENDPOINT", "TELEMETRY_KEY",
+    "DM_S3_BUCKET", "DATABASE_URL",
+    "DM_TOOLS_SECRET_ENVS", "DM_ADDIN_WORD_DIR",
+)
+# Des noms de variables, pas des valeurs : à montrer en clair malgré « SECRET » dans le nom.
+_VARIABLES_EN_CLAIR = frozenset({"DM_TOOLS_SECRET_ENVS"})
+
+
+def _variables_de_deploiement() -> list[dict]:
+    """Variables du pod d'administration fixées par le déploiement, secrets masqués."""
+    from app.services.crypto import is_sensitive_key, mask_secret
+    lignes = []
+    for key in _VARIABLES_DE_DEPLOIEMENT:
+        if key in rcfg.EDITABLE_KEYS:
+            continue
+        val = os.getenv(key, "")
+        if val and key not in _VARIABLES_EN_CLAIR and is_sensitive_key(key):
+            val = mask_secret(val)
+        lignes.append({"key": key, "value": val or "(vide)"})
+    return lignes
+
+
+def _tools_secrets_de_l_api(client_factory=None) -> tuple[list | None, str]:
+    """Secrets du relais d'outils vus par l'api : (liste, "") ou (None, raison).
+
+    L'api porte les secrets des amonts : en mode all ou api, on lit localement ; quand
+    l'admin tourne à part, on interroge l'api comme pour la chaîne du relais.
+    """
+    from app.tools import registry as tools_registry
+    mode = str(settings.runtime_mode or "api").strip().lower()
+    if mode in ("api", "all"):
+        return tools_registry.etat_secrets(), ""
+    base, source = _api_internal_url()
+    if not base:
+        return None, "adresse de l'api inconnue"
+    try:
+        factory = client_factory or (lambda: httpx.Client(trust_env=False, timeout=8))
+        with factory() as client:
+            r = client.get(f"{base}/ops/tools/secrets",
+                           headers={"X-Internal-Token": os.getenv("DM_QUEUE_ADMIN_TOKEN", "")})
+        if r.status_code == 404:
+            return None, "non rapportés par l'api (version antérieure)"
+        if r.status_code == 401:
+            return None, f"l'api refuse la question : jeton DM_QUEUE_ADMIN_TOKEN absent ou différent ({source})"
+        r.raise_for_status()
+        return list(r.json().get("secrets") or []), ""
+    except Exception as e:
+        return None, f"l'api ne répond pas sur /ops/tools/secrets ({base}, {source}) : {str(e)[:80]}"
+
+
+def _tools_relay_check(urlopen=None, client_factory=None) -> tuple[str, dict]:
+    """Ligne « Relais d'outils » de la page de debug : état du registre, sonde de santé des
+    amonts qui en déclarent une (health_path, sans jeton), et secrets des amonts tels que
+    l'api les voit. Un secret absent ou non admis met la ligne en rouge en nommant le
+    service et la variable : c'est ce qui a coûté un diagnostic en prod (503 sans cause).
+    Lecture seule, jamais d'appel d'outil, jamais de valeur de secret.
+    """
+    import time as _time
+    import urllib.error as urllib_error
+    import urllib.request as urlreq
+
+    from app import runtime_config as _rc
+    from app.tools.registry import enabled as _tools_enabled
+    from app.tools.registry import parse_registry, services_actifs
+    nom = "Relais d'outils"
+    urlopen = urlopen or urlreq.urlopen
+    t0 = _time.monotonic()
+
+    def _ligne(status, detail):
+        return nom, {"status": status, "latency_ms": round((_time.monotonic() - t0) * 1000), "detail": detail}
+
+    try:
+        if not _tools_enabled():
+            return _ligne("ok", "désactivé (DM_TOOLS_ENABLED)")
+        declares = parse_registry(str(_rc.cfg("DM_TOOLS_REGISTRY", "") or ""))
+        if not declares:
+            return _ligne("ok", "activé, registre vide")
+        actifs = services_actifs()
+        parts = []
+        for s in actifs:
+            etat = f"{s.id} ({s.protocol}, {len(s.tools)} outil(s))"
+            if s.health_path:
+                base = s.upstream.rsplit("/", 1)[0] if s.protocol == "mcp" else s.upstream
+                try:
+                    with urlopen(f"{base}{s.health_path}", timeout=4) as r:
+                        etat += f" santé HTTP {r.status}"
+                except urllib_error.HTTPError as e:
+                    etat += f" santé HTTP {e.code}"
+                except OSError:
+                    etat += " santé injoignable"
+            parts.append(etat)
+        ecartes = len(declares) - len(actifs)
+        if ecartes:
+            parts.append(f"{ecartes} hors profil")
+        secrets, raison = _tools_secrets_de_l_api(client_factory)
+        if secrets is None:
+            parts.append(f"secrets : {raison}")
+            return _ligne("ok", " ; ".join(parts))
+        problemes = [f"{e['service']} : {e['nom']} absente ou vide dans l'api" for e in secrets
+                     if e.get("admis") and not e.get("present")]
+        problemes += [f"{e['service']} refusé : {e['nom']} n'est pas dans DM_TOOLS_SECRET_ENVS" for e in secrets
+                      if not e.get("admis")]
+        if problemes:
+            return _ligne("error", " ; ".join(problemes + parts))
+        if secrets:
+            parts.append(f"secrets renseignés ({', '.join(e['nom'] for e in secrets)})")
+        return _ligne("ok", " ; ".join(parts))
+    except Exception as e:
+        return _ligne("error", str(e)[:200])
+
+
 @router.get("/debug", response_class=HTMLResponse)
 @require_admin
 async def debug_page(request: Request):
@@ -5053,35 +5173,6 @@ async def debug_page(request: Request):
     def check_relay():
         return _relay_check_detail(urlreq.urlopen)
 
-    def check_tools_relay():
-        # Relais d'outils (/tools/v1) : état du registre, et sonde de santé des amonts qui en
-        # déclarent une (health_path, sans jeton). Lecture seule, jamais d'appel d'outil.
-        from app import runtime_config as _rc
-        from app.tools.registry import enabled as _tools_enabled
-        from app.tools.registry import parse_registry, services_actifs
-        if not _tools_enabled():
-            return "désactivé (DM_TOOLS_ENABLED)"
-        declares = parse_registry(str(_rc.cfg("DM_TOOLS_REGISTRY", "") or ""))
-        actifs = services_actifs()
-        if not declares:
-            return "activé, registre vide"
-        parts = []
-        for s in actifs:
-            etat = f"{s.id} ({s.protocol}, {len(s.tools)} outil(s))"
-            if s.health_path:
-                try:
-                    with urlreq.urlopen(f"{s.upstream.rsplit('/', 1)[0] if s.protocol == 'mcp' else s.upstream}{s.health_path}", timeout=4) as r:
-                        etat += f" santé HTTP {r.status}"
-                except urllib_error.HTTPError as e:
-                    etat += f" santé HTTP {e.code}"
-                except OSError:
-                    etat += " santé injoignable"
-            parts.append(etat)
-        ecartes = len(declares) - len(actifs)
-        if ecartes:
-            parts.append(f"{ecartes} hors profil")
-        return " ; ".join(parts)
-
     def check_telemetry():
         url = os.getenv("DM_TELEMETRY_UPSTREAM_ENDPOINT", "")
         if not url:
@@ -5101,7 +5192,7 @@ async def debug_page(request: Request):
             pool.submit(_check, "Keycloak OIDC", check_keycloak),
             pool.submit(_check, "LLM", check_llm),
             pool.submit(_check, "Relay-assistant nginx", check_relay),
-            pool.submit(_check, "Relais d'outils", check_tools_relay),
+            pool.submit(_tools_relay_check),
             pool.submit(_check, "Telemetrie upstream", check_telemetry),
             pool.submit(_relay_chain_checks),
         ]
@@ -5112,21 +5203,7 @@ async def debug_page(request: Request):
             else:
                 checks[name] = result
 
-    # Config vars (safe)
-    from app.services.crypto import is_sensitive_key, mask_secret
-    config_vars = []
-    for key in ["PUBLIC_BASE_URL", "DM_APP_ENV", "DM_CONFIG_PROFILE", "DM_PORT",
-                "DM_RELAY_ENABLED", "DM_TELEMETRY_ENABLED",
-                "KEYCLOAK_ISSUER_URL", "KEYCLOAK_REALM", "KEYCLOAK_CLIENT_ID",
-                "KEYCLOAK_REDIRECT_URI", "KEYCLOAK_ALLOWED_REDIRECT_URI",
-                "LLM_BASE_URL", "LLM_API_TOKEN", "DEFAULT_MODEL_NAME",
-                "API_BASE", "RELAY_ASSISTANT_BASE_URL", "COMPTE_RENDU_URL",
-                "COMU_URL", "TELEMETRY_ENDPOINT", "TELEMETRY_KEY",
-                "DM_S3_BUCKET", "DATABASE_URL"]:
-        val = os.getenv(key, "")
-        if is_sensitive_key(key) and val:
-            val = mask_secret(val)
-        config_vars.append({"key": key, "value": val or "(vide)"})
+    config_vars = _variables_de_deploiement()
 
     # DB stats
     db_stats = []
