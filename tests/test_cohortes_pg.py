@@ -26,9 +26,11 @@ import pytest
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
     _DEVICE_TYPE,
     _REPO_ROOT,
+    _SCHEMA_PATH,
     _SLUG,
     _TOKEN,
     _db_url,
+    _Fixt,
     _page,
     fixt,
     mod,
@@ -238,18 +240,57 @@ def test_config_reach_and_preview_agree_on_an_address_whatever_its_case(fixt, mo
     assert previewed(("emails", ["Alice@Example.org"])) == 1
 
 
-def test_address_with_an_accented_capital_is_admitted_as_the_person_wrote_it(fixt, mod):
-    # Sous une locale C, PostgreSQL ne met en minuscules que l'ASCII : les deux côtés
-    # de la comparaison doivent passer par la même fonction.
+@pytest.fixture
+def fixt_locale_c(_db_url):
+    """`fixt` sur une base de locale C, celle du déploiement compose : le lower() de
+    PostgreSQL n'y met en minuscules que l'ASCII, à la différence de str.lower()."""
+    import psycopg2
+    from psycopg2.extensions import make_dsn
+
+    from app.services.db import apply_schema
+    name = f"it_cohortes_c_{uuid.uuid4().hex[:12]}"
+    admin = psycopg2.connect(_db_url)
+    admin.autocommit = True
+    admin_cur = admin.cursor()
+    admin_cur.execute(f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'")
+    conn = None
+    try:
+        url = make_dsn(_db_url, dbname=name)
+        apply_schema(url, _SCHEMA_PATH)
+        conn = psycopg2.connect(url)
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO plugins (slug, name, device_type, status)
+            VALUES (%s, 'IT cohortes locale C', %s, 'active') RETURNING id
+        """, (_SLUG + "-c", _DEVICE_TYPE))
+        yield _Fixt(cur, cur.fetchone()[0])
+    finally:
+        if conn is not None:
+            conn.close()
+        admin_cur.execute(f"DROP DATABASE IF EXISTS {name}")
+        admin.close()
+
+
+def test_addresses_differing_by_an_accented_capital_are_one_person_everywhere(fixt_locale_c, mod):
     from app.admin.services import campaigns
+    fixt = fixt_locale_c
     _, artifact_id = fixt.version("1.0.0")
-    address = "Élodie.Martin@Example.org"
-    device = fixt.device("0.9.0", email=address)
-    cohort = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("email", address)])
+    elodie = fixt.device("0.9.0", email="élodie.martin@example.org")
+    zoe = fixt.device("0.9.0", email="ZOÉ.Durand@example.org")
+    fixt.device("0.9.0", email="bob@example.org")
+    cohort = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {},
+                     members=[("email", "Élodie.Martin@Example.org"), ("email", "zoé.durand@example.org")])
     campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
 
-    assert cohort in mod._resolve_device_cohorts(fixt.cur, email=address, client_uuid=device)
-    assert campaigns.campaign_reach(fixt.cur, campaign_id)["eligible"] == 1
+    def previewed(target) -> int:
+        return campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.1.0",
+                                            target=target)["eligible"]
+
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email="élodie.martin@example.org", client_uuid=elodie)
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email="ZOÉ.Durand@example.org", client_uuid=zoe)
+    assert campaigns.campaign_reach(fixt.cur, campaign_id)["eligible"] == 2
+    assert previewed(("cohort", cohort)) == 2
+    assert previewed(("emails", ["ÉLODIE.MARTIN@example.org", "Zoé.Durand@Example.org"])) == 2
 
 
 def test_reach_counts_nobody_for_a_keycloak_group_and_says_why(fixt, mod):

@@ -98,21 +98,20 @@ def membership(ctype: str, config) -> tuple[Callable[..., bool], str | None]:
 
 def manual_cohorts_admitting(cur, cohort_ids: list[int], address: str) -> set[int]:
     """Parmi les cohortes manuelles `cohort_ids`, celles dont `address` est membre."""
-    address = str(address or "").strip()
+    address = normalize_address(address)
     if not cohort_ids or not address:
         return set()
     placeholders = ",".join(["%s"] * len(cohort_ids))
-    # Les deux côtés passent par lower() de PostgreSQL : sous une locale C il ne
-    # touche que l'ASCII, et ne rendrait pas ce que rend str.lower().
+    # La comparaison se fait ici et non par lower() de PostgreSQL : son résultat
+    # dépend de la locale de la base, et l'administration compare en Python.
     cur.execute(
         f"""
-        SELECT DISTINCT cohort_id FROM cohort_members
-        WHERE cohort_id IN ({placeholders})
-          AND identifier_type = 'email' AND lower(identifier_value) = lower(%s)
+        SELECT cohort_id, identifier_value FROM cohort_members
+        WHERE cohort_id IN ({placeholders}) AND identifier_type = 'email'
         """,
-        [*cohort_ids, address],
+        list(cohort_ids),
     )
-    return {row[0] for row in cur.fetchall()}
+    return {cohort_id for cohort_id, member in cur.fetchall() if normalize_address(member) == address}
 
 
 def manual_member_addresses(cur, cohort_id: int) -> frozenset[str]:

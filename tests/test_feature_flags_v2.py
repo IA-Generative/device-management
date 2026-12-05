@@ -187,7 +187,7 @@ def test_config_cohort_override_beats_template():
     mod = _load_module()
     rows = _db_rows_for_device({
         "FROM cohorts": [(7, "manual", {})],
-        "cohort_members": [(7,)],
+        "cohort_members": [(7, "user@example.gouv.fr")],
         "feature_flag_overrides": [("search", False, None)],
     })
     patcher = _install_db_mock(mod, rows)
@@ -210,7 +210,7 @@ def test_config_cohort_override_gated_by_min_plugin_version():
     mod = _load_module()
     rows = _db_rows_for_device({
         "FROM cohorts": [(7, "manual", {})],
-        "cohort_members": [(7,)],
+        "cohort_members": [(7, "user@example.gouv.fr")],
         "feature_flag_overrides": [("search", False, "9.9.9")],
     })
     patcher = _install_db_mock(mod, rows)
@@ -264,7 +264,7 @@ def test_config_cohort_override_beats_forced_flag():
     rows = _db_rows_for_device({
         "default_value IS NOT NULL": [("search", True, None)],   # forcé ON global
         "FROM cohorts": [(7, "manual", {})],
-        "cohort_members": [(7,)],
+        "cohort_members": [(7, "user@example.gouv.fr")],
         "feature_flag_overrides": [("search", False, None)],     # cohorte force OFF
     })
     patcher = _install_db_mock(mod, rows)
