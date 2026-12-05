@@ -4,7 +4,8 @@ Enchaîne, dans cet ordre (ADR-0006) :
 
 1. relevé du paquet reçu (empreinte, versions embarquées, nature) ;
 2. vérification de la signature d'origine (CI du plugin), selon la politique ;
-3. adaptation : configuration embarquée retirée, liste de DM de l'instance
+3. adaptation : nom et identifiant de l'objet inscrits (paquet LibreOffice qui
+   le permet), configuration embarquée retirée, liste de DM de l'instance
    inscrite (issue #133), ancre de confiance déposée ;
 4. signature du paquet tel qu'il sera servi.
 
@@ -22,7 +23,7 @@ import re
 import zipfile
 import zlib
 
-from . import package_bootstrap, package_signing
+from . import package_bootstrap, package_identity, package_signing
 from .versions import libreoffice_numeric_version, version_nature
 
 # Codes de refus (stables : renvoyés par l'API, affichés et testés).
@@ -35,6 +36,7 @@ SIGNING_CONFIG = "signing_config"
 UNREADABLE = "unreadable_archive"
 PLUGIN_REQUIRED = "plugin_required"
 FOREIGN_ANCHOR = "foreign_trust_anchor"
+IDENTITY_SIGNED = "identity_signed"
 
 # Statuts du contrôle d'origine (info["build"]["status"]).
 BUILD_VERIFIED = "verified"
@@ -281,8 +283,11 @@ def _check_build(data: bytes, envelope, *, slug: str, version: str, confirm_ref:
 def import_package(data: bytes, *, slug: str = "", version: str = "", filename: str = "",
                    build_signature=None, keep_bootstrap: bool = False,
                    confirm_ref: bool = False, slug_aliases=(),
-                   skip_signature: bool = False) -> tuple[bytes, dict]:
+                   skip_signature: bool = False, extension_id: str = "") -> tuple[bytes, dict]:
     """Paquet tel qu'il sera stocké et servi, et relevé complet de l'import.
+
+    `slug` et `extension_id` : nom et identifiant de l'objet qui servira le paquet
+    (voir `package_identity`). Un identifiant vide laisse celui du paquet.
 
     Le relevé reprend celui de `package_bootstrap.prepare` (liste de DM) et y
     ajoute : `nature`, `upstream` (empreinte du paquet reçu), `build` (contrôle
@@ -324,7 +329,10 @@ def import_package(data: bytes, *, slug: str = "", version: str = "", filename: 
     try:
         if strict:
             _check_archive(data, info, anchor_expected=trust is not None)
+        data, identity_info = package_identity.adapt(data, slug=slug, extension_id=extension_id)
         served, bootstrap_info = package_bootstrap.prepare(data, keep=keep_bootstrap, extra_files=extra)
+    except package_identity.IdentityRefused as e:
+        raise PackageRefused(IDENTITY_SIGNED, str(e), info) from e
     except _ZIP_READ_ERRORS as e:
         if strict:
             raise PackageRefused(
@@ -333,7 +341,9 @@ def import_package(data: bytes, *, slug: str = "", version: str = "", filename: 
         raise zipfile.BadZipFile(str(e)) from e
     info.update(bootstrap_info)
     info["build"] = build
-    info["notes"] = list(info.get("notes") or []) + version_remarks
+    info["notes"] = list(info.get("notes") or []) + identity_info["notes"] + version_remarks
+    info["identity"] = identity_info["identity"]
+    info["changed_files"] = sorted(set(info.get("changed_files") or []) | set(identity_info["changed_files"]))
     info["trust_anchor"] = package_signing.TRUST_FILE in info.get("changed_files", [])
 
     instance = bootstrap_info.get("instance_urls") or []
@@ -343,7 +353,7 @@ def import_package(data: bytes, *, slug: str = "", version: str = "", filename: 
     info["signature"] = package_signing.sign_served(
         served, slug=slug, version=version, filename=filename,
         dm=instance[0] if instance else "", upstream=upstream,
-        changed_files=info.get("changed_files"), extension_id=embedded_identity(data))
+        changed_files=info.get("changed_files"), extension_id=embedded_identity(served))
     if info["signature"] is None and package_signing.signing_required():
         raise PackageRefused(
             SIGNING_CONFIG,

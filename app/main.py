@@ -4055,11 +4055,12 @@ def _deploy_plugin_db_work(
     conn.autocommit = True
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, device_type, name FROM plugins WHERE slug = %s AND status = 'active'", (slug,))
+            cur.execute("SELECT id, device_type, name, extension_id FROM plugins "
+                        "WHERE slug = %s AND status = 'active'", (slug,))
             prow = cur.fetchone()
             if not prow:
                 return JSONResponse({"ok": False, "error": f"Plugin '{slug}' not found"}, status_code=404)
-            plugin_id, device_type, plugin_name = prow
+            plugin_id, device_type, plugin_name, extension_id = prow
 
             # 2. Auto-detect version from package if not provided
             if not version:
@@ -4115,7 +4116,7 @@ def _deploy_plugin_db_work(
                     data, slug=slug, version=version, filename=f"{slug}-{version}{_variant_part}{_ext}",
                     build_signature=build_signature, keep_bootstrap=keep_bootstrap,
                     confirm_ref=confirm_ref, slug_aliases=[row[0] for row in cur.fetchall()],
-                    skip_signature=skip_signature)
+                    skip_signature=skip_signature, extension_id=extension_id or "")
             except _package_bootstrap.SignedPackageMismatch as e:
                 return JSONResponse({"ok": False, "error": str(e), "code": "bootstrap_signed",
                                      "bootstrap": e.info}, status_code=409)

@@ -174,6 +174,15 @@ class Settings(BaseSettings):
     parc_instance_label: str = Field(
         default_factory=lambda: _env_default("PARC_INSTANCE_LABEL", default="dm-x")
     )
+    # Plugins optionnels du contrat ouverts par cette instance (liste à virgules,
+    # ex. "eloignement"). À n'ouvrir qu'une fois le bus prêt à les recevoir.
+    parc_export_plugins_optionnels: str = Field(
+        default_factory=lambda: _env_default("PARC_EXPORT_PLUGINS_OPTIONNELS", default="")
+    )
+    # Plugins à petits effectifs : `postes` sort à 0 sous ce seuil.
+    parc_export_seuil_postes: int = Field(
+        default_factory=lambda: _env_default("PARC_EXPORT_SEUIL_POSTES", default="5")
+    )
     # Rétention de la télémétrie brute locale (patron PURGE_AFTER_DAYS de
     # app/llm/traffic.py) : purge opportuniste des lignes plus vieilles que N jours.
     telemetry_retention_days: int = Field(default=30)
