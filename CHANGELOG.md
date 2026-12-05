@@ -6,6 +6,22 @@ il ne porte ni détail d'infrastructure ni détail technique fin (ceux-là viven
 documentation). Historique reconstitué le 2026-09-28 depuis les commits, puis reformulé ; les versions
 suivantes seront tenues par release-please. Titres au format `## [X.Y.Z] - date`.
 
+## [0.13.0](https://github.com/IA-Generative/device-management/compare/v0.12.0...v0.13.0) (2026-12-05)
+
+
+### Nouveautés
+
+* **catalogue:** paquet LibreOffice servi sous le nom et l'identifiant de l'objet ([ac756e6](https://github.com/IA-Generative/device-management/commit/ac756e648d92df2a800b7914438657b8db312f34))
+
+
+### Corrections
+
+* **catalogue:** nom et logo d'un objet modifiables après sa création ([55e052d](https://github.com/IA-Generative/device-management/commit/55e052d93e8c81f10704fba02f416679f7dea17c))
+* **cohortes:** trace d'un repli de /config écrite une fois par minute, aide de cohorte exacte ([b3eb3f9](https://github.com/IA-Generative/device-management/commit/b3eb3f9f8e7c997dbbb8182474462cb8785a2fe6))
+* **cohortes:** une cohorte mal configurée ne prive plus le parc de ses mises à jour ([fb9ca2f](https://github.com/IA-Generative/device-management/commit/fb9ca2fa3cac0edf067cbb892e9838ebf26d8521))
+* **debug:** secrets du relais signalés et modifiables, variables de déploiement ([7f7aa78](https://github.com/IA-Generative/device-management/commit/7f7aa78fb128ec1862735c0fe6c742b0f9a2c86d))
+* **tools:** code upstream_error pour une erreur d'outil amont, blocked réservé aux refus ([587b524](https://github.com/IA-Generative/device-management/commit/587b52490a44e924561006eabc82f209039fbd88))
+
 ## [0.12.0](https://github.com/IA-Generative/device-management/compare/v0.11.0...v0.12.0) (2026-12-05)
 
 
