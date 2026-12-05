@@ -6,6 +6,20 @@ il ne porte ni détail d'infrastructure ni détail technique fin (ceux-là viven
 documentation). Historique reconstitué le 2026-09-28 depuis les commits, puis reformulé ; les versions
 suivantes seront tenues par release-please. Titres au format `## [X.Y.Z] - date`.
 
+## [0.12.0](https://github.com/IA-Generative/device-management/compare/v0.11.0...v0.12.0) (2026-12-05)
+
+
+### Nouveautés
+
+* **parc:** export optionnel du plugin eloignement, postes masqués sous un seuil ([da0adac](https://github.com/IA-Generative/device-management/commit/da0adac1a1818ef11d7ac582f1baef15887d573d))
+* **parc:** export optionnel du plugin eloignement, postes masqués sous un seuil ([4e4c744](https://github.com/IA-Generative/device-management/commit/4e4c744fc8074ed0c0257ea350016f903facaf71))
+
+
+### Corrections
+
+* **artefacts:** le plugin entre dans la clé d'unicité d'un artefact ([871ad82](https://github.com/IA-Generative/device-management/commit/871ad827f6601e4ee099c580defafb87ca17ae12))
+* **artefacts:** le plugin entre dans la clé d'unicité d'un artefact ([9cb9643](https://github.com/IA-Generative/device-management/commit/9cb9643c22a99a02b6384ef59bbe2a0d7199fa19)), closes [#62](https://github.com/IA-Generative/device-management/issues/62)
+
 ## [0.11.0](https://github.com/IA-Generative/device-management/compare/v0.10.2...v0.11.0) (2026-11-29)
 
 
