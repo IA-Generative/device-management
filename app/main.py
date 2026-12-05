@@ -4969,6 +4969,22 @@ def ops_relay_probe(request: Request):
                                            for c, v in res["cibles"].items()}})
 
 
+@app.get("/ops/tools/secrets")
+def ops_tools_secrets(request: Request):
+    """Secrets du relais d'outils vus depuis l'api : pour chaque service, la variable
+    désignée, si elle est admise et si elle est renseignée. Jamais de valeur.
+
+    Même garde que /ops/relay/probe. La page /admin/debug l'appelle : c'est l'api qui
+    porte les secrets des amonts, pas forcément le pod d'administration.
+    """
+    expected = os.getenv("DM_QUEUE_ADMIN_TOKEN", "")
+    provided = request.headers.get("X-Internal-Token", "")
+    if not expected or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    from app.tools import registry as tools_registry
+    return JSONResponse({"secrets": tools_registry.etat_secrets()})
+
+
 @app.get("/ops/metrics")
 def ops_metrics():
     """Prometheus text exposition format."""
@@ -6613,6 +6629,14 @@ def _shutdown_github_releases() -> None:
 # ---- Runtime config sync (all FastAPI roles: api / admin / all) -------------
 _config_sync_stop: threading.Event | None = None
 _config_sync_threads: list[threading.Thread] = []
+
+
+@app.on_event("startup")
+def _startup_tools_secrets() -> None:
+    """Relais d'outils : signaler dès le démarrage un service servi sans son secret."""
+    if str(settings.runtime_mode or "api").strip().lower() in ("api", "all"):
+        from app.tools import registry as tools_registry
+        tools_registry.journaliser_secrets_manquants()
 
 
 @app.on_event("startup")

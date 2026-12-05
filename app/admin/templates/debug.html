@@ -97,6 +97,16 @@
   <br>Les clés <em>sans</em> badge « redémarrage requis » prennent effet en quelques secondes sur tous les pods.
 </div>
 
+<h3 style="font-size:1rem;margin-top:1.5rem;margin-bottom:0.25rem;">Variables de déploiement (pod d'administration)</h3>
+<p class="dm-hint" style="margin-top:0;">Fixées par le déploiement (chart, Vault), en lecture seule ; secrets masqués. Les clés modifiables sont dans la table ci-dessus.</p>
+<table class="dm-table-compact" id="deploy-vars">
+  <tbody>
+    {% for v in config_vars %}
+    <tr><td style="width:35%"><code>{{ v.key }}</code></td><td style="font-size:0.82rem;">{{ v.value }}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+
 <h3 style="font-size:1rem;margin-top:1.5rem;margin-bottom:0.75rem;">Telemetrie</h3>
 <table class="dm-table-compact">
   <tbody>
