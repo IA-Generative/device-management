@@ -173,7 +173,7 @@ def _plugin_aliases(cur, plugin_id) -> list[str]:
 
 def _prepare_package(data: bytes, keep_bootstrap="", *, slug: str = "", version: str = "",
                      filename: str = "", build_signature=None, confirm_ref="",
-                     slug_aliases=(), skip_signature="") -> tuple[bytes, dict]:
+                     slug_aliases=(), skip_signature="", extension_id: str = "") -> tuple[bytes, dict]:
     """Paquet tel qu'il sera stocké et servi, et relevé de l'import (issue #133, ADR-0006).
 
     Vérifie la signature d'origine selon la politique de l'instance, retire
@@ -190,7 +190,7 @@ def _prepare_package(data: bytes, keep_bootstrap="", *, slug: str = "", version:
             data, slug=slug, version=version, filename=filename,
             build_signature=build_signature, keep_bootstrap=_form_truthy(keep_bootstrap),
             confirm_ref=_form_truthy(confirm_ref), slug_aliases=slug_aliases,
-            skip_signature=_form_truthy(skip_signature))
+            skip_signature=_form_truthy(skip_signature), extension_id=extension_id)
     except package_bootstrap.SignedPackageMismatch as e:
         raise HTTPException(409, {"code": "bootstrap_signed", "message": str(e)}) from e
     except package_import.PackageRefused as e:
@@ -3580,7 +3580,8 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                     data, keep_bootstrap, slug=_slug, version=version,
                     filename=f"{_slug}-{version}{_suffix}{_ext}",
                     build_signature=build_signature, confirm_ref=confirm_ref,
-                    slug_aliases=_plugin_aliases(cur, plugin_id), skip_signature=skip_signature)
+                    slug_aliases=_plugin_aliases(cur, plugin_id), skip_signature=skip_signature,
+                    extension_id=plugin.get("extension_id") or "")
             except HTTPException as refused:
                 # Un paquet tiré de GitHub et refusé sans appel : le refus se voit
                 # sur la fiche, à la ligne de la release (issue #108).
