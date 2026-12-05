@@ -1126,6 +1126,12 @@ _INVALID_COHORT_LOG_INTERVAL = 600.0
 _INVALID_COHORT_LOGGED_AT: dict[tuple[int, str], float] = {}
 _INVALID_COHORT_LOG_LOCK = threading.Lock()
 
+# The fallbacks of /config also run on every request: while the database is down,
+# their traceback is written once per interval, not once per device request.
+_CONFIG_FALLBACK_LOG_INTERVAL = 60.0
+_CONFIG_FALLBACK_LOGGED_AT: dict[str, float] = {}
+_CONFIG_FALLBACK_LOG_LOCK = threading.Lock()
+
 
 # ---- Enriched config helpers
 
@@ -1141,6 +1147,17 @@ def _infer_platform_variant(platform_type: str, platform_version: str, manifest_
     if platform_type in ("chrome", "edge"):
         return f"mv{manifest_version}" if manifest_version else "mv3"
     return None
+
+
+def _log_config_fallback(message: str) -> None:
+    """Call from an except block: logs the current exception, at most once per interval."""
+    now = time.monotonic()
+    with _CONFIG_FALLBACK_LOG_LOCK:
+        last = _CONFIG_FALLBACK_LOGGED_AT.get(message)
+        if last is not None and now - last < _CONFIG_FALLBACK_LOG_INTERVAL:
+            return
+        _CONFIG_FALLBACK_LOGGED_AT[message] = now
+    logger.exception(message)
 
 
 def _warn_invalid_cohort(cohort_id: int, name: str, ctype: str, reason: str) -> None:
@@ -1165,7 +1182,7 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
         cur.execute("SELECT id, type, config, name FROM cohorts")
         cohorts = cur.fetchall()
     except Exception:
-        logger.exception("cohorts could not be read: the device is treated as outside every cohort")
+        _log_config_fallback("cohorts could not be read: the device is treated as outside every cohort")
         return []
 
     if not cohorts:
@@ -1190,7 +1207,7 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
             )
             manual_matched = {row[0] for row in cur.fetchall()}
         except Exception:
-            logger.exception("cohort members could not be read: manual cohorts admit nobody for this request")
+            _log_config_fallback("cohort members could not be read: manual cohorts admit nobody for this request")
 
     matched: list[int] = []
     for row in cohorts:
@@ -3263,8 +3280,8 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                         except Exception:
                             logger.debug("campaign_device_status upsert skipped (table may not exist)")
         except Exception:
-            logger.exception("config enrichment failed: update directive, cohort flags and "
-                             "communications are left out of this response")
+            _log_config_fallback("config enrichment failed: update directive, cohort flags and "
+                                 "communications are left out of this response")
             update_directive = None
             flags = {}
             communications = []
@@ -3329,8 +3346,8 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                 finally:
                     conn.close()
             except Exception:
-                logger.exception("config enrichment failed: update directive, flags and "
-                                 "communications are left out of this response")
+                _log_config_fallback("config enrichment failed: update directive, flags and "
+                                     "communications are left out of this response")
                 update_directive = None
                 flags = {}
                 forced_flags = {}
