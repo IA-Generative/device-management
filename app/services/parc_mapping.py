@@ -36,7 +36,23 @@ CLIENT_UUID_SENTINELLES = ("00000000-0000-0000-0000-000000000000", "telemetry-op
 PLUGINS_EXPORTES: dict[str, str] = {
     "libreoffice": "mirai-libreoffice",
     "matisse": "mirai-matisse",
+    # Éloignement : objet de catalogue SÉPARÉ de matisse (même paquet Thunderbird,
+    # autre slug). Nom d'export et slug attendu coïncident.
+    "eloignement": "eloignement",
 }
+
+# Plugins du contrat qui ne sortent QUE si l'instance les ouvre
+# (PARC_EXPORT_PLUGINS_OPTIONNELS). Le bus refuse en 400 le corps ENTIER dès qu'il
+# porte un plugin ou une fonction qu'il ne connaît pas, et la chaîne de l'instance
+# n'avance plus : un DM livré avant le bus couperait donc aussi libreoffice et
+# matisse. L'ordre est : bus d'abord, réglage de l'instance ensuite.
+PLUGINS_OPTIONNELS: frozenset[str] = frozenset({"eloignement"})
+
+# Plugins à PETITS EFFECTIFS : « postes = 1 » sur une fonction, un jour donné,
+# désigne quelqu'un. Sous le seuil PARC_EXPORT_SEUIL_POSTES, `postes` sort à 0
+# (appels et erreurs sortent toujours). Lecture côté bus : pour ces plugins,
+# postes = 0 avec appels > 0 veut dire « masqué », pas « personne ».
+PLUGINS_PETITS_EFFECTIFS: frozenset[str] = frozenset({"eloignement"})
 
 # Catalogue FERMÉ des fonctions par plugin (contrat parc.delta.v1 /
 # parc.instantane.v1). Ne jamais exporter autre chose.
@@ -51,6 +67,11 @@ FONCTIONS: dict[str, frozenset[str]] = {
         "assistant.ouvert", "courriel.resume", "courriel.reformule",
         "courriel.traduit", "reponse.generee", "fil.resume", "resultat.insere",
         "modele.choisi", "compte.lie", "aide.ouverte",
+    }),
+    "eloignement": frozenset({
+        "pieces.ouvertes", "piece.lue", "scan.decoupe", "alias.valide",
+        "motif.valide", "si.recherche.lancee", "identifiant.reporte",
+        "pieces.versees", "dossier.active", "dossier.rattache",
     }),
 }
 
@@ -79,6 +100,11 @@ SPAN_VERS_FONCTION: dict[str, dict[str, str]] = {
     # pas encore de télémétrie mappable) — dict volontairement vide ; à remplir
     # dès les premiers spans observés, fonction par fonction.
     "matisse": {},
+    # Éloignement : le plugin émet un span « EloignementAction » dont l'attribut
+    # `plugin.action` vaut « eloignement.<fonction> » — c'est cet attribut qui
+    # fait la clé (cf. cle_evenement). Table dérivée du catalogue : une fonction
+    # ajoutée au contrat est mappée sans seconde liste à tenir.
+    "eloignement": {f"eloignement.{f}": f for f in sorted(FONCTIONS["eloignement"])},
 }
 
 # Erreurs attribuables : (plugin, span, attribut, valeur-fausse) → la fonction
@@ -90,6 +116,13 @@ SPAN_VERS_FONCTION: dict[str, dict[str, str]] = {
 # le compteur `erreurs` est donc un plancher, jamais un plafond.
 _ATTRIBUT_ERREUR: dict[tuple[str, str], str] = {
     ("libreoffice", "AssistantRun"): "assistant.ok",
+}
+
+# Attribut d'erreur commun à TOUTES les fonctions d'un plugin, quand chaque span
+# est un geste unique qui dit lui-même s'il a réussi (valeur fausse = une erreur
+# de la fonction). L'entrée par (plugin, span) ci-dessus prime.
+_ATTRIBUT_ERREUR_PLUGIN: dict[str, str] = {
+    "eloignement": "plugin.ok",
 }
 
 # Spans inconnus déjà journalisés (une seule ligne de log par nom de span).
@@ -126,7 +159,7 @@ def mapper_evenement(span_name: str, attributes: dict | None) -> tuple[str, str,
         if fonction is None:
             continue
         est_erreur = False
-        attr_erreur = _ATTRIBUT_ERREUR.get((plugin, cle))
+        attr_erreur = _ATTRIBUT_ERREUR.get((plugin, cle)) or _ATTRIBUT_ERREUR_PLUGIN.get(plugin)
         if attr_erreur and isinstance(attributes, dict) and _est_faux(attributes.get(attr_erreur)):
             est_erreur = True
         return plugin, fonction, est_erreur

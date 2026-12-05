@@ -40,6 +40,17 @@ Mécanique locale :
   choisie contre un état mémoire process pour être visible de tous les pods et
   survivre aux redémarrages (elle alimente la section debug admin).
 
+Périmètre par instance :
+
+- ``PARC_EXPORT_PLUGINS_OPTIONNELS`` (liste à virgules, vide par défaut) ouvre
+  les plugins optionnels du contrat (aujourd'hui : ``eloignement``). Fermé, le
+  plugin n'est ni agrégé ni exporté. Le bus refusant en 400 tout corps portant
+  un plugin inconnu, on ouvre APRÈS que le bus l'accepte. Ouvrir ou refermer
+  change l'état sans marquer de ligne : le bus répond 409, l'instantané
+  resynchronise tout seul.
+- ``PARC_EXPORT_SEUIL_POSTES`` (défaut 5) : pour les plugins à petits effectifs,
+  ``postes`` sort à 0 sous ce seuil ; ``appels`` et ``erreurs`` sortent toujours.
+
 ANTI-FUITE : le payload est construit UNIQUEMENT depuis les agrégats
 (``parc_agregat`` / ``parc_version_etat`` / compteurs) — jamais d'email,
 client_uuid, IP, hostname ni attributs bruts. Verrouillé par test.
@@ -60,6 +71,8 @@ from .db import get_db_connection
 from .parc_mapping import (
     CLIENT_UUID_SENTINELLES,
     PLUGINS_EXPORTES,
+    PLUGINS_OPTIONNELS,
+    PLUGINS_PETITS_EFFECTIFS,
     cles_pour,
     mapper_evenement,
 )
@@ -112,6 +125,56 @@ def _iso_jour(j) -> str:
     return str(j or "")
 
 
+# ── Périmètre exporté par CETTE instance ─────────────────────────────────────
+
+_optionnels_inconnus_vus: set[str] = set()
+
+
+def plugins_actifs() -> dict[str, str]:
+    """Plugins que cette instance exporte : nom d'export → slug attendu.
+
+    Les plugins de ``PLUGINS_OPTIONNELS`` ne sortent que nommés dans
+    ``PARC_EXPORT_PLUGINS_OPTIONNELS`` (liste à virgules). Un nom hors catalogue
+    est journalisé une fois et ignoré : le réglage ouvre un plugin du contrat, il
+    n'en crée pas.
+    """
+    from ..settings import settings
+    brut = str(getattr(settings, "parc_export_plugins_optionnels", "") or "")
+    demandes = {n.strip().lower() for n in brut.split(",") if n.strip()}
+    for inconnu in sorted(demandes - PLUGINS_OPTIONNELS):
+        if inconnu not in _optionnels_inconnus_vus:
+            _optionnels_inconnus_vus.add(inconnu)
+            logger.warning(
+                "parc export: PARC_EXPORT_PLUGINS_OPTIONNELS nomme « %s », qui n'est "
+                "pas un plugin optionnel du contrat (%s) — ignoré",
+                inconnu[:60], ", ".join(sorted(PLUGINS_OPTIONNELS)) or "aucun")
+    return {
+        nom: slug for nom, slug in PLUGINS_EXPORTES.items()
+        if nom not in PLUGINS_OPTIONNELS or nom in demandes
+    }
+
+
+def seuil_postes() -> int:
+    """Seuil sous lequel `postes` sort à 0 pour un plugin à petits effectifs.
+
+    0 ou 1 = aucun masquage ; un seuil au-delà de l'effectif du plugin revient à
+    ne jamais exporter `postes` pour lui.
+    """
+    from ..settings import settings
+    try:
+        return max(0, int(getattr(settings, "parc_export_seuil_postes", 5)))
+    except (TypeError, ValueError):
+        return 5
+
+
+def postes_exportes(plugin: str, postes) -> int:
+    """`postes` tel qu'il sort : masqué (0) sous le seuil pour les petits effectifs."""
+    n = borner(postes)
+    if str(plugin) in PLUGINS_PETITS_EFFECTIFS and n < seuil_postes():
+        return 0
+    return n
+
+
 # ── Empreinte canonique (identique côté bus) ─────────────────────────────────
 
 def lignes_canoniques(versions: list[dict], usage: list[dict]) -> list[str]:
@@ -159,7 +222,9 @@ def _ligne_usage(jour, plugin, version, fonction, appels, postes, erreurs) -> di
         "version": str(version),
         "fonction": str(fonction),
         "appels": appels_b,
-        "postes": borner(postes),
+        # Seul point de sortie de `postes` : le masquage des petits effectifs
+        # vaut pour le delta, l'instantané et l'empreinte à la fois.
+        "postes": postes_exportes(plugin, postes),
         # Invariant du contrat : erreurs ≤ appels.
         "erreurs": min(borner(erreurs), appels_b),
     }
@@ -192,7 +257,9 @@ def construire_instantane(*, seq: int, empreinte: str,
                           versions: list[dict], usage: list[dict]) -> dict:
     corps = _entete(SCHEMA_INSTANTANE, seq, empreinte)
     par_plugin: dict[str, dict] = {
-        p: {"plugin": p, "versions": [], "usage": []} for p in sorted(PLUGINS_EXPORTES)
+        # Un groupe vide par plugin ACTIF seulement : un groupe au nom d'un
+        # plugin que le bus ne connaît pas encore vaudrait 400 au corps entier.
+        p: {"plugin": p, "versions": [], "usage": []} for p in sorted(plugins_actifs())
     }
     for v in sorted(versions, key=lambda v: (v["plugin"], v["version"], v["jour"])):
         par_plugin.setdefault(v["plugin"], {"plugin": v["plugin"], "versions": [], "usage": []})
@@ -224,14 +291,15 @@ def serialiser(payload: dict) -> bytes | None:
 
 # ── Agrégation pure (les événements arrivent de SQL, la logique est ici) ─────
 
-def agreger_evenements(evenements, fenetre: set[date]):
+def agreger_evenements(evenements, fenetre: set[date], plugins=None):
     """Agrège un lot d'événements bruts → compteurs par combinaison.
 
     ``evenements`` : itérable de tuples (id, client_uuid, span_name, ts,
     attributes, plugin_version). Retourne (compteurs, dernier_id) où
     ``compteurs[(jour, plugin, version, fonction)] = [appels, erreurs]``.
     Les spans hors allowlist et hors fenêtre sont ignorés (le curseur avance
-    quand même).
+    quand même), ainsi que ceux d'un plugin hors de ``plugins`` (None = tous) :
+    un plugin optionnel non ouvert n'est pas agrégé du tout.
     """
     compteurs: dict[tuple, list[int]] = {}
     dernier_id = 0
@@ -248,6 +316,8 @@ def agreger_evenements(evenements, fenetre: set[date]):
         if mappe is None:
             continue
         plugin, fonction, est_erreur = mappe
+        if plugins is not None and plugin not in plugins:
+            continue
         cle = (jour, plugin, str(version or ""), fonction)
         ligne = compteurs.setdefault(cle, [0, 0])
         ligne[0] += 1
@@ -310,6 +380,7 @@ def _agreger_increment(conn, curseur: int, marqueur: int, fenetre: set[date]) ->
     crash ne peut ni perdre ni compter deux fois un événement.
     Retourne le curseur final.
     """
+    actifs = frozenset(plugins_actifs())
     for _ in range(_MAX_LOTS_PAR_CYCLE):
         with conn.cursor() as cur:
             cur.execute(
@@ -321,7 +392,7 @@ def _agreger_increment(conn, curseur: int, marqueur: int, fenetre: set[date]) ->
             if not lot:
                 conn.commit()
                 break
-            compteurs, dernier_id = agreger_evenements(lot, fenetre)
+            compteurs, dernier_id = agreger_evenements(lot, fenetre, actifs)
             for (jour, plugin, version, fonction), (appels, erreurs) in compteurs.items():
                 cur.execute(
                     """
@@ -410,7 +481,11 @@ def _resoudre_plugin(cur, nom_export: str, slug_canonique: str) -> tuple[list[in
 def _versions_courantes(cur, aujourdhui: date) -> dict[tuple, dict]:
     """Lignes « versions » recalculées (jour = jour courant), par (plugin, version)."""
     lignes: dict[tuple, dict] = {}
-    for nom_export, slug in PLUGINS_EXPORTES.items():
+    actifs = plugins_actifs()
+    # Un plugin optionnel refermé n'est plus « non résolu » : il n'est plus attendu.
+    for nom in [n for n in PLUGINS_NON_RESOLUS if n not in actifs]:
+        PLUGINS_NON_RESOLUS.pop(nom, None)
+    for nom_export, slug in actifs.items():
         ids, slugs_reels = _resoudre_plugin(cur, nom_export, slug)
         if not ids:
             # Un plugin du contrat qui ne se résout pas est une PERTE DE DONNÉES,
@@ -506,7 +581,13 @@ def _maj_etat_versions(conn, marqueur: int, aujourdhui: date) -> None:
 
 
 def _etat_fenetre(conn, fenetre: list[date]) -> tuple[list[dict], list[dict]]:
-    """TOUT l'état de la fenêtre (pour l'empreinte et l'instantané)."""
+    """TOUT l'état de la fenêtre (pour l'empreinte et l'instantané).
+
+    Filtré sur les plugins ACTIFS : les lignes d'un plugin optionnel refermé
+    restent en base jusqu'à la purge mais ne sortent plus (sinon un bus qui le
+    refuse rendrait 400 pendant toute la fenêtre).
+    """
+    actifs = plugins_actifs()
     with conn.cursor() as cur:
         cur.execute(
             "SELECT jour, plugin, version, canal, publiee_le, installations, "
@@ -514,20 +595,21 @@ def _etat_fenetre(conn, fenetre: list[date]) -> tuple[list[dict], list[dict]]:
             "FROM parc_version_etat WHERE jour = ANY(%s)", (fenetre,))
         versions = [
             _ligne_version(j, p, v, c, pub, i, r, t)
-            for (j, p, v, c, pub, i, r, t) in cur.fetchall()
+            for (j, p, v, c, pub, i, r, t) in cur.fetchall() if p in actifs
         ]
         cur.execute(
             "SELECT jour, plugin, version, fonction, appels, postes, erreurs "
             "FROM parc_agregat WHERE jour = ANY(%s)", (fenetre,))
         usage = [
             _ligne_usage(j, p, v, f, a, po, e)
-            for (j, p, v, f, a, po, e) in cur.fetchall()
+            for (j, p, v, f, a, po, e) in cur.fetchall() if p in actifs
         ]
     return versions, usage
 
 
 def _lignes_modifiees(conn, seq_acquitte: int, fenetre: list[date]) -> tuple[list[dict], list[dict]]:
     """Lignes de la fenêtre modifiées depuis le dernier seq acquitté."""
+    actifs = plugins_actifs()
     with conn.cursor() as cur:
         cur.execute(
             "SELECT jour, plugin, version, canal, publiee_le, installations, "
@@ -536,7 +618,7 @@ def _lignes_modifiees(conn, seq_acquitte: int, fenetre: list[date]) -> tuple[lis
             (fenetre, seq_acquitte))
         versions = [
             _ligne_version(j, p, v, c, pub, i, r, t)
-            for (j, p, v, c, pub, i, r, t) in cur.fetchall()
+            for (j, p, v, c, pub, i, r, t) in cur.fetchall() if p in actifs
         ]
         cur.execute(
             "SELECT jour, plugin, version, fonction, appels, postes, erreurs "
@@ -544,7 +626,7 @@ def _lignes_modifiees(conn, seq_acquitte: int, fenetre: list[date]) -> tuple[lis
             (fenetre, seq_acquitte))
         usage = [
             _ligne_usage(j, p, v, f, a, po, e)
-            for (j, p, v, f, a, po, e) in cur.fetchall()
+            for (j, p, v, f, a, po, e) in cur.fetchall() if p in actifs
         ]
     return versions, usage
 
@@ -798,6 +880,10 @@ def etat_pour_debug() -> dict:
         # Plugins du contrat que l'export ne résout pas : chacun est un pan du
         # parc qui ne sort pas. Vide = tout le catalogue est couvert.
         "plugins_non_resolus": dict(PLUGINS_NON_RESOLUS),
+        # Périmètre de cette instance : plugins ouverts, et seuil de masquage de
+        # `postes` pour les plugins à petits effectifs.
+        "plugins_exportes": sorted(plugins_actifs()),
+        "seuil_postes": seuil_postes(),
     }
     conn = None
     try:
