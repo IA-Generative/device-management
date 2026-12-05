@@ -975,6 +975,16 @@ config:
     intervalSeconds: 300
     # PARC_INSTANCE_LABEL. Label identifying this instance, default dm-x.
     instanceLabel: "dm-x"
+    # PARC_EXPORT_PLUGINS_OPTIONNELS. Comma-separated optional plugins of the
+    # export contract opened on this instance (today: "eloignement"). Default ""
+    # = none. Open it only AFTER the receiving bus accepts the plugin: the bus
+    # rejects a whole body carrying an unknown plugin, which would stall the
+    # export of every other plugin too.
+    optionalPlugins: ""
+    # PARC_EXPORT_SEUIL_POSTES. For small-fleet plugins (eloignement), the
+    # distinct-device count is exported as 0 below this threshold; call and
+    # error counts are always exported. Default 5; set 1 to disable masking.
+    smallFleetThreshold: 5
 
 # -----------------------------------------------------------------------------
 # contentTemplate — NOT application config: these are plain string

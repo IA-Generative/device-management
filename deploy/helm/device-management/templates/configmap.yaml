@@ -129,6 +129,8 @@ data:
   PARC_EXPORT_URL: {{ .Values.config.parc.url | quote }}
   PARC_EXPORT_INTERVALLE_S: {{ .Values.config.parc.intervalSeconds | int | quote }}
   PARC_INSTANCE_LABEL: {{ .Values.config.parc.instanceLabel | quote }}
+  PARC_EXPORT_PLUGINS_OPTIONNELS: {{ .Values.config.parc.optionalPlugins | default "" | quote }}
+  PARC_EXPORT_SEUIL_POSTES: {{ .Values.config.parc.smallFleetThreshold | default 5 | int | quote }}
 
   # -- contentTemplate: browser-extension/plugin substitution tokens, not
   # server config (see values.yaml comment on this section) --
