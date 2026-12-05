@@ -95,6 +95,19 @@ def rollout_admits(client_uuid: str, percent: int) -> bool:
     return bucket < percent
 
 
+def cohort_percentage(raw) -> int | None:
+    """Pourcentage lu dans la config d'une cohorte `percentage`, ou None s'il n'est pas entier.
+
+    int() seul tronquerait 12.5 en 12 et lirait true comme 1.
+    """
+    if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def percentage_cohort_admits(client_uuid: str, percentage: int) -> bool:
     """Appartenance à une cohorte de type `percentage` (tirage stable par UUID)."""
     if percentage <= 0 or not client_uuid:

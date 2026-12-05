@@ -65,6 +65,10 @@ Les mêmes routes que le jeton de service, pas davantage :
 Une clé bornée à des plugins ne peut écrire que sur les routes qui nomment l'un d'eux. Elle
 est donc refusée sur `/api/artifacts` et sur les routes de campagne, qui n'en nomment aucun.
 
+`POST /api/campaigns` refuse une campagne d'expérimentation (`is_experiment: true`) qui ne vise
+pas une cohorte existante non `percentage`, quel que soit son statut : 400, avec
+`{"ok": false, "error": "<message>"}`.
+
 L'API ne fait pas tout ce que fait l'interface : cohortes, communications, bascules de
 fonctions et gestion des clés restent à l'écran.
 

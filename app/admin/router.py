@@ -890,23 +890,19 @@ async def cohorts_list(request: Request):
 @router.post("/cohorts")
 @require_admin
 async def cohorts_create(request: Request, name: str = Form(...),
-                         type: str = Form(...), description: str = Form(""),
+                         type: str = Form("manual"), description: str = Form(""),
                          members: str = Form("")):
+    # Les autres types exigent une configuration que cet écran ne saisit pas :
+    # créés ici, ils n'admettaient personne.
+    if type != "manual":
+        raise HTTPException(400, "Cet écran ne crée que des cohortes manuelles.")
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             cohort_id = cohorts_svc.create_cohort(
                 cur, name=name, description=description, type=type,
             )
-            if type == "manual" and members.strip():
-                member_list = []
-                for line in members.strip().splitlines():
-                    val = line.strip()
-                    if not val:
-                        continue
-                    id_type = "client_uuid" if "-" in val and len(val) > 30 else "email"
-                    member_list.append((id_type, val))
-                cohorts_svc.add_members(cur, cohort_id, member_list)
+            cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
 
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.create",
@@ -947,14 +943,7 @@ async def cohort_add_members(request: Request, cohort_id: int,
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            member_list = []
-            for line in members.strip().splitlines():
-                val = line.strip()
-                if not val:
-                    continue
-                id_type = "client_uuid" if "-" in val and len(val) > 30 else "email"
-                member_list.append((id_type, val))
-            count = cohorts_svc.add_members(cur, cohort_id, member_list)
+            count = cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.add_members",
                       resource_type="cohort", resource_id=str(cohort_id),
@@ -1327,6 +1316,8 @@ async def campaign_create(request: Request,
             # de l'artefact et n'apparaissait pas dans les déploiements du plugin.
             plugin_id = campaigns_svc.plugin_id_for_artifact(
                 cur, int(artifact_id) if artifact_id else None)
+            if is_experiment:
+                cohorts_svc.validate_experiment_cohort(cur, target_cohort_id)
             campaign_id = campaigns_svc.create_campaign(
                 cur,
                 name=name, description=description, type="plugin_update",

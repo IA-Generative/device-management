@@ -92,6 +92,7 @@ jobs:
             tests/test_github_releases_pg.py \
             tests/test_artifact_plugin_pg.py \
             tests/test_host_bounds_pg.py \
+            tests/test_cohortes_pg.py \
             tests/test_catalog_edition_pg.py
 
   # ADR-0004 : l'image porte son journal (/app/version.json servi sur /__version__, format
