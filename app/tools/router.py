@@ -45,6 +45,19 @@ logger = logging.getLogger("device-management.tools")
 EN_TETE_PERSONNE = "x-user-authorization"
 _CACHE_DECOUVERTE_S = 60.0
 _cache_mcp: dict[str, tuple[float, list[dict]]] = {}
+_derniers_avertissements: dict[tuple, float] = {}
+
+
+def _avertir_au_plus_toutes_les_5_min(cle: tuple, message: str, *args) -> None:
+    """WARNING, mais une seule fois par 5 min et par cause : un amont qui refuse chaque
+    découverte (jeton d'un client non admis, panne) ne doit ni passer inaperçu au niveau
+    INFO, ni noyer le journal d'une ligne par démarrage de poste."""
+    now = time.monotonic()
+    if now - _derniers_avertissements.get(cle, -1e9) >= 300:
+        _derniers_avertissements[cle] = now
+        logger.warning(message, *args)
+    else:
+        logger.info(message, *args)
 
 
 @dataclass(frozen=True)
@@ -71,6 +84,7 @@ def public_tools_url() -> str:
 
 def _reset_cache_for_tests() -> None:
     _cache_mcp.clear()
+    _derniers_avertissements.clear()
 
 
 def _schema_mcp(t: dict) -> dict:
@@ -147,6 +161,12 @@ async def _outils_du_service(service: Service, bearer: str) -> list[dict]:
     else:
         bruts = await upstream.lister_mcp(service, bearer)
         _cache_mcp[service.id] = (now, bruts)
+        # Une fois par lecture de l'amont (cache 60 s) : un outil déclaré mais plus servi
+        # disparaissait sans un mot, et le service avec lui s'il n'en restait aucun.
+        manquants = sorted(set(service.tools) - {t["name"] for t in bruts})
+        if manquants:
+            logger.warning("tools: %s ne sert pas %d outil(s) déclaré(s) : %s",
+                           service.id, len(manquants), ", ".join(manquants))
     par_nom = {t["name"]: t for t in bruts}
     sortie = []
     for o in service.tools.values():
@@ -197,7 +217,8 @@ def build_router(
                 outils.extend(await _outils_du_service(service, identite.bearer))
             except ToolsError as exc:
                 # Panne d'un service : il disparaît de la découverte, les autres restent.
-                logger.info("tools: %s absent de la découverte (%s)", service.id, exc.code)
+                _avertir_au_plus_toutes_les_5_min(
+                    (service.id, exc.code), "tools: %s absent de la découverte (%s)", service.id, exc.code)
             except Exception:
                 logger.exception("tools: découverte de %s en échec", service.id)
         # Un service passthrough n'a pas d'outils : il est annoncé par son nom, pour que le

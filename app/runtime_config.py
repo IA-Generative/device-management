@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import random
+import re
 import socket
 import threading
 import time
@@ -165,6 +166,13 @@ EDITABLE_KEYS: dict[str, ConfigKeySpec] = {
     "DM_TOOLS_MAX_RESPONSE_KB": _spec(
         "DM_TOOLS_MAX_RESPONSE_KB", "Taille maximale d'une réponse amont (Ko)",
         "Relais d'outils", "int", True, min=1, max=4096),
+    # ── Complément Word (lus par requête, app/addins.py) ──
+    "DM_ADDIN_WORD_VERSION": _spec(
+        "DM_ADDIN_WORD_VERSION", "Version du complément Word servie (manifeste)",
+        "Complément Word", "str", True),
+    "DM_ADDIN_WORD_PROFILE": _spec(
+        "DM_ADDIN_WORD_PROFILE", "Profil de configuration du complément Word",
+        "Complément Word", "str", True),
     # ── Télémétrie ──
     "DM_TELEMETRY_ENABLED": _spec(
         "DM_TELEMETRY_ENABLED", "Télémétrie active", "Télémétrie", "bool", True,
@@ -201,6 +209,28 @@ EDITABLE_KEYS: dict[str, ConfigKeySpec] = {
         "DM_RELAY_SECRET_PEPPER", "Pepper des clés relais (⚠ changer invalide les clés distribuées)",
         "Relais", "str", True, sensitive=True, settings_field="relay_secret_pepper"),
 }
+
+
+# Secrets des amonts du relais d'outils (auth.secret_env du registre) : modifiables depuis
+# l'admin pour dépanner sans attendre le Vault, mais SEULEMENT les noms que le déploiement
+# admet (DM_TOOLS_SECRET_ENVS, lu au démarrage) : l'admin ne peut pas en ajouter.
+# passthrough._secret relit os.environ à chaque appel : effet à chaud sur tous les pods.
+_NOM_SECRET_OUTIL = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")  # même règle que tools.registry
+
+
+def _cles_secrets_outils(noms_csv: str) -> dict[str, ConfigKeySpec]:
+    """Clés modifiables des secrets nommés par DM_TOOLS_SECRET_ENVS (CSV)."""
+    cles = {}
+    for nom in (n.strip() for n in (noms_csv or "").split(",")):
+        if _NOM_SECRET_OUTIL.match(nom) and nom not in EDITABLE_KEYS:
+            cles[nom] = _spec(
+                nom, "Secret d'un amont du relais d'outils (dépannage : le Vault reste la référence, "
+                     "« Réinitialiser » une fois le Vault à jour)",
+                "Relais d'outils", "str", True, sensitive=True)
+    return cles
+
+
+EDITABLE_KEYS.update(_cles_secrets_outils(os.getenv("DM_TOOLS_SECRET_ENVS", "")))
 
 
 # ── Module state ──────────────────────────────────────────────────────────

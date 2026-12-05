@@ -54,6 +54,22 @@ def create_cohort(cur, *, name: str, description: str, type: str,
     return cur.fetchone()[0]
 
 
+def parse_member_lines(members: str) -> list[tuple[str, str]]:
+    """Membres saisis, un par ligne : [(identifier_type, identifier_value)].
+
+    Une valeur qui contient « @ » est une adresse : une adresse longue à tiret
+    était rangée comme UUID d'installation et ne correspondait à personne.
+    """
+    parsed = []
+    for line in members.splitlines():
+        val = line.strip()
+        if not val:
+            continue
+        looks_like_uuid = "@" not in val and "-" in val and len(val) > 30
+        parsed.append(("client_uuid" if looks_like_uuid else "email", val))
+    return parsed
+
+
 def add_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
     """Add members to a cohort. members: list of (identifier_type, identifier_value)."""
     count = 0
@@ -127,6 +143,17 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
                               + ("." if experiment else ", ou sélectionnez « Tous les utilisateurs »."))
         return ("emails", email_list)
     raise TargetError(f"Cible inconnue : {mode}.")
+
+
+def validate_experiment_cohort(cur, target_cohort_id) -> None:
+    """Garde des routes qui créent une campagne sans passer par l'assistant de
+    déploiement : une expérimentation y vise une cohorte existante, pas en
+    pourcentage. Sans cohorte, sa version serait épinglée pour tout le parc.
+    Lève TargetError, avec le message de l'assistant.
+    """
+    has_cohort = target_cohort_id is not None and str(target_cohort_id).strip() != ""
+    validate_deploy_target(cur, target_mode="existing" if has_cohort else "all",
+                           cohort_id=target_cohort_id, experiment=True)
 
 
 def resolve_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",

@@ -406,14 +406,16 @@ def profil_courant() -> str:
     return (os.getenv("DM_CONFIG_PROFILE") or "prod").strip().lower()
 
 
-def parse_registry(raw: str) -> list[Service]:
+def _entrees(raw: str, *, journaliser: bool = True) -> list:
+    """Entrées brutes du registre (JSON), avant toute validation."""
     raw = (raw or "").strip()
     if not raw:
         return []
     try:
         data = json.loads(raw)
     except ValueError:
-        logger.warning("tools registry: DM_TOOLS_REGISTRY n'est pas du JSON valide, registre vide")
+        if journaliser:
+            logger.warning("tools registry: DM_TOOLS_REGISTRY n'est pas du JSON valide, registre vide")
         return []
     if isinstance(data, dict):
         items = data.get("services") or []
@@ -422,8 +424,11 @@ def parse_registry(raw: str) -> list[Service]:
             items = items + [{**v, "id": k} for k, v in data.items() if k != "services" and isinstance(v, dict)]
     else:
         items = data
-    if not isinstance(items, list):
-        return []
+    return items if isinstance(items, list) else []
+
+
+def parse_registry(raw: str) -> list[Service]:
+    items = _entrees(raw)
     services: list[Service] = []
     vus: set[str] = set()
     for brut in items:
@@ -444,6 +449,40 @@ def services_actifs() -> list[Service]:
         s for s in parse_registry(str(runtime_config.cfg("DM_TOOLS_REGISTRY", "") or ""))
         if not s.profiles or profil in s.profiles
     ]
+
+
+def etat_secrets() -> list[dict]:
+    """Secrets des services du registre : pour chaque `auth.secret_env`, le service, le nom
+    de la variable, s'il est admis par DM_TOOLS_SECRET_ENVS et s'il est renseigné dans CE
+    processus (même règle que passthrough._secret). Lu dans le JSON brut : un service
+    refusé parce que sa variable n'est pas admise y figure aussi. Jamais la valeur ni sa
+    longueur. Relais désactivé ou service hors profil : rien à signaler.
+    """
+    if not enabled():
+        return []
+    admis = secrets_autorises()
+    profil = profil_courant()
+    etats = []
+    for brut in _entrees(str(runtime_config.cfg("DM_TOOLS_REGISTRY", "") or ""), journaliser=False):
+        if not isinstance(brut, dict) or not isinstance(brut.get("auth"), dict):
+            continue
+        nom = str(brut["auth"].get("secret_env") or "").strip()
+        profils = _profiles(brut)
+        if not nom or (profils and profil not in profils):
+            continue
+        etats.append({"service": str(brut.get("id") or "?"), "nom": nom, "admis": nom in admis,
+                      "present": bool(os.getenv(nom, "").strip())})
+    return etats
+
+
+def journaliser_secrets_manquants() -> None:
+    """Au démarrage de l'api : une ligne WARNING par service servi dont le secret manque.
+    Sans elle, le service répond 503 à chaque appel et rien ne dit pourquoi avant le
+    premier appel (cas vécu : clés absentes du Vault de prod)."""
+    for e in etat_secrets():
+        if e["admis"] and not e["present"]:
+            logger.warning("tools: service %s servi sans %s (variable absente ou vide) : "
+                           "ses appels répondront 503", e["service"], e["nom"])
 
 
 def trouver(service_id: str) -> Service | None:

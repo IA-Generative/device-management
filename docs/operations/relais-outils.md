@@ -23,7 +23,10 @@ adresse, un seul format, et l'appel reste **celui de la personne**.
 | `GET` `POST` `PUT` `PATCH` `DELETE` `/tools/v1/{service}/{chemin…}` | **Passthrough.** Pour un service déclaré `protocol: "passthrough"` : la requête est propagée telle quelle vers l'amont, et la réponse amont rendue telle quelle. Voir [Le protocole passthrough](#le-protocole-passthrough). |
 
 **Erreurs** : statut HTTP + `{"error": {"code", "message"}}`, codes `unauthorized`, `forbidden`,
-`not_found`, `invalid_arguments`, `rate_limited` (avec `Retry-After`), `unavailable`, `blocked`.
+`not_found`, `invalid_arguments`, `rate_limited` (avec `Retry-After`), `unavailable`, `blocked`
+(refus de l'amont : politique, contenu), `upstream_error` (l'outil amont a échoué : erreur d'outil
+MCP `isError` ou 422 du service ; ni un refus d'accès ni une faute d'arguments, le plugin affiche le
+message et le modèle ne doit pas réessayer à l'identique).
 Un `{error:{message}}` de l'amont est repris tel quel (borné à 300 caractères) ; aucun autre
 contenu amont n'est recopié dans une erreur.
 
