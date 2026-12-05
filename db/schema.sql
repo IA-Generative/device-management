@@ -140,6 +140,11 @@ CREATE TABLE IF NOT EXISTS plugins (
     created_at TIMESTAMPTZ DEFAULT now(),
     updated_at TIMESTAMPTZ DEFAULT now()
 );
+-- Annoncer la version candidate au catalogue public (bloc « Préversion »).
+ALTER TABLE plugins ADD COLUMN IF NOT EXISTS show_candidate BOOLEAN NOT NULL DEFAULT false;
+-- Source GitHub des paquets (issue #108) : {repository, component, asset_pattern, channel}.
+-- Le jeton d'accès n'est jamais en base (DM_GITHUB_TOKEN, environnement).
+ALTER TABLE plugins ADD COLUMN IF NOT EXISTS github_source JSONB;
 -- Slug must be unique among non-removed plugins (allows re-using a slug after deletion)
 CREATE UNIQUE INDEX IF NOT EXISTS uq_plugins_slug_active ON plugins(slug) WHERE status <> 'removed';
 CREATE INDEX IF NOT EXISTS idx_plugins_status ON plugins(status);
@@ -180,6 +185,44 @@ CREATE TABLE IF NOT EXISTS plugin_waitlist (
 );
 CREATE INDEX IF NOT EXISTS idx_wl ON plugin_waitlist(plugin_id, status);
 
+-- Relevé des releases GitHub d'un plugin (issue #108), tenu par le worker.
+-- state : available (importable), imported (déjà au catalogue), refused
+-- (import refusé, raison dans reason), ignored (hors canal, sans artefact…).
+CREATE TABLE IF NOT EXISTS plugin_github_releases (
+    id BIGSERIAL PRIMARY KEY,
+    plugin_id INT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+    tag VARCHAR(200) NOT NULL,
+    version VARCHAR(100) NOT NULL,
+    prerelease BOOLEAN NOT NULL DEFAULT false,
+    nature VARCHAR(20) NOT NULL DEFAULT 'other',
+    asset_name TEXT,
+    asset_api_url TEXT,
+    signature_api_url TEXT,
+    release_url TEXT,
+    release_notes TEXT,
+    published_at TIMESTAMPTZ,
+    state VARCHAR(20) NOT NULL DEFAULT 'available'
+        CHECK (state IN ('available','imported','refused','ignored')),
+    reason TEXT,
+    checked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (plugin_id, tag)
+);
+
+-- État du relevé par plugin : dernier essai, dernier succès, erreur lisible,
+-- compteur d'échecs (espace les essais), demande « Vérifier maintenant »
+-- déposée par l'administration et relevée par le worker.
+CREATE TABLE IF NOT EXISTS plugin_github_state (
+    plugin_id INT PRIMARY KEY REFERENCES plugins(id) ON DELETE CASCADE,
+    checked_at TIMESTAMPTZ,
+    succeeded_at TIMESTAMPTZ,
+    status VARCHAR(20),
+    error_code VARCHAR(40),
+    message TEXT,
+    failures INT NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ,
+    requested_at TIMESTAMPTZ
+);
+
 CREATE TABLE IF NOT EXISTS alias_access_log (
     id BIGSERIAL PRIMARY KEY,
     alias VARCHAR(100) NOT NULL,
@@ -207,8 +250,15 @@ CREATE TABLE IF NOT EXISTS artifacts (
     changelog_url TEXT,
     is_active BOOLEAN DEFAULT true,
     released_at TIMESTAMPTZ DEFAULT now(),
-    UNIQUE (device_type, platform_variant, version)
+    -- Liste de DM que porte le paquet, relevée à l'envoi (issue #133).
+    bootstrap_info JSONB
+    -- Unicité : (plugin_id, device_type, platform_variant, version), posée plus bas
+    -- avec la colonne plugin_id (issue #62).
 );
+ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS bootstrap_info JSONB;
+-- Enveloppe signée du paquet servi et provenance du paquet reçu (ADR-0006).
+ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS signature JSONB;
+ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS provenance JSONB;
 
 CREATE TABLE IF NOT EXISTS plugin_versions (
     id SERIAL PRIMARY KEY,
@@ -347,6 +397,8 @@ CREATE TABLE IF NOT EXISTS campaigns (
     created_at TIMESTAMPTZ DEFAULT now(),
     updated_at TIMESTAMPTZ DEFAULT now()
 );
+-- Demander le redémarrage du logiciel hôte après l'installation (directive restart_required).
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS restart_required BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_camp_plugin ON campaigns(plugin_id, environment);
 CREATE INDEX IF NOT EXISTS idx_camp_experiment
     ON campaigns(plugin_id) WHERE is_experiment = true AND status = 'active';
@@ -697,3 +749,78 @@ DO $$ BEGIN
   END IF;
 EXCEPTION WHEN insufficient_privilege THEN NULL;
 END $$;
+
+-- Clés d'API personnelles (migration 013) : appeler l'API au nom de quelqu'un.
+-- Seul le SHA-256 du secret est stocké ; la clé n'est montrée qu'à sa création.
+CREATE TABLE IF NOT EXISTS api_keys (
+    id BIGSERIAL PRIMARY KEY,
+    key_id VARCHAR(12) NOT NULL UNIQUE,
+    secret_hash CHAR(64) NOT NULL,
+    label VARCHAR(100) NOT NULL,
+    owner_email TEXT NOT NULL,
+    scopes TEXT[] NOT NULL DEFAULT '{}',
+    plugins TEXT[] NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by TEXT,
+    expires_at TIMESTAMPTZ NOT NULL,
+    last_used_at TIMESTAMPTZ,
+    last_used_ip TEXT,
+    renewed_at TIMESTAMPTZ,
+    renewed_by TEXT,
+    revoked_at TIMESTAMPTZ,
+    revoked_by TEXT
+);
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS renewed_at TIMESTAMPTZ;
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS renewed_by TEXT;
+CREATE INDEX IF NOT EXISTS api_keys_owner_idx ON api_keys (owner_email);
+
+-- Un artefact appartient à un plugin (issue #62). Sans cette colonne, deux plugins
+-- du catalogue de même device_type publiant le même numéro se disputaient un seul
+-- artefact. Ajoutée ICI, après campaigns, parce que l'initialisation lit les tables
+-- qui référencent l'artefact. Initialisation une seule fois, à l'ajout de la
+-- colonne, et seulement quand le propriétaire est certain : un seul plugin
+-- référence l'artefact, ou un seul plugin porte ce device_type. Les autres restent
+-- NULL : le premier plugin qui republie ce numéro les reprend (create_artifact).
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'artifacts'
+      AND column_name = 'plugin_id'
+  ) THEN
+    ALTER TABLE artifacts ADD COLUMN plugin_id INT
+      REFERENCES plugins(id) ON DELETE SET NULL;
+    WITH owners AS (
+      SELECT artifact_id, plugin_id FROM plugin_versions
+       WHERE artifact_id IS NOT NULL AND plugin_id IS NOT NULL
+      UNION
+      SELECT pva.artifact_id, pv.plugin_id
+        FROM plugin_version_artifacts pva
+        JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
+       WHERE pv.plugin_id IS NOT NULL
+      UNION
+      SELECT artifact_id, plugin_id FROM campaigns
+       WHERE artifact_id IS NOT NULL AND plugin_id IS NOT NULL
+      UNION
+      SELECT rollback_artifact_id, plugin_id FROM campaigns
+       WHERE rollback_artifact_id IS NOT NULL AND plugin_id IS NOT NULL
+    ), single_owner AS (
+      SELECT artifact_id, MIN(plugin_id) AS plugin_id
+        FROM owners GROUP BY artifact_id
+      HAVING COUNT(DISTINCT plugin_id) = 1
+    )
+    UPDATE artifacts a SET plugin_id = s.plugin_id
+      FROM single_owner s WHERE a.id = s.artifact_id;
+    UPDATE artifacts a SET plugin_id = (
+      SELECT MIN(p.id) FROM plugins p WHERE p.device_type = a.device_type
+    )
+    WHERE a.plugin_id IS NULL
+      AND (SELECT COUNT(*) FROM plugins p WHERE p.device_type = a.device_type) = 1;
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_artifacts_plugin ON artifacts (plugin_id);
+-- Le plugin dans la clé (issue #62) : deux plugins de même type publient chacun
+-- leur artefact pour un même numéro. Nouvel index d'abord, ancienne contrainte
+-- ensuite (alembic 015).
+CREATE UNIQUE INDEX IF NOT EXISTS artifacts_plugin_number_key
+    ON artifacts (plugin_id, device_type, platform_variant, version);
+ALTER TABLE artifacts DROP CONSTRAINT IF EXISTS artifacts_device_type_platform_variant_version_key;

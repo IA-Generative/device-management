@@ -62,6 +62,12 @@ curl -s https://bootstrap.example.com/binaries/libreoffice/2.0.0/mirai.oxt \
 # Doit correspondre au hash ci-dessus
 ```
 
+> **Liste de DM du paquet.** À l'envoi par l'admin ou par l'API, le DM réécrit dans le paquet la
+> liste des DM que le poste interrogera pour y mettre la sienne (`DM_BOOTSTRAP_URLS`, à défaut
+> `PUBLIC_BASE_URL`) : le binaire servi et son empreinte ne sont donc pas ceux du fichier construit.
+> Un paquet déposé directement en stockage n'est ni contrôlé ni réécrit. Détail des formats et des
+> cas de refus : `docs/plugin-developer/packaging-guide.md`, « Liste de DM inscrite dans le paquet ».
+
 ### 1.3 Enregistrer l'artifact en DB
 
 ```sql
@@ -81,9 +87,62 @@ INSERT INTO artifacts (
 -- noter l'id retourné : <artifact_id>
 ```
 
+### 1.4 Tirer une version depuis GitHub
+
+Plutôt que de télécharger le paquet d'une release puis de le téléverser à la main, le DM peut
+relever lui-même les releases du dépôt du plugin et tirer celle qu'on lui désigne. **Rien n'est
+publié ni déployé automatiquement** : une version tirée arrive dans l'assistant « Nouvelle
+version », et la suite (publier, déployer, version d'essai) reste un geste de l'administrateur.
+
+**1. Déclarer la source** — fiche du plugin, onglet **Versions**, bloc « Versions disponibles sur
+GitHub » → « Déclarer une source GitHub » :
+
+| Champ | Exemple | Rôle |
+|---|---|---|
+| Dépôt | `IA-Generative/iassistant-matisse` | `organisation/depot` (une adresse complète est acceptée) |
+| Composant release-please | `IAssistant-tb60` | tags `IAssistant-tb60-vX.Y.Z` ; vide = tags `vX.Y.Z` |
+| Motif du fichier | `mirai-matisse-*.xpi` | nom du paquet dans la release ; sa signature `<fichier>.sig.json` est cherchée à côté |
+| Canal suivi | versions générales seulement | ou générales et candidates (`-rc.N`), ou toutes (`-dev.N` compris) |
+
+Le jeton d'accès (dépôt privé, ou limite de débit) ne se saisit pas ici : c'est une variable du
+serveur (`DM_GITHUB_TOKEN`, voir `docs/operations/developer-readme.md`).
+
+**2. Lire le relevé** — le worker interroge le dépôt toutes les 15 minutes (réglable) ; « Vérifier
+maintenant » lui demande de le faire sans attendre (pris en compte sous 15 secondes, la page se
+recharge d'elle-même). Chaque release du composant porte un état :
+
+| État | Sens |
+|---|---|
+| Disponible | importable ; une remarque signale un drapeau « pré-version » qui contredit le numéro, ou une signature absente |
+| Importée | cette version est déjà au catalogue |
+| Ignorée | hors du canal suivi, ou aucun fichier ne correspond au motif (la raison est écrite) |
+| Refusée | un import a été refusé par les contrôles d'envoi (signature, numéro discordant…) ; « Réessayer » après correction |
+
+C'est le **numéro de version** qui décide de la nature (générale, candidate, essai), pas le drapeau
+« pré-version » de GitHub.
+
+**3. Importer** — « Importer » télécharge le paquet et son `.sig.json`, puis ouvre l'assistant
+pré-rempli (version, notes de la release, signature). L'aperçu est celui d'un fichier choisi à la
+main : nature, origine vérifiée, adaptation de la configuration. Les contrôles sont les mêmes que
+pour un envoi manuel — un paquet refusé à la main est refusé au tirage. Après publication, la
+version indique « Tirée de GitHub » avec le tag, et l'artefact garde sa provenance
+(`artifacts.provenance.github` : dépôt, tag, fichier, adresse et date de la release).
+
+**Sans accès à GitHub** (site isolé, proxy de sortie qui refuse, délai dépassé, jeton refusé) : le
+bloc l'indique avec la cause, le relevé espace ses essais (30 min, 1 h, 2 h… plafonnés à 6 h) et
+n'écrit au journal qu'au changement d'état. **L'envoi manuel reste la voie** ; rien d'autre ne
+change. Mettre `DM_GITHUB_POLL_INTERVAL=0` coupe le relevé périodique sur un site sans sortie.
+
+> **Qui sort sur le réseau.** Le relevé périodique tourne dans le **worker** ; le téléchargement
+> d'un paquet à l'import part du composant d'**administration**. Les deux ont donc besoin du proxy
+> de sortie (variables `HTTPS_PROXY` / `NO_PROXY` habituelles) et, pour un dépôt privé, du jeton.
+> L'API publique ne contacte jamais GitHub.
+
 ---
 
 ## 2. Créer et gérer les cohortes
+
+L'écran « Cohortes » de l'administration ne crée que des cohortes manuelles (§2.1), et y enregistre une ligne contenant `@` comme adresse. Les autres types se créent en SQL, comme ci-dessous, ou, pour un pourcentage, par l'assistant de déploiement.
 
 ### 2.1 Cohorte manuelle (liste d'emails/UUIDs)
 
@@ -131,11 +190,23 @@ VALUES (
 -- ou manuellement via POST /admin/cohorts/<id>/sync-keycloak
 ```
 
+> **Config illisible.** Une cohorte dont `config` ne se lit pas pour son type (`percentage` absent
+> ou non entier, `pattern` absent ou non compilable, `group_name` absent ou vide) n'admet personne.
+> Le serveur la laisse de côté, journalise un WARNING `cohort <id> (<nom>, type <type>) ignored:
+> <raison>` (au plus une fois toutes les 10 minutes par cohorte, par raison et par processus) et évalue
+> les autres cohortes normalement.
+
 ---
 
 ## 3. Créer une campagne
 
 ### 3.1 Campagne de mise à jour plugin
+
+> **Depuis l'écran d'envoi.** « Publier et déployer » avec le type « Mise à jour ordinaire »
+> crée la campagne active en un geste, et annonce avant validation le nombre de postes à qui
+> la version sera proposée. « Publier sans déployer » et la case « version générale » ne
+> mettent à jour aucun poste qui lit `/config` : la fiche du plugin le signale et propose la
+> campagne par défaut. Les campagnes se retrouvent dans le menu **Campagnes**.
 
 > **Scoping par plugin (0.9.13+)** : une campagne n'est servie qu'aux devices du
 > plugin qu'elle cible — via `plugin_id` si renseigné, sinon via le
@@ -179,11 +250,22 @@ VALUES (<flag_id>, <cohort_all_id>, false, NULL);
 
 ### 3.3 Campagne d'expérimentation — tester une future version sur une cohorte (0.9.14+)
 
+> **Depuis l'écran d'envoi (issue #132).** Tout se fait à l'étape « 3. Déployer » de
+> **Catalogue → plugin → + Nouvelle version** : type de campagne « Expérimentation sur une
+> cohorte », cible (cohorte existante ou liste d'adresses), stratégie, puis « Publier et
+> déployer ». La version est publiée en version d'essai (`experimental`, elle ne déprécie
+> rien) et la campagne d'expérimentation est créée active dans le même geste. Avant de
+> valider, l'écran annonce « Proposée aujourd'hui à N poste(s) sur M », ou « à aucun poste »
+> avec la raison. Le SQL ci-dessous reste valable pour les cas hors écran.
+
 > **Coexistence.** Une campagne `is_experiment = true` **coexiste** avec le rollout
 > général : créer/activer l'une ne complète PAS l'autre. On peut donc pousser une
 > future version main (RC) à une cohorte de testeurs pendant que le stable continue
 > de tourner. Utiliser une cohorte **manuelle / email_pattern / groupe Keycloak** —
-> **pas `percentage`** (deux cohortes % se recouvrent au lieu de partitionner).
+> **pas `percentage`** (deux cohortes % se recouvrent au lieu de partitionner). Le formulaire de
+> campagne et `POST /api/campaigns` refusent une campagne d'expérimentation qui ne vise pas une
+> cohorte existante non `percentage`, quel que soit son statut (400, avec le message de l'assistant).
+> Le SQL ci-dessous n'a pas ce contrôle.
 
 ```sql
 -- RC 1.6.0-rc1 servie à la cohorte de testeurs, en parallèle du rollout stable.
@@ -202,10 +284,16 @@ INSERT INTO campaigns (
 Comportement à connaître :
 
 - **Mode PIN.** Une campagne d'expérimentation sert sa version cible dès que le device
-  n'y est pas déjà, **sans exiger cible > courante**. Indispensable pour les versions
-  suffixées (`1.6.0-rc1`) que la comparaison numérique réduirait sinon à `(0,)` → aucun
-  update. Corollaire : le client DOIT renvoyer la version cible **exacte** (suffixe
-  inclus) dans `X-Plugin-Version`, sinon il se met à jour à chaque poll.
+  n'y est pas déjà, **sans exiger cible > courante** : c'est ce qui permet de servir un
+  libellé hors ordre (`1.6.0-test3`) ou de ramener une cohorte en arrière. Corollaire : le
+  client DOIT renvoyer la version cible **exacte** (suffixe inclus) dans
+  `X-Plugin-Version`, sinon il se met à jour à chaque poll.
+- **Pré-versions en campagne ordinaire (issue #132).** Une campagne ordinaire compare les
+  pré-versions : `1.6.0-rc.2` précède `1.6.0-rc.10`, qui précède `1.6.0`. Une « rc »
+  déployée par « Publier et déployer » est donc servie aux postes en version antérieure,
+  et la version finale la remplace. Avant ce correctif, une cible suffixée était lue comme
+  `(0,)` et la campagne ne servait personne. Un libellé illisible (`v1.2`, `1.2.x`) garde
+  ce repli : seule une campagne d'expérimentation le sert.
 - **URL épinglée.** L'`artifact_url` d'un bras d'expé pointe la route versionnée
   `/catalog/<slug>/download/<slug>-<version>.<ext>` (et non `…/download`, qui résout
   `status='published'`, donc la main). Un bras dont l'artefact n'a pas d'extension
@@ -425,7 +513,8 @@ Deux besoins distincts du multi-versions :
 
 Depuis l'admin **Catalogue → onglet Versions → wizard** : renseigner un **Tag
 expérimental** (ex. `exp-resume`) + les **Questions testées** (une par ligne), puis
-**« Publier comme expérimentale »**. La version est créée en `status='experimental'` :
+**« Publier en version d'essai (lien, sans campagne) »** (ancien libellé : « Publier comme
+expérimentale »). La version est créée en `status='experimental'` :
 servable par version/tag précis mais **jamais** comme « latest main » (fail-safe — toutes
 les requêtes « dernière publiée » filtrent `status='published'`). Aucune campagne n'est
 créée (pas de push).
@@ -516,6 +605,31 @@ curl -X POST -H "x-admin-token: $DM_QUEUE_ADMIN_TOKEN" https://<host>/api/files/
 
 ---
 
+## 9 bis. Natures de version, invitation à un essai, préversion au catalogue
+
+**Trois natures, lues dans le numéro.** `X.Y.Z` est une version générale, `X.Y.Z-rc.N` une
+candidate, `X.Y.Z-dev.N` un essai. La fiche du plugin l'affiche pour chaque version, avec
+l'origine du paquet et qui la reçoit. Une candidate ou un essai se diffuse par une campagne
+d'expérimentation sur une cohorte ; sur une instance de production, une campagne ordinaire
+qui viserait une pré-version demande une confirmation.
+
+**Inviter quelqu'un à un essai** (bouton « Inviter » d'une version d'essai) :
+
+- *Envoyer un lien* : `/catalog/<slug>?exp=<tag>`, avec un message prêt à copier. La personne
+  installe elle-même.
+- *Ajouter à la cohorte* : ses adresses rejoignent la cohorte de la campagne d'essai active de
+  cette version ; son plugin bascule à son prochain démarrage. Une personne ne doit appartenir
+  qu'à un seul essai d'un plugin à la fois.
+
+**Préversion au catalogue.** Par défaut une candidate n'est visible que par son lien.
+« L'annoncer à tous » (onglet Versions) affiche sur la fiche publique un bloc « Préversion »
+qui mène à la candidate la plus récente. Les essais ne sont jamais listés.
+
+**Signature et origine des paquets** : voir
+[chaine-confiance-paquets.md](chaine-confiance-paquets.md).
+
+---
+
 ## 10. Diagnostics rapides
 
 ### Plugin ne reçoit pas l'update
@@ -529,6 +643,28 @@ tail -f ~/log.txt | grep -E "DM bootstrap|update|feature|enrich"
 # 2. Le client_uuid est-il dans la cohorte ?
 # 3. La campagne est-elle en status='active' ?
 # 4. L'artifact est-il compatible avec la platform_version déclarée ?
+# 5. Une cohorte est-elle ignorée ? Côté DM, chercher « ignored: » (WARNING, avec la raison)
+# 6. Une erreur a-t-elle eu lieu pendant /config ? Chercher « config enrichment failed »,
+#    « cohorts could not be read » ou « cohort members could not be read » (trace incluse)
+```
+
+**« Version générale » ne suffit pas.** La version générale n'alimente que les canaux natifs
+(feed LibreOffice, manifestes navigateur). Un plugin qui ne lit que `/config` (Thunderbird)
+ne reçoit une version que par une campagne `plugin_update` active. Quand la version générale
+n'est portée par aucune campagne active, la fiche du plugin l'affiche en rouge et propose
+« Créer la campagne par défaut (tout le parc) ».
+
+**Qui la campagne sert-elle ?** La fiche d'une campagne et l'onglet « Déploiements » du plugin
+affichent le nombre de postes éligibles aujourd'hui sur les installations actives, et la
+raison des autres (déjà à jour, en avance, hors cohorte, pas encore dans le palier). Une
+campagne « Actif » à zéro éligible le dit, avec sa raison. Limites : la version de l'hôte
+n'est pas mémorisée par poste (bornes min/max non évaluées), ni la précédence entre
+campagnes actives.
+
+```bash
+# Sans passer par la base : campagnes d'un plugin, puis postes éligibles d'une campagne
+curl -s -H "X-Admin-Token: $DM_QUEUE_ADMIN_TOKEN" "$DM/api/campaigns?plugin=<slug>&status=active"
+curl -s -H "X-Admin-Token: $DM_QUEUE_ADMIN_TOKEN" "$DM/api/campaigns/<id>/progress"
 ```
 
 ```sql

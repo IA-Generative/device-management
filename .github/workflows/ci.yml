@@ -80,10 +80,20 @@ jobs:
         # un navigateur ou un serveur déployé, indisponibles sur le runner.
         run: |
           pytest -m integration \
+            tests/test_deploy_guidance_pg.py \
             tests/test_experiment_campaigns_pg.py \
             tests/test_general_version_pg.py \
             tests/test_libreoffice_update_feed_pg.py \
-            tests/test_plugin_installations_fk.py
+            tests/test_admin_forms_pg.py \
+            tests/test_api_keys_pg.py \
+            tests/test_package_bootstrap_pg.py \
+            tests/test_package_trust_pg.py \
+            tests/test_plugin_installations_fk.py \
+            tests/test_github_releases_pg.py \
+            tests/test_artifact_plugin_pg.py \
+            tests/test_host_bounds_pg.py \
+            tests/test_cohortes_pg.py \
+            tests/test_catalog_edition_pg.py
 
   # ADR-0004 : l'image porte son journal (/app/version.json servi sur /__version__, format
   # Dockerflow). Ce job construit l'image sans la pousser et vérifie qu'elle dit la même

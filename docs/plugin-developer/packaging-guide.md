@@ -75,7 +75,7 @@ Ce fichier décrit le plugin pour le catalogue. Tous les champs sont optionnels 
 | `name` | string | Nom affiché dans le catalogue |
 | `description` | string | Description longue |
 | `intent` | string | Proposition de valeur courte (1-2 phrases) |
-| `device_type` | string | `libreoffice`, `matisse`, `firefox`, `chrome`, `edge` |
+| `device_type` | string | `libreoffice`, `matisse` (Thunderbird 60), `pablo` (Thunderbird 31), `firefox`, `chrome`, `edge` |
 | `category` | string | `productivity`, `security`, `communication`, `tools` |
 | `publisher` | string | Éditeur / équipe |
 | `visibility` | string | `public`, `internal`, `hidden` |
@@ -467,6 +467,52 @@ Pour la distribution via DM, le `.crx` ou `.zip` est identique au format Chrome.
 
 ---
 
+## Nom du fichier, numéro de version, signature
+
+**Un numéro, partout le même.** Le fichier publié s'appelle `<slug>-X.Y.Z[-rc.N|-dev.N].<ext>`,
+et ce numéro est aussi celui du manifeste que lit le logiciel hôte (`install.rdf`,
+`manifest.json`, `description.xml`) et de `dm-manifest.json`. Le DM refuse un paquet dont le
+manifeste natif annonce un autre numéro que celui sous lequel on l'enregistre.
+
+| Nature | Numéro | Branche d'origine |
+|---|---|---|
+| Générale | `X.Y.Z` | `main` |
+| Candidate | `X.Y.Z-rc.N` | `develop` |
+| Essai | `X.Y.Z-dev.N` | `exp/<sujet>` |
+
+`X.Y.Z` est la prochaine version de `main` ; `N` est un numéro qui ne se répète pas dans le
+dépôt (le numéro du run de CI). Plus d'environnement dans le nom : le paquet est **neutre**.
+
+**LibreOffice : une pré-version s'écrit en chiffres dans `description.xml`.** LibreOffice
+accepte un suffixe dans `<version value="…">` mais le range mal : `0.4.0-rc.12` y passe pour
+plus récent que `0.4.0`. Le paquet y inscrit donc une écriture numérique qui se range
+correctement, et le plugin annonce au DM le numéro complet (`X-Plugin-Version`) :
+
+| Numéro (DM, nom du fichier, signature) | `<version value>` de `description.xml` |
+|---|---|
+| `X.Y.Z` | `X.Y.Z` |
+| `X.Y.Z-dev.N` | `P.1.N` |
+| `X.Y.Z-rc.N` | `P.2.N` |
+
+`P` est le plus grand numéro à trois éléments avant `X.Y.Z` : `X.Y.(Z-1)` ; `X.(Y-1).99999`
+si Z vaut 0 ; `(X-1).99999.99999` si Y vaut 0 aussi. Exemple : `0.4.0-rc.12` s'écrit
+`0.3.99999.2.12`. Le DM accepte cette écriture à l'import et l'annonce dans le flux natif
+`update.xml` ; le fichier téléchargé garde le numéro complet.
+
+**Un paquet neutre.** Aucune valeur d'organisation : la liste de DM porte une adresse
+d'exemple (`https://dm.example.invalid`), `dm-config.json` des repères `${{VAR}}` ou rien pour
+les réglages que le DM gouverne. Chaque DM y inscrit ses valeurs à l'import ; le même fichier
+sert toutes les instances.
+
+**Une signature à côté du paquet.** La chaîne de build publie `<fichier>.sig.json`, au format
+de l'[ADR-0006](../architecture/adr-0006-chaine-confiance-paquets.md) (`kind: "build"`). Le
+DM la vérifie à l'import et, selon son réglage, refuse un paquet qui n'en a pas. Pour signer
+et vérifier à la main : `scripts/package-signing/dm-package-keys.py sign-build` et `verify`.
+
+**Un identifiant d'extension stable.** Le DM signe le paquet servi avec l'identifiant qu'il y
+lit (`em:id`, `gecko.id`, `identifier`) ; le plugin installé le compare au sien. Le changer
+entre deux versions casse la mise à jour.
+
 ## Upload dans Device Management
 
 ### Via l'admin UI
@@ -495,6 +541,47 @@ export DM_ADMIN_TOKEN="votre-token"
   --bootstrap-url https://bootstrap.example.com \
   --strategy canary
 ```
+
+### Liste de DM inscrite dans le paquet
+
+Un paquet porte en dur la liste des Device Management que le poste interrogera. **Un paquet
+servi par un DM ramène ses postes vers ce DM** : à l'envoi (admin et API), le DM lit cette
+liste, la compare à la sienne (`DM_BOOTSTRAP_URLS`, à défaut `PUBLIC_BASE_URL`) et, si elle
+diffère, **la réécrit dans l'archive**. L'empreinte stockée et annoncée dans la directive de
+mise à jour est celle du paquet réécrit. La comparaison tient compte de l'ordre (c'est la
+priorité), pas de la barre finale ni de la casse de l'hôte.
+
+| Format reconnu | Où est la liste | Ce qui est réécrit |
+|---|---|---|
+| Thunderbird (`.xpi` legacy) | `defaults/preferences/*.js`, ligne `pref('extensions.<X>.bootstrapUrls', 'url1,url2');` | la valeur CSV de cette ligne ; la préférence au singulier (dernier DM gagnant) n'est pas touchée |
+| LibreOffice (`.oxt`) | `config.default.json` à la racine : `bootstrap_urls`, `bootstrap_url` | ces deux clés, et les `<src>` de `<update-information>` dans `description.xml` qui en dérivent |
+| Extension de navigateur | `src/dm/config.json` : `bootstrap_urls` / `bootstrap_url` du profil actif (`activeProfile`) | ces clés du profil actif ; les adresses de repli codées dans les scripts ne le sont pas |
+
+Le format est reconnu au contenu de l'archive, pas au type déclaré. Cas particuliers :
+
+- **paquet déjà correct** : servi sans changement, sans avertissement ;
+- **paquet signé** (CRX, `META-INF/mozilla.rsa`, `cose.sig`, signatures de document) dont la
+  liste diffère : il ne peut pas être réécrit sans casser sa signature. L'envoi est refusé
+  (`409`, `code: bootstrap_signed`) ; `keep_bootstrap=true` le fait servir tel quel, écart affiché ;
+- **paquet LibreOffice hors ligne** (`enabled: false`) : jamais touché ;
+- **instance sans adresse connue** (`DM_BOOTSTRAP_URLS` et `PUBLIC_BASE_URL` vides) ou adresse
+  d'instance impropre : pas de réécriture, et l'envoi dit vers où le paquet enverra les postes.
+
+L'API renvoie le relevé dans `bootstrap` (`status` : `aligned`, `rewritten`, `kept`, `none`,
+`offline`, `instance_unknown`, `instance_invalid` ; `package_urls`, `served_urls`) et un texte dans
+`warnings` dès qu'il y a quelque chose à dire. L'admin l'affiche au retour de l'envoi, puis dans
+chaque ligne de l'onglet « Versions » (« DM du paquet »), avec un badge si la liste n'est plus
+celle de l'instance — par exemple après un changement de `DM_BOOTSTRAP_URLS` : renvoyer le paquet
+suffit à le réaligner.
+
+Deux conséquences à connaître :
+
+- le plugin garde en tête le dernier DM qui lui a répondu : un poste déjà parti vers un autre DM
+  n'est pas ramené par un paquet réécrit (sujet côté plugin) ;
+- pour LibreOffice, l'ensemble des adresses du paquet définit l'environnement auquel sont liés
+  la paire relais et le jeton de rafraîchissement : un paquet dont l'ensemble d'adresses change
+  fait se ré-enrôler les postes à la mise à jour. Renseigner dans `DM_BOOTSTRAP_URLS` la liste
+  complète voulue (DM de secours compris) avant d'envoyer.
 
 ---
 

@@ -675,6 +675,9 @@ config:
     tlsVerify: true
     # DM_BOOTSTRAP_URLS. Optional, default "". CSV of config-server bootstrap
     # URLs returned to enrolling clients, in priority order.
+    # Also the list written into every plugin package at upload (a package
+    # served by this DM brings its devices back to this DM); falls back to
+    # PUBLIC_BASE_URL when empty.
     bootstrapUrls: ""
     # DM_LOCAL_API_ALLOWED_ORIGINS. Optional. CSV of exact web origins
     # (scheme://host[:port]) allowed to call the extensions' local API (e.g.
@@ -729,6 +732,63 @@ config:
 
   # S3-backed storage for enrollment payloads and distributed binaries
   # (default since horizontal scaling requires no RWO PVC on api/worker).
+  # Relevé des releases GitHub des plugins (issue #108). Le DM lit les versions
+  # disponibles ; l'import reste un geste de l'administrateur. Sans accès
+  # sortant vers l'API, la fiche du plugin le dit et l'envoi manuel reste la voie.
+  github:
+    # DM_GITHUB_API_URL. Défaut : l'API publique. À changer pour un miroir.
+    apiUrl: "https://api.github.com"
+    # DM_GITHUB_POLL_INTERVAL, en secondes. 0 coupe le relevé périodique
+    # (« Vérifier maintenant » reste servi). Défaut 900.
+    pollInterval: 900
+    # Le jeton ne se met pas ici : clé DM_GITHUB_TOKEN du Secret de
+    # l'application, lue par le worker et l'administration seulement.
+
+  # Chaîne de confiance des paquets de plugin (ADR-0006). Tout est inactif par
+  # défaut : sans réglage, l'import et la directive de mise à jour sont
+  # inchangés.
+  packageTrust:
+    # DM_PACKAGE_SIGNATURE_POLICY. "off" (défaut) : la signature d'origine d'un
+    # paquet n'est pas contrôlée. "warn" : contrôlée si elle est fournie,
+    # résultat affiché et tracé. "require" : un paquet sans signature d'origine
+    # valide est refusé, téléversement manuel compris.
+    signaturePolicy: "off"
+    # DM_PACKAGE_SIGNATURE_OPTIONAL_PLUGINS. Mesure d'attente : noms au catalogue,
+    # séparés par des virgules, des plugins dont la chaîne de build ne signe pas
+    # encore (ex. "mirai-libreoffice,iassistant-direct"). Sous "require", leurs
+    # paquets sans signature restent refusés par défaut ; l'administrateur les
+    # importe en décochant « Exiger la signature d'origine » à l'envoi, ce qui
+    # est tracé. Une signature fournie est toujours vérifiée. À vider dès que
+    # ces chaînes de build signent.
+    signatureOptionalPlugins: ""
+    # DM_PACKAGE_SIGNING_REQUIRED. true : cette instance ne sert que des paquets
+    # qu'elle a signés ; un composant qui ne détient pas la clé refuse l'import
+    # au lieu de stocker un paquet non signé. À poser avec la clé ci-dessous.
+    signingRequired: false
+    # DM_PACKAGE_ALLOWED_REFS. Références Git acceptées sans confirmation, en
+    # motifs séparés par des virgules (ex. "refs/heads/main,refs/tags/*").
+    # Vide : pas de restriction. Hors liste : confirmation tracée à l'import.
+    allowedRefs: ""
+    # DM_PACKAGE_ALLOWED_REPOSITORIES. Dépôts acceptés, mêmes règles
+    # (ex. "IA-Generative/*").
+    allowedRepositories: ""
+    # DM_PACKAGE_PUBLISHER_KEYS. Clés PUBLIQUES (PEM, P-256) des chaînes de
+    # build dont les paquets sont acceptés. Plusieurs blocs PEM à la suite.
+    publisherKeys: ""
+    # DM_PACKAGE_TRUST_ROOTS. Clés PUBLIQUES (PEM, P-256) de la racine de
+    # l'organisation, déposées dans chaque paquet servi (dm-trust.json). Vide :
+    # l'ancre est la clé publique de ce DM (mode simple, sans délégation).
+    trustRoots: ""
+    # DM_PACKAGE_SIGNING_DELEGATION. Délégation de la clé de ce DM, signée par
+    # la racine (JSON produit par scripts/package-signing/dm-package-keys.py
+    # delegate). Ce n'est pas un secret. Tous les composants la lisent : elle
+    # est jointe à chaque enveloppe AU MOMENT DE SERVIR, donc la renouveler ici
+    # suffit, sans réimporter les paquets. Vide en mode simple.
+    signingDelegation: ""
+    # La clé PRIVÉE de signature ne se met pas ici : c'est la clé
+    # DM_PACKAGE_SIGNING_KEY (PEM) du Secret de l'application, lue par le seul
+    # composant d'administration.
+
   storage:
     # DM_STORE_ENROLL_LOCALLY. Optional, default false (S3 mode). Set true
     # only for the local/no-S3 fallback (mounts an emptyDir, see
@@ -799,7 +859,8 @@ config:
   # PKCE/OIDC access-token verification (bearer tokens presented to the API).
   auth:
     # DM_AUTH_VERIFY_ACCESS_TOKEN. Optional, default true. Never disable in
-    # production.
+    # production: with app.env=prod and the tools relay on (DM_TOOLS_ENABLED),
+    # the app refuses to start when this is false.
     verifyAccessToken: true
     # DM_AUTH_JWKS_URL. Required when verifyAccessToken=true — JWKS endpoint
     # used to validate bearer tokens (typically the relay-assistant or
@@ -882,6 +943,26 @@ config:
     # RERANK_MODEL_NAME. Reranking model (/llm/v1/rerank), e.g.
     # bge-reranker-v2-m3. Empty = no rerankEndpoint served.
     rerankModelName: ""
+    # ELOIGNEMENT_VISION_MODEL_NAME. Vision model announced to the Eloignement
+    # viewer as eloignementOcrModele (reads a scanned page or a zone through
+    # /llm/v1). Empty = whatever the plugin template declares. If the model is
+    # not served by the default backend, route it with LLM_BACKENDS.
+    eloignementVisionModelName: ""
+    # ELOIGNEMENT_OCR_SERVICE_NAME. async-api service that reads a whole piece for the
+    # Eloignement viewer, through the `ocr` service of the tools relay (served as
+    # eloignementOcrService). Empty = nothing announced.
+    eloignementOcrServiceName: ""
+
+  # Tools relay (/tools/v1). The other DM_TOOLS_* keys are set through extraEnv
+  # or hot-reloaded from the admin; this one is deployment-only on purpose.
+  tools:
+    # DM_TOOLS_SECRET_ENVS. Comma-separated NAMES of the environment variables a
+    # passthrough service of DM_TOOLS_REGISTRY may point at with `secret_env`,
+    # e.g. "ELOIGNEMENT_CLIENT_SECRET,ASYNC_API_KEY_ELOIGNEMENT". Default "" =
+    # no secret_env accepted, so no passthrough service is served. Names only,
+    # never values. Not editable from the admin: it bounds what the admin-edited
+    # registry can reach.
+    secretEnvs: ""
 
   # Fleet-state export run by the worker (PARC_EXPORT_SECRET lives in the
   # Secret). Defaults mirror app/settings.py.
@@ -894,6 +975,16 @@ config:
     intervalSeconds: 300
     # PARC_INSTANCE_LABEL. Label identifying this instance, default dm-x.
     instanceLabel: "dm-x"
+    # PARC_EXPORT_PLUGINS_OPTIONNELS. Comma-separated optional plugins of the
+    # export contract opened on this instance (today: "eloignement"). Default ""
+    # = none. Open it only AFTER the receiving bus accepts the plugin: the bus
+    # rejects a whole body carrying an unknown plugin, which would stall the
+    # export of every other plugin too.
+    optionalPlugins: ""
+    # PARC_EXPORT_SEUIL_POSTES. For small-fleet plugins (eloignement), the
+    # distinct-device count is exported as 0 below this threshold; call and
+    # error counts are always exported. Default 5; set 1 to disable masking.
+    smallFleetThreshold: 5
 
 # -----------------------------------------------------------------------------
 # contentTemplate — NOT application config: these are plain string

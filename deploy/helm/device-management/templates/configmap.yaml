@@ -19,10 +19,32 @@ data:
   DM_PORT: {{ .Values.config.app.port | quote }}
   DM_TLS_VERIFY: {{ .Values.config.app.tlsVerify | quote }}
   DM_BOOTSTRAP_URLS: {{ .Values.config.app.bootstrapUrls | quote }}
+  # Adresse interne du composant d'administration, qui détient les paquets : un pod de
+  # service qui n'a pas un fichier dans son cache va l'y chercher, et lui transmet ceux
+  # qu'il reçoit par l'API. Le défaut du code (« device-management-admin ») ne vaut que
+  # pour une release nommée ainsi ; sans ce réglage, l'adresse ne se résout pas et tout
+  # paquet absent du cache répond 404.
+  DM_ADMIN_INTERNAL_URL: {{ printf "http://%s:%v" (include "device-management.componentName" (dict "root" . "component" "admin")) .Values.admin.service.port | quote }}
   DM_LOCAL_API_ALLOWED_ORIGINS: {{ .Values.config.app.localApiAllowedOrigins | quote }}
   DM_CONFIG_OVERRIDES: {{ .Values.config.app.configOverrides | default dict | toJson | quote }}
   DM_LINKS: {{ .Values.config.app.links | default list | toJson | quote }}
   DM_LINKS_BY_APP: {{ .Values.config.app.linksByApp | default dict | toJson | quote }}
+
+  # -- config.packageTrust (ADR-0006) : posé sur tous les composants. La clé de
+  # signature, elle, n'est montée que sur le composant d'administration.
+  DM_PACKAGE_SIGNATURE_POLICY: {{ .Values.config.packageTrust.signaturePolicy | quote }}
+  DM_PACKAGE_SIGNING_REQUIRED: {{ .Values.config.packageTrust.signingRequired | quote }}
+  DM_PACKAGE_SIGNATURE_OPTIONAL_PLUGINS: {{ .Values.config.packageTrust.signatureOptionalPlugins | quote }}
+  DM_PACKAGE_ALLOWED_REFS: {{ .Values.config.packageTrust.allowedRefs | quote }}
+  DM_PACKAGE_ALLOWED_REPOSITORIES: {{ .Values.config.packageTrust.allowedRepositories | quote }}
+  DM_PACKAGE_PUBLISHER_KEYS: {{ .Values.config.packageTrust.publisherKeys | quote }}
+  DM_PACKAGE_TRUST_ROOTS: {{ .Values.config.packageTrust.trustRoots | quote }}
+  DM_PACKAGE_SIGNING_DELEGATION: {{ .Values.config.packageTrust.signingDelegation | quote }}
+
+  # -- config.github (issue #108) : relevé des releases GitHub des plugins. Lu par
+  # le worker (relevé) et par l'administration (téléchargement à l'import).
+  DM_GITHUB_API_URL: {{ .Values.config.github.apiUrl | quote }}
+  DM_GITHUB_POLL_INTERVAL: {{ .Values.config.github.pollInterval | quote }}
 
   # -- config.storage --
   DM_STORE_ENROLL_LOCALLY: {{ .Values.config.storage.storeEnrollLocally | quote }}
@@ -96,12 +118,19 @@ data:
   # -- config.llm : modèles annoncés aux extensions (vide = fonction désactivée) --
   EMBD_MODEL_NAME: {{ .Values.config.llm.embdModelName | quote }}
   RERANK_MODEL_NAME: {{ .Values.config.llm.rerankModelName | quote }}
+  ELOIGNEMENT_VISION_MODEL_NAME: {{ .Values.config.llm.eloignementVisionModelName | quote }}
+  ELOIGNEMENT_OCR_SERVICE_NAME: {{ .Values.config.llm.eloignementOcrServiceName | quote }}
+
+  # -- config.tools : relais d'outils, variables que le registre peut désigner (noms, pas de valeur) --
+  DM_TOOLS_SECRET_ENVS: {{ .Values.config.tools.secretEnvs | quote }}
 
   # -- config.parc : export de l'état du parc (worker), non secret --
   PARC_EXPORT_ENABLED: {{ .Values.config.parc.enabled | quote }}
   PARC_EXPORT_URL: {{ .Values.config.parc.url | quote }}
   PARC_EXPORT_INTERVALLE_S: {{ .Values.config.parc.intervalSeconds | int | quote }}
   PARC_INSTANCE_LABEL: {{ .Values.config.parc.instanceLabel | quote }}
+  PARC_EXPORT_PLUGINS_OPTIONNELS: {{ .Values.config.parc.optionalPlugins | default "" | quote }}
+  PARC_EXPORT_SEUIL_POSTES: {{ .Values.config.parc.smallFleetThreshold | default 5 | int | quote }}
 
   # -- contentTemplate: browser-extension/plugin substitution tokens, not
   # server config (see values.yaml comment on this section) --

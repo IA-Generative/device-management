@@ -124,14 +124,26 @@ Durées de vie, rotation et règles de renouvellement :
 
 ### Règle de priorité d'identification
 
+L'adresse de l'appelant décide des cohortes, donc des campagnes, des flags, des
+communications et de la liste d'attente. Sur `/config` :
+
+1. **Paire relais valide** (`X-Relay-Client` / `X-Relay-Key`) : l'adresse est celle du jeton
+   présenté à l'enrôlement (`relay_clients.email`). Elle est vérifiée et prime toujours.
+2. **Sinon**, l'en-tête `X-User-Email` sert de repli. Rien ne le vérifie : un poste peut y
+   déclarer l'adresse d'un autre.
+3. **`DM_REQUIRE_VERIFIED_EMAIL=true`** retire ce repli : un appelant sans paire relais n'a pas
+   d'adresse, et n'entre dans aucune cohorte par adresse.
+
+Les adresses se comparent sans tenir compte de la casse.
+
 ```mermaid
 flowchart LR
-    A[Requête reçue] --> B{JWT présent ?}
-    B -- oui --> C[email = JWT.email\ngroups = JWT.groups]
-    B -- non --> D{Relay auth ?}
-    D -- oui --> E[email = relay_clients.email\ngroups = vide]
-    D -- non --> F[email = null\ngroups = vide\nconfig non secrète]
-    C --> G[Résolution cohortes]
+    A[Requête /config] --> B{Paire relais valide ?}
+    B -- oui --> C[adresse = relay_clients.email\nvérifiée]
+    B -- non --> D{DM_REQUIRE_VERIFIED_EMAIL ?}
+    D -- non --> E[adresse = X-User-Email\nnon vérifiée]
+    D -- oui --> F[pas d'adresse]
+    C --> G[Résolution des cohortes]
     E --> G
     F --> G
 ```
@@ -475,6 +487,8 @@ liste commune.
 | `deadline_at` | ISO8601 ou `null` | si non null : forcer update avant cette date |
 | `campaign_id` | int | pour le tracking dans `campaign_device_status` |
 | `plugin_slug` | slug ou `null` | plugin résolu par le serveur ; `null` si le device n'a pas pu être rattaché à une fiche catalogue |
+| `signature` | objet, ou clé absente | enveloppe signée du paquet servi (ADR-0006, `dm-package-signature/1`). Présente quand le DM signe ses paquets. Un plugin dont le paquet installé contient `dm-trust.json` la vérifie avant d'installer : signature, empreinte des octets téléchargés, `version` égale à `target_version`, `extension_id` égal au sien. Sans signature valide, il n'installe pas |
+| `restart_required` | `true`, ou clé absente | le déploiement demande le redémarrage du logiciel hôte après l'installation : le plugin le propose à l'utilisateur (« maintenant » / « plus tard »), sans le forcer. Seul `true` est émis. Sans effet si la version installée ne connaît pas ce champ |
 
 **Formes d'`artifact_url`** — trois formes possibles, toutes des chemins relatifs à la base
 publique. Le client les suit sans les interpréter (la 1re et la 2e redirigent en 302) :
@@ -521,8 +535,18 @@ client, la directive a exactement la même forme ; **deux règles changent** :
 | `artifact_url` | `/catalog/{slug}/download` (dernière main) | `/catalog/{slug}/download/{slug}-{version}.{ext}` (épinglée) |
 | Effet d'un downgrade | passe par le `rollback` déclaré | la cible est servie telle quelle |
 
-**Pourquoi la comparaison change.** Une expérimentation déploie couramment des libellés que
-l'ordre semver ne classe pas (`1.6.0-rc1`, `1.6.0-test3`) : exiger `cible > courante` les rendrait
+**Cible obligatoire.** Une campagne d'expérimentation vise une cohorte existante, non `percentage`
+(voir le mode opératoire, §3.3). Le formulaire de campagne et `POST /api/campaigns` refusent les
+autres cibles avec un 400.
+
+**Ordre des versions en campagne générale.** Le serveur compare les pré-versions comme semver :
+`1.6.0-rc.2` < `1.6.0-rc.10` < `1.6.0`, la partie numérique d'un identifiant étant lue comme un
+nombre (`rc2` < `rc10`) et les métadonnées de build (`+abc`) ignorées. Une « rc » en campagne
+générale est donc servie aux postes en version antérieure, puis remplacée par la version finale.
+Un libellé illisible (`v1.2`, `1.2.x`) n'est servi que par une campagne d'expérimentation.
+
+**Pourquoi la comparaison change.** Une expérimentation déploie couramment des libellés hors de
+cet ordre (`1.6.0-test3`), ou une version antérieure : exiger `cible > courante` les rendrait
 indéployables. En mode PIN, le serveur sert la cible dès que le device n'y est pas déjà — y compris
 si elle est « antérieure ». C'est le mécanisme qui permet aussi de **ramener** une cohorte sur une
 version précise sans monter un rollback.
@@ -803,6 +827,9 @@ sequenceDiagram
     API-->>P: 200 JSON
 ```
 
+Une cohorte dont `config` ne se lit pas pour son type n'admet personne : elle est ignorée avec un
+WARNING, et les autres cohortes sont évaluées normalement.
+
 ### 6.1 Précédence — une seule campagne gagne
 
 Plusieurs campagnes peuvent être actives en même temps sur un même plugin : le rollout général
@@ -815,7 +842,11 @@ La sélection est déterministe :
 2. **Filtre par cohorte** — campagnes non ciblées (`target_cohort_id IS NULL`) + campagnes
    ciblant une cohorte à laquelle le device appartient.
 3. **Tri** : `campagne ciblée` avant `campagne générale` → puis `priority` décroissante →
-   puis `created_at` décroissante. **La première l'emporte.**
+   puis `created_at` décroissante.
+4. **Filtre par version d'hôte** — la première campagne, dans cet ordre, dont l'artefact sert
+   la version du logiciel hôte du device (`X-Platform-Version` dans `[min_host_version,
+   max_host_version[`). Un device écarté par la première passe à la suivante. **Celle-là
+   l'emporte.**
 
 Conséquence pratique : **un bras ciblé bat toujours le rollout général**. C'est ce qui permet
 au stable et aux expérimentations de coexister sans se supprimer l'un l'autre. `priority` ne sert
@@ -831,6 +862,24 @@ automatiquement les campagnes qu'elle remplace — mais **uniquement dans sa pro
 
 Un device qui appartient à plusieurs cohortes ciblées reçoit le bras de plus forte `priority`.
 Les devices hors de toute cohorte d'expé ne voient jamais qu'une version : celle du rollout général.
+
+**Un binaire par version d'hôte.** Un même plugin peut publier, sous un même numéro, un binaire
+par plage de versions du logiciel hôte — par exemple le paquet Thunderbird 31 et le paquet
+Thunderbird 60 tirés du même code. Chacun est envoyé avec ses bornes (`min_host_version` incluse,
+`max_host_version` exclue) :
+
+```bash
+curl -H "X-Admin-Token: …" -F binary=@iassistant-tb31.xpi -F version=2.0.0 \
+     -F max_host_version=60 https://<dm>/api/plugins/matisse/deploy
+curl -H "X-Admin-Token: …" -F binary=@iassistant-tb60.xpi -F version=2.0.0 \
+     -F min_host_version=60 https://<dm>/api/plugins/matisse/deploy
+```
+
+Ce sont deux artefacts (variante dérivée des bornes, `hote-0-60` et `hote-60-x`, ou celle donnée
+par `platform_variant`) et deux campagnes : l'auto-complétion ne clôt une campagne que si les
+plages d'hôte des deux artefacts se recouvrent. Un artefact sans bornes recouvre tout. Le lien
+`artifact_url` de la directive désigne le fichier de CE binaire, jamais `slug-version`. Côté
+plugin : même slug, même `device_type`, et `X-Platform-Version` envoyé à chaque `/config`.
 
 ---
 

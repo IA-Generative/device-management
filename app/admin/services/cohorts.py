@@ -54,6 +54,22 @@ def create_cohort(cur, *, name: str, description: str, type: str,
     return cur.fetchone()[0]
 
 
+def parse_member_lines(members: str) -> list[tuple[str, str]]:
+    """Membres saisis, un par ligne : [(identifier_type, identifier_value)].
+
+    Une valeur qui contient « @ » est une adresse : une adresse longue à tiret
+    était rangée comme UUID d'installation et ne correspondait à personne.
+    """
+    parsed = []
+    for line in members.splitlines():
+        val = line.strip()
+        if not val:
+            continue
+        looks_like_uuid = "@" not in val and "-" in val and len(val) > 30
+        parsed.append(("client_uuid" if looks_like_uuid else "email", val))
+    return parsed
+
+
 def add_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
     """Add members to a cohort. members: list of (identifier_type, identifier_value)."""
     count = 0
@@ -65,6 +81,110 @@ def add_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
         """, (cohort_id, id_type, id_value.strip()))
         count += cur.rowcount
     return count
+
+
+class TargetError(ValueError):
+    """Cible de déploiement refusée : elle ne désigne personne, ou pas ce qui est demandé."""
+
+
+def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
+                           emails: str = "", experiment: bool = False) -> tuple:
+    """Cible demandée, contrôlée sans rien créer.
+
+    Renvoie ("all",), ("cohort", id), ("percent", n) ou ("emails", [adresses]).
+    Une cible incomplète est REFUSÉE (TargetError) : avant l'issue #132,
+    « cohorte existante » sans cohorte et une liste d'adresses vide retombaient
+    en silence sur tout le parc.
+
+    `experiment` : une campagne d'expérimentation épingle sa version, y compris
+    en arrière, et coexiste avec le rollout général. Elle exige une cible
+    délimitée — cohorte manuelle, motif d'adresse, groupe Keycloak ou liste
+    d'adresses — jamais tout le parc ni un pourcentage (deux cohortes en
+    pourcentage se recouvrent au lieu de partitionner).
+    """
+    mode = (target_mode or "all").strip()
+    if mode == "all":
+        if experiment:
+            raise TargetError("Une campagne d'expérimentation vise une cohorte ou une liste d'adresses, "
+                              "pas tout le parc. Pour tout le parc, choisissez une campagne ordinaire.")
+        return ("all",)
+    if mode == "existing":
+        raw = str(cohort_id or "").strip()
+        if not raw:
+            raise TargetError("Cible « cohorte existante » : choisissez une cohorte"
+                              + ("." if experiment else ", ou sélectionnez « Tous les utilisateurs »."))
+        try:
+            cid = int(raw)
+        except ValueError as e:
+            raise TargetError("Cohorte invalide.") from e
+        cohort = get_cohort(cur, cid)
+        if cohort is None:
+            raise TargetError("Cohorte introuvable.")
+        if experiment and cohort["type"] == "percentage":
+            raise TargetError("Une campagne d'expérimentation ne peut pas viser une cohorte en "
+                              "pourcentage : choisissez une cohorte manuelle, par motif d'adresse "
+                              "ou par groupe Keycloak.")
+        return ("cohort", cid)
+    if mode == "percent":
+        if experiment:
+            raise TargetError("Une campagne d'expérimentation ne peut pas viser un pourcentage de "
+                              "comptes : choisissez une cohorte ou une liste d'adresses.")
+        try:
+            pct = int(str(percent).strip())
+        except ValueError as e:
+            raise TargetError("Cible « pourcentage » : indiquez un nombre entre 1 et 100.") from e
+        if not 1 <= pct <= 100:
+            raise TargetError("Cible « pourcentage » : indiquez un nombre entre 1 et 100.")
+        return ("percent", pct)
+    if mode == "emails":
+        email_list = [e.strip() for e in str(emails or "").splitlines() if e.strip()]
+        if not email_list:
+            raise TargetError("Cible « adresses email » : la liste est vide. Saisissez au moins une adresse"
+                              + ("." if experiment else ", ou sélectionnez « Tous les utilisateurs »."))
+        return ("emails", email_list)
+    raise TargetError(f"Cible inconnue : {mode}.")
+
+
+def validate_experiment_cohort(cur, target_cohort_id) -> None:
+    """Garde des routes qui créent une campagne sans passer par l'assistant de
+    déploiement : une expérimentation y vise une cohorte existante, pas en
+    pourcentage. Sans cohorte, sa version serait épinglée pour tout le parc.
+    Lève TargetError, avec le message de l'assistant.
+    """
+    has_cohort = target_cohort_id is not None and str(target_cohort_id).strip() != ""
+    validate_deploy_target(cur, target_mode="existing" if has_cohort else "all",
+                           cohort_id=target_cohort_id, experiment=True)
+
+
+def resolve_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
+                          emails: str = "", auto_name: str, auto_description: str = "",
+                          experiment: bool = False) -> int | None:
+    """Cohorte visée par un déploiement, ou None pour « tout le parc ».
+
+    Implémentation unique pour les formulaires de déploiement : contrôle
+    (validate_deploy_target) puis création de la cohorte d'office s'il en faut
+    une. `auto_name` : préfixe de son nom (suffixé par `-<n>pct` ou `-manual`).
+    La cohorte « pourcentage » porte son pourcentage sous la clé `percentage`,
+    celle que lit app.main._resolve_device_cohorts (créée sans, elle ne
+    contenait personne).
+    """
+    spec = validate_deploy_target(cur, target_mode=target_mode, cohort_id=cohort_id,
+                                  percent=percent, emails=emails, experiment=experiment)
+    if spec[0] == "all":
+        return None
+    if spec[0] == "cohort":
+        return spec[1]
+    if spec[0] == "percent":
+        pct = spec[1]
+        return create_cohort(cur, name=f"{auto_name}-{pct}pct",
+                             description=auto_description or f"Auto: {pct}%",
+                             type="percentage", config={"percentage": pct})
+    email_list = spec[1]
+    cid = create_cohort(cur, name=f"{auto_name}-manual",
+                        description=auto_description or f"Auto: {len(email_list)} emails",
+                        type="manual")
+    add_members(cur, cid, [("email", e) for e in email_list])
+    return cid
 
 
 def delete_cohort(cur, cohort_id: int) -> bool:

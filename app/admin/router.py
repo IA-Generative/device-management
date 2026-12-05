@@ -5,6 +5,7 @@ Architecture: routes delegate to services, never run SQL directly.
 """
 
 import csv
+import html
 import io
 import json
 import logging
@@ -13,6 +14,7 @@ import re
 import time
 import urllib.parse
 import uuid
+import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlencode
@@ -26,8 +28,18 @@ from app.pathsafe import safe_path_join, safe_segment
 from app.resilience import retry_transient
 
 from .. import runtime_config as rcfg
+from ..services import api_keys as api_keys_svc
 from ..services import binaries as binaries_svc
+from ..services import github_releases as github_svc
+from ..services import host_bounds, package_bootstrap, package_config, package_import
 from ..services.crypto import encrypt_secret, secrets_encryption_available
+from ..services.versions import (
+    PRERELEASE_ORDINARY_CODE,
+    nature_label,
+    prerelease_campaign_message,
+    unorderable_version_message,
+    version_nature,
+)
 from ..settings import settings
 from .auth import (
     CLIENT_ID,
@@ -86,6 +98,13 @@ router = APIRouter()
 templates = Jinja2Templates(directory="app/admin/templates")
 
 
+def _form_truthy(value, default: bool = False) -> bool:
+    """Case à cocher / booléen JSON d'un formulaire. Absent ou vide → `default`."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    return str(value).strip().lower() in ("1", "true", "on", "yes")
+
+
 def _get_deploy_environments() -> list[dict]:
     """Return the list of deploy environments from settings."""
     try:
@@ -106,30 +125,28 @@ templates.env.globals["span_label"] = span_label
 
 # ─── dm-config.json helpers ──────────────────────────────────────────────
 
-_PLATFORM_DEFAULTS = {
-    "llm_base_urls": "${{LLM_BASE_URL}}",
-    "llm_default_models": "${{DEFAULT_MODEL_NAME}}",
-    "llm_api_tokens": "${{LLM_API_TOKEN}}",
-    "keycloakIssuerUrl": "${{KEYCLOAK_ISSUER_URL}}",
-    "keycloakRealm": "${{KEYCLOAK_REALM}}",
-    "keycloakClientId": "${{KEYCLOAK_CLIENT_ID}}",
-    "keycloak_redirect_uri": "${{KEYCLOAK_REDIRECT_URI}}",
-    "keycloak_allowed_redirect_uri": "${{KEYCLOAK_ALLOWED_REDIRECT_URI}}",
-}
-_LOCAL_PROFILES = {"local"}
+_PLATFORM_DEFAULTS = package_config.GOVERNED
+_LOCAL_PROFILES = package_config.LOCAL_PROFILES
 
 
 def _apply_platform_defaults(template: dict) -> dict:
-    """Add ${{VAR}} placeholders to server profiles where keys are missing."""
-    for section_name, section in template.items():
-        if section_name in ("configVersion", "default") or section_name in _LOCAL_PROFILES:
-            continue
-        if not isinstance(section, dict):
-            continue
-        for key, placeholder in _PLATFORM_DEFAULTS.items():
-            if section.get(key) is None or section.get(key) == "":
-                section[key] = placeholder
+    """Add ${{VAR}} placeholders to server profiles where keys are missing.
+
+    Édition du gabarit par l'administrateur : seules les clés absentes sont
+    complétées, une valeur qu'il a saisie en dur est respectée. L'import d'un
+    paquet, lui, passe par `_adapt_package_config`.
+    """
+    template, _report = package_config.adapt(template, replace=False)
     return template
+
+
+def _adapt_package_config(template: dict, adapt_config="1") -> tuple[dict, list[dict]]:
+    """Configuration embarquée d'un paquet adaptée à l'instance (issue #107).
+
+    Les valeurs que le DM gouverne sont remplacées par les siennes, sauf si
+    l'administrateur a décoché l'adaptation. Renvoie (gabarit, relevé).
+    """
+    return package_config.adapt(template, replace=_form_truthy(adapt_config, default=True))
 
 
 def _read_dm_manifest(zf) -> dict | None:
@@ -144,18 +161,151 @@ def _read_dm_manifest(zf) -> dict | None:
     return None
 
 
-def _strip_dm_metadata_from_zip(data: bytes) -> bytes:
-    """Remove dm-config.json and dm-manifest.json from a ZIP archive (OXT/XPI/CRX) before storage."""
-    import zipfile
-    strip_names = {"dm-config.json", "dm_config.json", "dm-manifest.json", "dm_manifest.json"}
-    src = zipfile.ZipFile(io.BytesIO(data))
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
-        for item in src.infolist():
-            if item.filename.lower() in strip_names:
-                continue
-            dst.writestr(item, src.read(item.filename))
-    return buf.getvalue()
+def _plugin_aliases(cur, plugin_id) -> list[str]:
+    """Autres noms sous lesquels les postes et la CI désignent ce plugin."""
+    try:
+        cur.execute("SELECT alias FROM plugin_aliases WHERE plugin_id = %s", (plugin_id,))
+        return [row[0] for row in cur.fetchall()]
+    except Exception:
+        logger.warning("alias du plugin %s illisibles", plugin_id, exc_info=True)
+        return []
+
+
+def _prepare_package(data: bytes, keep_bootstrap="", *, slug: str = "", version: str = "",
+                     filename: str = "", build_signature=None, confirm_ref="",
+                     slug_aliases=(), skip_signature="", extension_id: str = "") -> tuple[bytes, dict]:
+    """Paquet tel qu'il sera stocké et servi, et relevé de l'import (issue #133, ADR-0006).
+
+    Vérifie la signature d'origine selon la politique de l'instance, retire
+    dm-config.json / dm-manifest.json (OXT/XPI/CRX), inscrit la liste de DM de
+    l'instance si celle du paquet diffère, dépose l'ancre de confiance et signe le
+    résultat. L'empreinte se calcule sur ce résultat.
+
+    409 : un refus qu'une confirmation lève (paquet à signature embarquée dont la
+    liste diffère, référence d'origine hors liste). 422 : un refus sans appel
+    (signature absente ou invalide, version discordante).
+    """
+    try:
+        return package_import.import_package(
+            data, slug=slug, version=version, filename=filename,
+            build_signature=build_signature, keep_bootstrap=_form_truthy(keep_bootstrap),
+            confirm_ref=_form_truthy(confirm_ref), slug_aliases=slug_aliases,
+            skip_signature=_form_truthy(skip_signature), extension_id=extension_id)
+    except package_bootstrap.SignedPackageMismatch as e:
+        raise HTTPException(409, {"code": "bootstrap_signed", "message": str(e)}) from e
+    except package_import.PackageRefused as e:
+        # 409 : un refus que l'administrateur lève (confirmation, ou exigence décochée).
+        liftable = e.code in (package_import.REF_NOT_ALLOWED, package_import.SIGNATURE_WAIVABLE)
+        raise HTTPException(409 if liftable else 422, {"code": e.code, "message": str(e)}) from e
+    except zipfile.BadZipFile as e:
+        raise HTTPException(400, "Le fichier envoyé n'est pas une archive de plugin lisible.") from e
+
+
+def _import_preview(data: bytes, *, version: str, filename: str, plugin_id: str = "",
+                    build_signature=None) -> tuple[dict | None, dict | None]:
+    """(aperçu de l'import, aperçu de l'adaptation de configuration) pour l'écran d'envoi.
+
+    Lecture seule. Une panne ici ne doit pas empêcher l'envoi : l'import refera
+    les mêmes contrôles, pour de bon.
+    """
+    package_preview = config_preview = None
+    try:
+        slug, aliases = "", []
+        if str(plugin_id).strip().isdigit():
+            conn = get_db_connection()
+            try:
+                with conn.cursor() as cur:
+                    plugin = catalog_svc.get_plugin(cur, int(plugin_id))
+                    slug = (plugin or {}).get("slug") or ""
+                    aliases = _plugin_aliases(cur, int(plugin_id))
+            finally:
+                conn.close()
+        package_preview = package_import.preview(data, slug=slug, version=version, filename=filename,
+                                                 build_signature=build_signature, slug_aliases=aliases)
+        if package_preview.get("nature"):
+            package_preview["nature_label"] = nature_label(package_preview["nature"])
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for entry in zf.namelist():
+                if entry.rsplit("/", 1)[-1].lower() in ("dm-config.json", "dm_config.json"):
+                    template = json.loads(zf.read(entry).decode("utf-8", errors="replace"))
+                    _tpl, report = package_config.adapt(template, replace=True)
+                    digest = package_config.summary(report)
+                    config_preview = {
+                        "replaced": [e for e in report if e["state"] == package_config.REPLACED],
+                        "kept_unknown": [e for e in report if e["state"] == package_config.KEPT_UNKNOWN],
+                        "messages": digest["messages"],
+                    }
+                    break
+    except Exception:
+        logger.warning("aperçu de l'import indisponible", exc_info=True)
+    return package_preview, config_preview
+
+
+def _origin_view(provenance: dict | None, signed: bool) -> dict:
+    """Ce que la fiche d'une version dit de l'origine et de la signature du paquet."""
+    build = (provenance or {}).get("build") or {}
+    status = build.get("status")
+    ref = str(build.get("ref") or "")
+    for prefix in ("refs/heads/", "refs/tags/"):
+        if ref.startswith(prefix):
+            ref = ref[len(prefix):]
+    commit = str(build.get("commit") or "")[:7]
+    labels = {
+        package_import.BUILD_VERIFIED: "Origine vérifiée",
+        package_import.BUILD_UNSIGNED: "Origine non signée",
+        package_import.BUILD_UNVERIFIED: "Origine non vérifiable",
+        package_import.BUILD_UNCHECKED: "Origine non contrôlée",
+    }
+    return {
+        "known": provenance is not None,
+        "status": status,
+        "label": labels.get(status, "Origine non relevée"),
+        "ref": ref, "commit": commit,
+        "repository": build.get("repository") or "",
+        "ref_confirmed": bool(build.get("ref_confirmed")),
+        # Importé sans signature d'origine, exigence levée par l'administrateur.
+        "waived": bool(build.get("waived")),
+        "signed": bool(signed),
+        # Release GitHub dont le paquet a été tiré (issue #108), s'il en vient.
+        "github": (provenance or {}).get("github") or None,
+    }
+
+
+def _note_config_report(info: dict | None, report: list[dict]) -> None:
+    """Joint au relevé de l'import ce que l'adaptation de la configuration a changé (issue #107)."""
+    if info is None or not report:
+        return
+    digest = package_config.summary(report)
+    info["config"] = {k: digest[k] for k in ("replaced", "kept_unknown", "kept")}
+    info["notes"] = list(info.get("notes") or []) + digest["messages"]
+
+
+async def _signature_input(value) -> bytes | str | dict | None:
+    """Enveloppe de signature d'origine reçue d'un formulaire (fichier ou texte) ou d'un corps JSON."""
+    if value is None or value == "":
+        return None
+    if hasattr(value, "read"):
+        content = await value.read()
+        return content or None
+    return value
+
+
+def _bootstrap_audit(info: dict | None) -> dict:
+    """Ce que le journal d'audit retient du relevé (jamais l'enveloppe elle-même)."""
+    info = info or {}
+    build = info.get("build") or {}
+    out = {"status": info.get("status"), "package_urls": info.get("package_urls"),
+           "served_urls": info.get("served_urls")}
+    if build:
+        out["build"] = {k: build.get(k) for k in ("status", "keyid", "repository", "ref", "commit",
+                                                    "ref_allowed", "ref_confirmed", "waived")
+                        if build.get(k) is not None}
+    if info.get("upstream"):
+        out["upstream_sha256"] = info["upstream"].get("sha256")
+    if info.get("github"):
+        out["github"] = {k: info["github"].get(k) for k in ("repository", "tag", "asset")}
+    out["signed"] = info.get("signature") is not None
+    return out
 
 
 # ─── OIDC callback / logout ──────────────────────────────────────────────
@@ -584,6 +734,145 @@ async def api_device_activity(request: Request, client_uuid: str):
 
 # ─── Cohorts ──────────────────────────────────────────────────────────────
 
+# ─── Clés d'API personnelles ─────────────────────────────────────────────
+
+def _api_keys_page(request: Request, *, new_token: str = "", new_key: dict | None = None,
+                   error: str = "", form: dict | None = None, status_code: int = 200):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            keys = api_keys_svc.list_keys(cur)
+            cur.execute("SELECT slug FROM plugins WHERE status = 'active' ORDER BY slug")
+            plugin_slugs = [row[0] for row in cur.fetchall()]
+    finally:
+        conn.close()
+    session = getattr(request.state, "admin_session", {}) or {}
+    response = templates.TemplateResponse(request, "api_keys.html", {
+        "request": request, "keys": keys, "plugin_slugs": plugin_slugs,
+        "new_token": new_token, "new_key": new_key, "error": error,
+        "form": form or {"owner_email": session.get("email", ""), "ttl_days": api_keys_svc.DEFAULT_TTL_DAYS,
+                         "scopes": ["read", "write"], "plugins": "", "label": ""},
+        "max_ttl_days": api_keys_svc.MAX_TTL_DAYS,
+        "public_base": (os.environ.get("PUBLIC_BASE_URL") or "").rstrip("/"),
+    }, status_code=status_code)
+    # La page peut porter une clé en clair : elle ne doit rester dans aucun cache.
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.get("/api-keys", response_class=HTMLResponse)
+@require_admin
+async def api_keys_list(request: Request):
+    return _api_keys_page(request)
+
+
+@router.post("/api-keys", response_class=HTMLResponse)
+@require_admin
+async def api_keys_create(request: Request, label: str = Form(""), owner_email: str = Form(""),
+                          ttl_days: str = Form(""), plugins: str = Form(""),
+                          scope_read: str = Form(""), scope_write: str = Form("")):
+    """Crée une clé et l'affiche UNE fois. Session d'administration seulement :
+    une clé d'API ne peut pas en créer une autre."""
+    scopes = [s for s, on in (("read", scope_read), ("write", scope_write)) if _form_truthy(on)]
+    # La page envoie le formulaire par fetch (les POST natifs peuvent être filtrés en
+    # amont) et affiche elle-même la clé ; sans script, la page est rendue par le serveur.
+    wants_json = "application/json" in (request.headers.get("accept") or "")
+    form = {"label": label, "owner_email": owner_email, "ttl_days": ttl_days, "plugins": plugins, "scopes": scopes}
+    actor = getattr(request.state, "admin_session", {}) or {}
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            try:
+                token, row = api_keys_svc.create(
+                    cur, label=label, owner_email=owner_email, scopes=scopes, plugins=plugins,
+                    ttl_days=ttl_days or api_keys_svc.DEFAULT_TTL_DAYS, created_by=actor.get("email") or "")
+            except api_keys_svc.ApiKeyInputError as e:
+                conn.rollback()
+                if wants_json:
+                    return JSONResponse({"error": str(e)}, status_code=400)
+                return _api_keys_page(request, error=str(e), form=form, status_code=400)
+            audit_log(cur, actor=actor, action="api_key.create", resource_type="api_key",
+                      resource_id=str(row["id"]),
+                      payload={"key_id": row["key_id"], "label": row["label"], "owner_email": row["owner_email"],
+                               "scopes": row["scopes"], "plugins": row["plugins"],
+                               "expires_at": row["expires_at"].isoformat()},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.error("api key create failed: %s", e)
+        raise HTTPException(400, "Création de la clé impossible.") from e
+    finally:
+        conn.close()
+    if wants_json:
+        return JSONResponse({"token": token, "label": row["label"],
+                             "expires_at": row["expires_at"].strftime("%d/%m/%Y")},
+                            headers={"Cache-Control": "no-store"})
+    return _api_keys_page(request, new_token=token, new_key=row)
+
+
+@router.post("/api-keys/{key_pk}/renew")
+@require_admin
+async def api_keys_renew(request: Request, key_pk: int, ttl_days: str = Form(""), rotate: str = Form("")):
+    """Renouvelle une clé : nouvelle échéance, et nouveau secret si demandé (affiché UNE fois).
+
+    Répond en JSON : la page affiche elle-même la nouvelle clé.
+    """
+    actor = getattr(request.state, "admin_session", {}) or {}
+    do_rotate = _form_truthy(rotate)
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            try:
+                token, row = api_keys_svc.renew(
+                    cur, key_pk, ttl_days=ttl_days or api_keys_svc.DEFAULT_TTL_DAYS, rotate=do_rotate,
+                    renewed_by=actor.get("email") or "")
+            except api_keys_svc.ApiKeyInputError as e:
+                conn.rollback()
+                return JSONResponse({"error": str(e)}, status_code=400)
+            if row is None:
+                conn.rollback()
+                return JSONResponse({"error": "Clé introuvable."}, status_code=404)
+            audit_log(cur, actor=actor, action="api_key.renew", resource_type="api_key",
+                      resource_id=str(key_pk),
+                      payload={"key_id": row["key_id"], "label": row["label"], "owner_email": row["owner_email"],
+                               "rotated": do_rotate, "expires_at": row["expires_at"].isoformat()},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.error("api key renew failed: %s", e)
+        raise HTTPException(400, "Renouvellement de la clé impossible.") from e
+    finally:
+        conn.close()
+    return JSONResponse({"token": token, "label": row["label"], "rotated": do_rotate,
+                         "expires_at": row["expires_at"].strftime("%d/%m/%Y")},
+                        headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api-keys/{key_pk}/revoke")
+@require_admin
+async def api_keys_revoke(request: Request, key_pk: int):
+    actor = getattr(request.state, "admin_session", {}) or {}
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            row = api_keys_svc.revoke(cur, key_pk, revoked_by=actor.get("email") or "")
+            if not row:
+                raise HTTPException(404, "Clé introuvable")
+            audit_log(cur, actor=actor, action="api_key.revoke", resource_type="api_key",
+                      resource_id=str(key_pk),
+                      payload={"key_id": row["key_id"], "label": row["label"], "owner_email": row["owner_email"]},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+        return RedirectResponse("/admin/api-keys?revoked=1", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 @router.get("/cohorts", response_class=HTMLResponse)
 @require_admin
 async def cohorts_list(request: Request):
@@ -601,23 +890,19 @@ async def cohorts_list(request: Request):
 @router.post("/cohorts")
 @require_admin
 async def cohorts_create(request: Request, name: str = Form(...),
-                         type: str = Form(...), description: str = Form(""),
+                         type: str = Form("manual"), description: str = Form(""),
                          members: str = Form("")):
+    # Les autres types exigent une configuration que cet écran ne saisit pas :
+    # créés ici, ils n'admettaient personne.
+    if type != "manual":
+        raise HTTPException(400, "Cet écran ne crée que des cohortes manuelles.")
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             cohort_id = cohorts_svc.create_cohort(
                 cur, name=name, description=description, type=type,
             )
-            if type == "manual" and members.strip():
-                member_list = []
-                for line in members.strip().splitlines():
-                    val = line.strip()
-                    if not val:
-                        continue
-                    id_type = "client_uuid" if "-" in val and len(val) > 30 else "email"
-                    member_list.append((id_type, val))
-                cohorts_svc.add_members(cur, cohort_id, member_list)
+            cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
 
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.create",
@@ -658,14 +943,7 @@ async def cohort_add_members(request: Request, cohort_id: int,
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            member_list = []
-            for line in members.strip().splitlines():
-                val = line.strip()
-                if not val:
-                    continue
-                id_type = "client_uuid" if "-" in val and len(val) > 30 else "email"
-                member_list.append((id_type, val))
-            count = cohorts_svc.add_members(cur, cohort_id, member_list)
+            count = cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.add_members",
                       resource_type="cohort", resource_id=str(cohort_id),
@@ -901,6 +1179,7 @@ async def artifact_upload(request: Request,
                           platform_variant: str = Form(""),
                           version: str = Form(...),
                           changelog_url: str = Form(""),
+                          keep_bootstrap: str = Form(""),
                           binary: UploadFile = File(...)):
     # Validate extension
     error = artifacts_svc.validate_upload(binary.filename or "", binary.size or 0)
@@ -911,6 +1190,16 @@ async def artifact_upload(request: Request,
     if len(data) > artifacts_svc.MAX_UPLOAD_SIZE:
         return HTMLResponse('<div class="dm-flash dm-flash--error">Fichier trop volumineux (>100 Mo)</div>')
 
+    # Liste de DM du paquet alignée sur l'instance avant le calcul d'empreinte (issue #133).
+    bootstrap_info = None
+    try:
+        data, bootstrap_info = package_import.import_package(
+            data, version=version, filename=binary.filename or "",
+            keep_bootstrap=_form_truthy(keep_bootstrap))
+    except (package_bootstrap.SignedPackageMismatch, package_import.PackageRefused) as e:
+        return HTMLResponse(f'<div class="dm-flash dm-flash--error">{html.escape(str(e))}</div>')
+    except zipfile.BadZipFile:
+        logger.warning("artifact upload: archive illisible, stockée telle quelle")
     checksum = artifacts_svc.compute_checksum(data)
 
     # Store locally + push to DM API pods. Assainir chaque composant
@@ -933,7 +1222,7 @@ async def artifact_upload(request: Request,
             artifact_id = artifacts_svc.create_artifact(
                 cur, device_type=device_type, platform_variant=platform_variant,
                 version=version, s3_path=local_path, checksum=checksum,
-                changelog_url=changelog_url or None,
+                changelog_url=changelog_url or None, bootstrap_info=bootstrap_info,
             )
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="artifact.upload",
@@ -1022,6 +1311,13 @@ async def campaign_create(request: Request,
     try:
         actor = getattr(request.state, "admin_session", {})
         with conn.cursor() as cur:
+            # Rattacher la campagne à son plugin, comme l'écran d'envoi et l'API
+            # (issue #132). Sans plugin_id, elle n'était appariée que par le type
+            # de l'artefact et n'apparaissait pas dans les déploiements du plugin.
+            plugin_id = campaigns_svc.plugin_id_for_artifact(
+                cur, int(artifact_id) if artifact_id else None)
+            if is_experiment:
+                cohorts_svc.validate_experiment_cohort(cur, target_cohort_id)
             campaign_id = campaigns_svc.create_campaign(
                 cur,
                 name=name, description=description, type="plugin_update",
@@ -1034,6 +1330,7 @@ async def campaign_create(request: Request,
                 created_by=actor.get("email"),
                 is_experiment=is_experiment,
                 priority=priority,
+                plugin_id=plugin_id,
             )
             audit_log(cur, actor=actor, action="campaign.create",
                       resource_type="campaign", resource_id=str(campaign_id),
@@ -1060,8 +1357,15 @@ async def campaign_detail(request: Request, campaign_id: int):
                 raise HTTPException(404, "Campagne non trouvee")
             stats = campaigns_svc.get_campaign_stats(cur, campaign_id)
             events = campaigns_svc.get_campaign_events(cur, campaign_id)
+            try:
+                reach = campaigns_svc.campaign_reach(cur, campaign_id)
+            except Exception:
+                conn.rollback()
+                logger.warning("campaign_reach indisponible pour %s", campaign_id, exc_info=True)
+                reach = None
         return templates.TemplateResponse(request, "campaign_detail.html", {
             "request": request, "campaign": campaign, "stats": stats, "events": events,
+            "reach": reach,
         })
     finally:
         conn.close()
@@ -1157,6 +1461,9 @@ async def campaign_rollback(request: Request, campaign_id: int):
 DEVICE_TYPES = [
     {"id": "libreoffice", "label": "LibreOffice", "ext": ".oxt"},
     {"id": "matisse", "label": "Thunderbird (Matisse)", "ext": ".xpi"},
+    # Thunderbird 31 : plugin distinct de matisse, car le DM range tout Thunderbird
+    # < 78 dans la variante tb60 (issue #62). Le paquet le déclare dans dm-manifest.json.
+    {"id": "pablo", "label": "Thunderbird 31 (Pablo)", "ext": ".xpi"},
     {"id": "firefox", "label": "Firefox", "ext": ".xpi"},
     {"id": "chrome", "label": "Chrome / Chromium", "ext": ".crx"},
     {"id": "edge", "label": "Microsoft Edge", "ext": ".crx"},
@@ -1172,11 +1479,16 @@ async def deploy_wizard(request: Request):
         with conn.cursor() as cur:
             cohort_list = cohorts_svc.list_cohorts(cur)
             artifact_list = artifacts_svc.list_artifacts(cur)
+            cur.execute("SELECT id, slug, name, device_type FROM plugins "
+                        "WHERE status = 'active' ORDER BY device_type, name")
+            catalog_plugins = [dict(zip(("id", "slug", "name", "device_type"), r, strict=False))
+                               for r in cur.fetchall()]
         return templates.TemplateResponse(request, "deploy_wizard.html", {
             "request": request,
             "device_types": DEVICE_TYPES,
             "cohorts": cohort_list,
             "artifacts": artifact_list,
+            "catalog_plugins": catalog_plugins,
             "mode": "wizard",
         })
     finally:
@@ -1185,16 +1497,35 @@ async def deploy_wizard(request: Request):
 
 @router.post("/api/deploy/extract-version")
 @require_admin
-async def api_extract_version(request: Request, binary: UploadFile = File(...)):
-    """Extract version from plugin package (ZIP: .xpi, .oxt, .crx)."""
+async def api_extract_version(request: Request, binary: UploadFile | None = File(None),
+                              signature: UploadFile | None = File(None),
+                              plugin_id: str = Form(""), upload_id: str = Form("")):
+    """Extract version from plugin package (ZIP: .xpi, .oxt, .crx).
+
+    Rend aussi l'aperçu de l'import (clé `package` : nature, contrôle d'origine,
+    refus éventuel) et ce que l'adaptation de la configuration remplacerait
+    (clé `config`), sans rien stocker.
+
+    Le paquet est le fichier joint (`binary`) ou, à défaut, un dépôt déjà fait
+    côté serveur (`upload_id` : paquet tiré d'une release GitHub, issue #108),
+    lu sans être consommé.
+    """
     import io
     import re
     import zipfile
 
-    data = await binary.read()
+    if binary is not None:
+        data = await binary.read()
+        filename = binary.filename or ""
+    elif upload_id:
+        deposited = _read_upload(upload_id, consume=False)
+        if not deposited:
+            raise HTTPException(404, "Paquet introuvable : relancez l'import depuis GitHub.")
+        data, filename = deposited
+    else:
+        raise HTTPException(400, "Missing binary file")
     version = None
     dm_manifest = None
-    filename = binary.filename or ""
 
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -1305,10 +1636,18 @@ async def api_extract_version(request: Request, binary: UploadFile = File(...)):
                 release_notes = "\n".join(f"- {c}" for c in entry.get("changes", []))
                 break
 
+    package_preview, config_preview = _import_preview(
+        data, version=version or "", filename=filename, plugin_id=plugin_id,
+        build_signature=await _signature_input(signature))
+
     return JSONResponse({
         "version": version or "",
         "source": source,
+        "package": package_preview,
+        "config": config_preview,
         "device_type": device_type,
+        # Slug déclaré par le paquet : l'assistant présélectionne ce plugin (issue #62).
+        "slug": str((dm_manifest or {}).get("slug") or "") if isinstance(dm_manifest, dict) else "",
         "valid": len(errors) == 0,
         "is_valid_zip": is_valid_zip,
         "file_size": file_size,
@@ -1317,6 +1656,48 @@ async def api_extract_version(request: Request, binary: UploadFile = File(...)):
         "warnings": warnings,
         "release_notes": release_notes,
     })
+
+
+def _host_target(min_host_version, max_host_version, platform_variant="") -> dict:
+    """Bornes d'hôte d'un binaire envoyé et sa variante, vérifiées (400 sinon).
+
+    {variant, min, max} : `variant` est celle donnée ou celle dérivée des bornes
+    (app.services.host_bounds), sûre dans un nom de fichier.
+    """
+    try:
+        low, high = host_bounds.normalize(min_host_version, max_host_version)
+    except host_bounds.HostBoundsError as e:
+        raise HTTPException(400, str(e)) from e
+    variant = host_bounds.variant(platform_variant, low, high)
+    if variant:
+        variant = safe_segment(variant, "platform_variant")
+    return {"variant": variant, "min": low, "max": high}
+
+
+def _resolve_deploy_plugin(cur, device_type: str, plugin_id: str) -> dict | None:
+    """Plugin du catalogue que vise un envoi par l'assistant de déploiement (issue #62).
+
+    Choisi dans le formulaire, ou déduit quand un seul plugin actif porte ce type.
+    Plusieurs plugins actifs de ce type sans choix : refus, plutôt que de rattacher
+    le paquet au plus récent. Aucun : None (artefact sans plugin, comme avant).
+    """
+    plugin_id = (plugin_id or "").strip()
+    if plugin_id:
+        if not plugin_id.isdigit():
+            raise HTTPException(400, "Plugin du catalogue invalide")
+        cur.execute("SELECT id, slug FROM plugins WHERE id = %s AND device_type = %s AND status <> 'removed'",
+                    (int(plugin_id), device_type))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(400, f"Ce plugin du catalogue n'est pas de type {device_type}.")
+        return {"id": row[0], "slug": row[1]}
+    cur.execute("SELECT id, slug FROM plugins WHERE device_type = %s AND status = 'active' ORDER BY id",
+                (device_type,))
+    rows = cur.fetchall()
+    if len(rows) > 1:
+        raise HTTPException(400, f"Plusieurs plugins du catalogue sont de type {device_type} "
+                                 f"({', '.join(r[1] for r in rows)}) : choisissez le plugin.")
+    return {"id": rows[0][0], "slug": rows[0][1]} if rows else None
 
 
 @router.post("/deploy/create")
@@ -1332,77 +1713,118 @@ async def deploy_create(request: Request,
                         stage_hours: str = Form("24"),
                         name: str = Form(""),
                         rollback_artifact_id: str = Form(""),
+                        confirm_overwrite: str = Form(""),
+                        keep_bootstrap: str = Form(""),
+                        confirm_ref: str = Form(""),
+                        confirm_prerelease: str = Form(""),
+                        adapt_config: str = Form("1"),
+                        plugin_id: str = Form(""),
+                        min_host_version: str = Form(""),
+                        max_host_version: str = Form(""),
+                        signature: UploadFile | None = File(None),
                         binary: UploadFile = File(...)):
     # 1. Upload artifact
     error = artifacts_svc.validate_upload(binary.filename or "", binary.size or 0)
     if error:
         raise HTTPException(400, error)
+    # Plage de versions de l'hôte que ce binaire sert (facultative) : le paquet
+    # Thunderbird 31 et le paquet Thunderbird 60 d'un même numéro coexistent.
+    host = _host_target(min_host_version, max_host_version)
 
     data = await binary.read()
     if len(data) > artifacts_svc.MAX_UPLOAD_SIZE:
         raise HTTPException(400, "Fichier trop volumineux (>100 Mo)")
 
+    # Plugin du catalogue visé (issue #62) : l'artefact, la campagne, le modèle de
+    # configuration et le changelog sont les siens, pas ceux de tout le type.
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            deploy_plugin = _resolve_deploy_plugin(cur, device_type, plugin_id)
+    finally:
+        conn.close()
+    _plugin_slug = deploy_plugin["slug"] if deploy_plugin else ""
+
     # Extract dm-config.json and dm-manifest.json from the package before stripping
     deploy_config_template = None
     deploy_dm_manifest = None
+    config_report: list[dict] = []
     try:
         import zipfile
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            for name in zf.namelist():
-                basename = name.rsplit("/", 1)[-1].lower()
+            # « entry », pas « name » : la boucle écrasait le champ « Nom du
+            # déploiement », et le fichier stocké prenait le nom de la dernière
+            # entrée de l'archive (chemin inexistant dès qu'elle est dans un dossier).
+            for entry in zf.namelist():
+                basename = entry.rsplit("/", 1)[-1].lower()
                 if basename in ("dm-config.json", "dm_config.json"):
-                    raw = zf.read(name).decode("utf-8", errors="replace")
+                    raw = zf.read(entry).decode("utf-8", errors="replace")
                     deploy_config_template = json.loads(raw)
-                    deploy_config_template = _apply_platform_defaults(deploy_config_template)
+                    deploy_config_template, config_report = _adapt_package_config(
+                        deploy_config_template, adapt_config)
                 elif basename in ("dm-manifest.json", "dm_manifest.json"):
-                    raw = zf.read(name).decode("utf-8", errors="replace")
+                    raw = zf.read(entry).decode("utf-8", errors="replace")
                     deploy_dm_manifest = json.loads(raw)
     except Exception:
         pass
 
     # Strip dm-config.json from the binary before storage (users shouldn't see placeholders)
-    data = _strip_dm_metadata_from_zip(data)
+    # et inscrire la liste de DM de l'instance (issue #133).
+    _ext = os.path.splitext(binary.filename or "")[1] or ".oxt"
+    # Fichier au nom du plugin quand il est connu : deux plugins de même type ne
+    # s'écrasent pas sur disque, et le nom suit celui de la fiche du catalogue.
+    _safe_name = (_plugin_slug or name or device_type).strip().lower().replace(" ", "-")
+    _variant_part = f"-{host['variant']}" if host["variant"] else ""
+    data, bootstrap_info = _prepare_package(
+        data, keep_bootstrap, version=version, filename=f"{_safe_name}-{version}{_variant_part}{_ext}",
+        build_signature=await _signature_input(signature), confirm_ref=confirm_ref)
+    _note_config_report(bootstrap_info, config_report)
 
     checksum = artifacts_svc.compute_checksum(data)
     binaries_dir = os.getenv("DM_LOCAL_BINARIES_DIR", "/data/content/binaries")
-    _ext = os.path.splitext(binary.filename or "")[1] or ".oxt"
-    _safe_name = (name or device_type).strip().lower().replace(" ", "-")
-    rel_path = f"{device_type}/{_safe_name}-{version}{_ext}"
-    os.makedirs(f"{binaries_dir}/{device_type}", exist_ok=True)
+    rel_path = f"{device_type}/{_safe_name}-{version}{_variant_part}{_ext}"
     local_path = f"{binaries_dir}/{rel_path}"
-    with open(local_path, "wb") as f:
-        f.write(data)
 
     conn = get_db_connection()
     try:
         actor = getattr(request.state, "admin_session", {})
         with conn.cursor() as cur:
-            artifact_id = artifacts_svc.create_artifact(
-                cur, device_type=device_type, platform_variant="",
-                version=version, s3_path=local_path, checksum=checksum,
-            )
+            # Contrôles AVANT d'écrire le binaire (issue #132) : un refus ne doit
+            # pas laisser sur disque un fichier que la base ne connaît pas.
+            unreadable = unorderable_version_message(version)
+            if unreadable:
+                raise HTTPException(400, unreadable)
+            # Pré-version en campagne ordinaire sur une production (issue #106).
+            prerelease_warning = prerelease_campaign_message(version, os.getenv("DM_APP_ENV", ""))
+            if prerelease_warning and not _form_truthy(confirm_prerelease):
+                raise HTTPException(409, {"code": PRERELEASE_ORDINARY_CODE, "message": prerelease_warning})
+            try:
+                overwritten = artifacts_svc.check_overwrite(
+                    cur, device_type=device_type, platform_variant=host["variant"], version=version,
+                    checksum=checksum, confirmed=_form_truthy(confirm_overwrite),
+                    plugin_id=deploy_plugin["id"] if deploy_plugin else None)
+            except artifacts_svc.ArtifactConflict as e:
+                raise HTTPException(409, str(e)) from e
+            # 2. Cohort — cible incomplète refusée (cohorts_svc.resolve_deploy_target).
+            try:
+                target_cohort_id = cohorts_svc.resolve_deploy_target(
+                    cur, target_mode=target_mode, cohort_id=cohort_id,
+                    percent=percent, emails=emails,
+                    auto_name=f"auto-{device_type}-{version}",
+                    auto_description="Auto-created")
+            except cohorts_svc.TargetError as e:
+                raise HTTPException(400, str(e)) from e
 
-            # 2. Cohort
-            target_cohort_id = None
-            if target_mode == "existing" and cohort_id:
-                target_cohort_id = int(cohort_id)
-            elif target_mode == "percent":
-                pct = max(1, min(100, int(percent)))
-                cid = cohorts_svc.create_cohort(
-                    cur, name=f"auto-{device_type}-{version}-{pct}pct",
-                    description=f"Auto-created: {pct}% rollout", type="percentage",
-                )
-                target_cohort_id = cid
-            elif target_mode == "emails":
-                email_list = [e.strip() for e in emails.strip().splitlines() if e.strip()]
-                if email_list:
-                    cid = cohorts_svc.create_cohort(
-                        cur, name=f"auto-{device_type}-{version}-manual",
-                        description=f"Auto-created: {len(email_list)} emails",
-                        type="manual",
-                    )
-                    cohorts_svc.add_members(cur, cid, [("email", e) for e in email_list])
-                    target_cohort_id = cid
+            os.makedirs(f"{binaries_dir}/{device_type}", exist_ok=True)
+            with open(local_path, "wb") as f:
+                f.write(data)
+            artifact_id = artifacts_svc.create_artifact(
+                cur, device_type=device_type, platform_variant=host["variant"],
+                version=version, s3_path=local_path, checksum=checksum,
+                bootstrap_info=bootstrap_info,
+                plugin_id=deploy_plugin["id"] if deploy_plugin else None,
+                min_host_version=host["min"], max_host_version=host["max"],
+            )
 
             # 3. Campaign
             rollout_config = None
@@ -1421,12 +1843,7 @@ async def deploy_create(request: Request,
                 urgency = "normal"
 
             campaign_name = name.strip() or f"MaJ {device_type} {version}"
-            # Resolve plugin_id from device_type for auto-completion of older campaigns
-            _deploy_plugin_id = None
-            cur.execute("SELECT id FROM plugins WHERE device_type = %s AND status = 'active' ORDER BY id DESC LIMIT 1", (device_type,))
-            _prow = cur.fetchone()
-            if _prow:
-                _deploy_plugin_id = _prow[0]
+            _deploy_plugin_id = deploy_plugin["id"] if deploy_plugin else None
             campaign_id = campaigns_svc.create_campaign(
                 cur, name=campaign_name, type="plugin_update",
                 artifact_id=artifact_id,
@@ -1440,25 +1857,34 @@ async def deploy_create(request: Request,
 
             # Store dm-config.json template in the plugin record if extracted
             if deploy_config_template:
+                # Le plugin visé seulement ; sans plugin résolu (aucun plugin actif
+                # de ce type), repli historique sur les fiches de ce type.
                 try:
-                    cur.execute(
-                        "UPDATE plugins SET config_template = %s WHERE device_type = %s AND status <> 'removed'",
-                        (json.dumps(deploy_config_template), device_type),
-                    )
+                    if deploy_plugin:
+                        cur.execute("UPDATE plugins SET config_template = %s WHERE id = %s",
+                                    (json.dumps(deploy_config_template), deploy_plugin["id"]))
+                    else:
+                        cur.execute(
+                            "UPDATE plugins SET config_template = %s WHERE device_type = %s AND status <> 'removed'",
+                            (json.dumps(deploy_config_template), device_type),
+                        )
                 except Exception as ct_err:
                     logger.warning("deploy: config_template store failed: %s", ct_err)
                 # Sans cette réconciliation, un upload via ce formulaire admin
                 # (le cas des sites air-gap : DGX/prod-sdid) mettait le template
                 # à jour mais laissait l'onglet Flags vide.
-                try:
-                    cur.execute(
-                        "SELECT slug FROM plugins WHERE device_type = %s AND status <> 'removed' ORDER BY id DESC LIMIT 1",
-                        (device_type,),
-                    )
-                    _row = cur.fetchone()
-                    _slug = _row[0] if _row and _row[0] else device_type
-                except Exception:
-                    _slug = device_type
+                if _plugin_slug:
+                    _slug = _plugin_slug
+                else:
+                    try:
+                        cur.execute(
+                            "SELECT slug FROM plugins WHERE device_type = %s AND status <> 'removed' ORDER BY id DESC LIMIT 1",
+                            (device_type,),
+                        )
+                        _row = cur.fetchone()
+                        _slug = _row[0] if _row and _row[0] else device_type
+                    except Exception:
+                        _slug = device_type
                 flags_svc.safe_reconcile_catalog(
                     cur, plugin_slug=_slug, template=deploy_config_template,
                     actor=actor, source="admin:deploy/create")
@@ -1468,10 +1894,14 @@ async def deploy_create(request: Request,
                 manifest_changelog = deploy_dm_manifest.get("changelog", [])
                 if isinstance(manifest_changelog, list) and manifest_changelog:
                     try:
-                        cur.execute(
-                            "UPDATE plugins SET changelog = %s WHERE device_type = %s",
-                            (json.dumps(manifest_changelog), device_type),
-                        )
+                        if deploy_plugin:
+                            cur.execute("UPDATE plugins SET changelog = %s WHERE id = %s",
+                                        (json.dumps(manifest_changelog), deploy_plugin["id"]))
+                        else:
+                            cur.execute(
+                                "UPDATE plugins SET changelog = %s WHERE device_type = %s",
+                                (json.dumps(manifest_changelog), device_type),
+                            )
                     except Exception as cl_err:
                         logger.warning("deploy: changelog update failed: %s", cl_err)
 
@@ -1479,10 +1909,15 @@ async def deploy_create(request: Request,
                       resource_type="campaign", resource_id=str(campaign_id),
                       payload={"name": campaign_name, "device_type": device_type,
                                "version": version, "deploy_type": deploy_type,
-                               "has_config_template": bool(deploy_config_template)},
+                               "has_config_template": bool(deploy_config_template),
+                               "binary_overwritten": overwritten,
+                               "bootstrap": _bootstrap_audit(bootstrap_info)},
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse(f"/admin/deploy/{campaign_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
         logger.error("deploy create failed: %s", e)
@@ -1637,7 +2072,7 @@ A partir du texte fourni, extrais les informations suivantes au format JSON stri
   "description": "Description detaillee (2-5 phrases)",
   "key_features": ["Tag court 1", "Tag court 2", ...],  // tags metier courts (2-3 mots max) ex: "Redaction IA", "Mode hors-ligne", "SSO Keycloak"
   "category": "productivity|security|communication|tools|other",
-  "device_type": "libreoffice|firefox|chrome|edge|matisse",
+  "device_type": "libreoffice|firefox|chrome|edge|matisse|pablo",
   "changelog": "Changelog extrait si present (format markdown), sinon vide"
 }
 
@@ -1716,16 +2151,35 @@ async def api_upload_chunk(request: Request,
     })
 
 
-def _reassemble_upload(upload_id: str) -> tuple[bytes, str] | None:
-    """Reassemble chunks into a single file. Returns (data, filename) or None."""
-    upload_dir = os.path.join(_CHUNK_DIR, upload_id)
-    if not os.path.isdir(upload_dir):
-        return None
-    meta_path = os.path.join(upload_dir, "_meta.json")
+def _upload_dir(upload_id) -> str:
+    """Dossier d'un dépôt. `upload_id` vient du client : validé avant de servir de chemin."""
+    return safe_path_join(_CHUNK_DIR, safe_segment(str(upload_id or ""), "upload_id"))
+
+
+def _upload_meta(upload_id) -> dict | None:
+    """Métadonnées d'un dépôt (écrites par le serveur), ou None s'il n'existe pas."""
+    meta_path = os.path.join(_upload_dir(upload_id), "_meta.json")
     if not os.path.isfile(meta_path):
         return None
-    with open(meta_path) as f:
-        meta = json.load(f)
+    try:
+        with open(meta_path) as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _read_upload(upload_id, *, consume: bool) -> tuple[bytes, str] | None:
+    """(octets, nom du fichier) d'un dépôt complet, ou None.
+
+    `consume` : le dépôt est supprimé après lecture — sauf un dépôt « persistant »
+    (paquet tiré de GitHub), qui doit survivre à l'aperçu et à un envoi refusé puis
+    confirmé ; celui-là est retiré par `_discard_upload` une fois l'import abouti.
+    """
+    upload_dir = _upload_dir(upload_id)
+    meta = _upload_meta(upload_id)
+    if meta is None:
+        return None
 
     chunks = sorted([f for f in os.listdir(upload_dir) if f != "_meta.json"])
     if len(chunks) < meta.get("total_chunks", 1):
@@ -1736,11 +2190,91 @@ def _reassemble_upload(upload_id: str) -> tuple[bytes, str] | None:
         with open(os.path.join(upload_dir, chunk_name), "rb") as f:
             data += f.read()
 
-    # Cleanup
-    import shutil
-    shutil.rmtree(upload_dir, ignore_errors=True)
+    if consume and not meta.get("persistent"):
+        _discard_upload(upload_id)
 
     return data, meta.get("filename", "upload.bin")
+
+
+def _reassemble_upload(upload_id: str) -> tuple[bytes, str] | None:
+    """Reassemble chunks into a single file. Returns (data, filename) or None."""
+    return _read_upload(upload_id, consume=True)
+
+
+def _discard_upload(upload_id) -> None:
+    import shutil
+    shutil.rmtree(_upload_dir(upload_id), ignore_errors=True)
+
+
+def _deposit_upload(data: bytes, filename: str, **extra) -> str:
+    """Dépose côté serveur un paquet complet, là où `_reassemble_upload` le retrouvera.
+
+    Sert l'import depuis GitHub (issue #108) : le paquet téléchargé par le DM suit
+    ensuite la chaîne de l'envoi manuel, avec le même `upload_id`. Les octets sont
+    écrits tels quels. `extra` (origine du paquet) reste côté serveur : ce que le
+    navigateur renverra n'y change rien.
+    """
+    _purge_stale_deposits()
+    upload_id = uuid.uuid4().hex
+    upload_dir = _upload_dir(upload_id)
+    os.makedirs(upload_dir, exist_ok=True)
+    with open(os.path.join(upload_dir, "000000"), "wb") as f:
+        f.write(data)
+    meta = {"filename": filename, "total_chunks": 1, "upload_id": upload_id,
+            "persistent": True, **extra}
+    with open(os.path.join(upload_dir, "_meta.json"), "w") as f:
+        json.dump(meta, f)
+    return upload_id
+
+
+def _purge_stale_deposits() -> None:
+    """Retire les dépôts persistants abandonnés (assistant fermé sans envoyer)."""
+    import shutil
+    try:
+        names = os.listdir(_CHUNK_DIR)
+    except OSError:
+        return
+    limit = time.time() - _UPLOAD_MAX_AGE
+    for name in names:
+        meta_path = os.path.join(_CHUNK_DIR, name, "_meta.json")
+        try:
+            if os.path.getmtime(meta_path) >= limit:
+                continue
+            with open(meta_path) as f:
+                persistent = bool(json.load(f).get("persistent"))
+        except (OSError, ValueError, AttributeError):
+            continue
+        if persistent:
+            shutil.rmtree(os.path.join(_CHUNK_DIR, name), ignore_errors=True)
+
+
+def _upload_github_origin(upload_id, plugin_id: int) -> dict | None:
+    """Release GitHub d'où vient ce dépôt, si le DM l'a tiré lui-même pour ce plugin.
+
+    L'origine est lue dans les métadonnées écrites par le serveur à l'import, pas
+    dans le corps de la requête : la provenance enregistrée ne se déclare pas.
+    """
+    meta = _upload_meta(upload_id) or {}
+    origin = meta.get("github")
+    if not isinstance(origin, dict):
+        return None
+    if meta.get("plugin_id") != plugin_id:
+        raise HTTPException(400, "Ce paquet a été tiré de GitHub pour un autre plugin.")
+    return origin
+
+
+def _note_github_refusal(plugin_id: int, tag: str, message: str) -> None:
+    """Rend visible sur la fiche le refus d'un paquet tiré de GitHub. Jamais bloquant."""
+    try:
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                github_svc.mark_release(cur, plugin_id, tag, github_svc.STATE_REFUSED, message)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("refus d'import GitHub non noté pour le plugin %s", plugin_id, exc_info=True)
 
 
 @router.post("/api/catalog/suggest")
@@ -2117,12 +2651,17 @@ async def catalog_create(request: Request):
 
             if initial_version and bin_data:
                 try:
-                    bin_data = _strip_dm_metadata_from_zip(bin_data)
-                    checksum = artifacts_svc.compute_checksum(bin_data)
-                    binaries_dir = os.getenv("DM_LOCAL_BINARIES_DIR", "/data/content/binaries")
+                    # Paquet signé à la liste divergente : refusé ici (pas de
+                    # confirmation sur ce formulaire) ; l'envoyer par « Nouvelle version ».
                     # Normalize filename to {slug}-{version}.{ext} for consistent download URLs
                     _ext = os.path.splitext(bin_filename)[1] or ".oxt"
                     norm_filename = f"{slug}-{initial_version}{_ext}"
+                    # Pas de champ de signature sur ce formulaire : en politique
+                    # « require », le paquet est refusé ici ; l'envoyer par « Nouvelle version ».
+                    bin_data, bootstrap_info = package_import.import_package(
+                        bin_data, slug=slug, version=initial_version, filename=norm_filename)
+                    checksum = artifacts_svc.compute_checksum(bin_data)
+                    binaries_dir = os.getenv("DM_LOCAL_BINARIES_DIR", "/data/content/binaries")
                     rel_path = f"{device_type}/{norm_filename}"
                     os.makedirs(f"{binaries_dir}/{device_type}", exist_ok=True)
                     local_path = f"{binaries_dir}/{rel_path}"
@@ -2131,6 +2670,7 @@ async def catalog_create(request: Request):
                     artifact_id = artifacts_svc.create_artifact(
                         cur, device_type=device_type, platform_variant="",
                         version=initial_version, s3_path=local_path, checksum=checksum,
+                        bootstrap_info=bootstrap_info, plugin_id=plugin_id,
                     )
                     catalog_svc.create_version(
                         cur, plugin_id=plugin_id, version=initial_version,
@@ -2141,6 +2681,10 @@ async def catalog_create(request: Request):
                         status="published",
                     )
                     version_created = initial_version
+                except (package_import.PackageRefused, package_bootstrap.SignedPackageMismatch) as refused:
+                    # Un paquet refusé n'est pas une panne : rien n'est créé, et
+                    # l'administrateur lit pourquoi (au lieu d'un plugin sans version).
+                    raise HTTPException(422, str(refused)) from refused
                 except Exception as ver_err:
                     logger.warning("auto-version creation failed: %s", ver_err)
 
@@ -2151,6 +2695,9 @@ async def catalog_create(request: Request):
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse(f"/admin/catalog/{plugin_id}?created=1", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
         logger.error("plugin create failed: %s", e)
@@ -2161,7 +2708,8 @@ async def catalog_create(request: Request):
 
 @router.get("/catalog/{plugin_id}", response_class=HTMLResponse)
 @require_admin
-async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "versions"):
+async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "versions",
+                                bootstrap_notice: int = 0):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -2169,6 +2717,43 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
             if not plugin:
                 raise HTTPException(404, "Plugin non trouve")
             versions = catalog_svc.list_versions(cur, plugin_id)
+            _instance_dm = package_bootstrap.instance_urls()
+            _bootstrap_notice = None
+            _public_base = (os.environ.get("PUBLIC_BASE_URL") or "").rstrip("/")
+            # Un binaire par plage de versions de l'hôte : listés sous la version,
+            # avec leurs bornes, dès qu'au moins un est borné.
+            _binaries = catalog_svc.list_version_binaries(cur, [_v["id"] for _v in versions])
+            _host = host_bounds.host_name(plugin.get("device_type"))
+            for _v in versions:
+                _bins = _binaries.get(_v["id"], [])
+                if any(b["min_host_version"] or b["max_host_version"] for b in _bins):
+                    for b in _bins:
+                        b["host_label"] = (host_bounds.label(b["min_host_version"], b["max_host_version"], _host)
+                                           or f"{_host} : toutes versions")
+                    _v["host_binaries"] = _bins
+                else:
+                    _v["host_binaries"] = []
+                # Nature, origine et signature du paquet (issue #106, ADR-0006).
+                _v["nature"] = version_nature(_v.get("version"))
+                _v["nature_label"] = nature_label(_v["nature"])
+                _v["origin"] = _origin_view(_v.get("provenance"), _v.get("signed"))
+                _v["trial_link"] = (f"{_public_base}/catalog/{plugin['slug']}?exp={urllib.parse.quote(_v['tag'])}"
+                                    if _v.get("tag") and _v.get("status") == "experimental" else "")
+                _v["diffusion"] = []
+                # Forme non reconnue : aucune campagne ordinaire ne la servira (issue #132).
+                _v["unorderable"] = unorderable_version_message(_v.get("version")) is not None
+                # Liste de DM que porte le paquet (issue #133) : relevée à l'envoi ;
+                # pour un paquet antérieur, lue dans le fichier s'il est sur ce disque.
+                try:
+                    _v["bootstrap"] = package_bootstrap.describe(
+                        _v.get("bootstrap_info") or package_bootstrap.inspect_file(_v.get("s3_path")),
+                        _instance_dm)
+                except Exception:
+                    logger.warning("relevé de liste de DM indisponible pour la version %s",
+                                   _v.get("version"), exc_info=True)
+                    _v["bootstrap"] = None
+                if bootstrap_notice and _v.get("id") == bootstrap_notice:
+                    _bootstrap_notice = _v["bootstrap"]
             try:
                 general_version = catalog_svc.get_general_version(cur, plugin_id)
             except Exception:
@@ -2199,6 +2784,15 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
             # Aliases
             cur.execute("SELECT alias FROM plugin_aliases WHERE plugin_id = %s ORDER BY alias", (plugin_id,))
             aliases = [r[0] for r in cur.fetchall()]
+            # Releases disponibles sur GitHub (issue #108) : lecture du relevé tenu
+            # par le worker, aucun appel réseau ici.
+            try:
+                github = github_svc.view(cur, plugin)
+            except Exception:
+                # Schéma pas encore à jour (tables absentes) : la page reste lisible.
+                conn.rollback()
+                logger.warning("relevé GitHub indisponible pour le plugin %s", plugin_id, exc_info=True)
+                github = None
         features = plugin.get("key_features") or []
         if isinstance(features, str):
             features = json.loads(features)
@@ -2237,14 +2831,27 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
             cohort_list = cohorts_svc.list_cohorts(cur2)
             # Deployments for this plugin
             cur2.execute("""
-                SELECT c.*, pv.version
+                SELECT c.*, pv.version, co.name AS cohort_name, co.type AS cohort_type
                 FROM campaigns c
                 LEFT JOIN plugin_versions pv ON pv.id = c.version_id
+                LEFT JOIN cohorts co ON co.id = c.target_cohort_id
                 WHERE c.plugin_id = %s
                 ORDER BY c.created_at DESC LIMIT 50
             """, (plugin_id,))
             dep_cols = [d[0] for d in cur2.description]
             deployments = [dict(zip(dep_cols, r, strict=False)) for r in cur2.fetchall()]
+            # « Qui reçoit quoi » : les campagnes vivantes de chaque version.
+            _by_version = {_v["id"]: _v for _v in versions}
+            for d in deployments:
+                _v = _by_version.get(d.get("version_id"))
+                if _v is not None and d.get("status") in ("active", "paused"):
+                    _v["diffusion"].append({
+                        "campaign_id": d["id"], "status": d["status"],
+                        "is_experiment": bool(d.get("is_experiment")),
+                        "restart_required": bool(d.get("restart_required")),
+                        "cohort_id": d.get("target_cohort_id"), "cohort_name": d.get("cohort_name"),
+                        "cohort_type": d.get("cohort_type"),
+                    })
             # Add progress_pct
             for d in deployments:
                 try:
@@ -2252,9 +2859,25 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
                     d["progress_pct"] = s.get("progress_pct", 0)
                 except Exception:
                     d["progress_pct"] = 0
+                # Postes éligibles (issue #132) : une campagne « Actif » qui ne
+                # sert personne doit se voir. Seulement pour celles qui vivent.
+                if d.get("status") in ("active", "paused"):
+                    try:
+                        d["reach"] = campaigns_svc.campaign_reach(cur2, d["id"])
+                    except Exception:
+                        conn.rollback()
+                        logger.warning("campaign_reach indisponible pour %s", d["id"], exc_info=True)
+            # La version générale est-elle portée par une campagne active ?
+            try:
+                general_coverage = campaigns_svc.general_version_coverage(cur2, plugin_id)
+            except Exception:
+                conn.rollback()
+                general_coverage = None
         return templates.TemplateResponse(request, "catalog_plugin.html", {
             "request": request, "plugin": plugin, "versions": versions,
             "general_version": general_version,
+            "general_coverage": general_coverage,
+            "bootstrap_notice": _bootstrap_notice, "instance_dm": _instance_dm,
             "stats": stats, "installations": installations,
             "artifacts": artifact_list, "features": features,
             "env_overrides": env_overrides, "kc_clients": kc_clients,
@@ -2265,6 +2888,7 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
             "deploy_environments": deploy_environments,
             "cohorts": cohort_list,
             "deployments": deployments,
+            "github": github,
             "tab": tab, "timeago": timeago,
         })
     finally:
@@ -2277,44 +2901,83 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
 _EXTENSION_ID_RE = re.compile(r"[A-Za-z0-9._@{}-]{1,64}")
 
 
+def _changelog_saisi(texte: str) -> str:
+    """Changelog saisi dans un formulaire → valeur JSON de la colonne plugins.changelog.
+
+    Un tableau JSON est gardé tel quel ; un autre texte devient une seule entrée,
+    comme à la création ; un champ vide, une liste vide.
+    """
+    texte = (texte or "").strip()
+    if not texte:
+        return "[]"
+    try:
+        valeur = json.loads(texte)
+    except ValueError:
+        valeur = None
+    if not isinstance(valeur, list):
+        valeur = [{"version": "0.0.0", "changes": [texte]}]
+    return json.dumps(valeur, ensure_ascii=False)
+
+
+def _texte_normalise(texte: str) -> str:
+    """Le navigateur renvoie les sauts de ligne d'un formulaire en CRLF : comparer sans eux."""
+    return (texte or "").replace("\r\n", "\n").strip()
+
+
+def _vers_onglet_edition(plugin_id: int, *, erreur: str = "") -> RedirectResponse:
+    """Retour à l'onglet « Editer » de la fiche, avec le message d'erreur s'il y en a un."""
+    suite = f"erreur={urllib.parse.quote(erreur)}" if erreur else "enregistre=1"
+    return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=edit&{suite}", status_code=303)
+
+
 @router.post("/catalog/{plugin_id}/edit")
 @require_admin
 async def catalog_plugin_edit(request: Request, plugin_id: int,
                               name: str = Form(...), description: str = Form(""),
                               intent: str = Form(""), key_features: str = Form(""),
                               changelog: str = Form(""),
+                              changelog_affiche: str = Form(""),
                               category: str = Form("productivity"),
                               homepage_url: str = Form(""),
                               support_email: str = Form(""),
                               extension_id: str = Form(""),
                               publisher: str = Form("DNUM"),
                               visibility: str = Form("public")):
+    name = name.strip()
+    if not name:
+        return _vers_onglet_edition(plugin_id, erreur="Le nom est obligatoire.")
     features = [f.strip() for f in key_features.split(",") if f.strip()] if key_features else []
     extension_id = extension_id.strip()
     if extension_id and not _EXTENSION_ID_RE.fullmatch(extension_id):
-        raise HTTPException(400, "Identifiant d'extension invalide : 64 caractères au plus, "
-                                 "lettres, chiffres et . _ - @ { }")
+        return _vers_onglet_edition(plugin_id, erreur="Identifiant d'extension invalide : 64 caractères "
+                                                      "au plus, lettres, chiffres et . _ - @ { }")
+    champs = dict(name=name, description=description, intent=intent, key_features=features,
+                  category=category, homepage_url=homepage_url, support_email=support_email,
+                  extension_id=extension_id or None, publisher=publisher, visibility=visibility)
+    # La page affiche le changelog mis en forme en texte, pas le JSON de la colonne : le
+    # renvoyer tel quel échouait (colonne JSONB) et faisait perdre TOUTE la modification,
+    # nom compris. On ne le réécrit donc que si la personne l'a changé.
+    if _texte_normalise(changelog) != _texte_normalise(changelog_affiche):
+        champs["changelog"] = _changelog_saisi(changelog)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            catalog_svc.update_plugin(cur, plugin_id,
-                                      name=name, description=description, intent=intent,
-                                      key_features=features, changelog=changelog,
-                                      category=category, homepage_url=homepage_url,
-                                      support_email=support_email,
-                                      extension_id=extension_id or None,
-                                      publisher=publisher,
-                                      visibility=visibility)
+            if not catalog_svc.update_plugin(cur, plugin_id, **champs):
+                raise HTTPException(404, "Plugin non trouve")
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="plugin.update",
                       resource_type="plugin", resource_id=str(plugin_id),
-                      payload={"name": name},
+                      payload={"name": name, "changelog_modifie": "changelog" in champs},
                       ip=request.client.host if request.client else None)
             conn.commit()
-        return RedirectResponse(f"/admin/catalog/{plugin_id}", status_code=303)
+        return _vers_onglet_edition(plugin_id)
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
-        raise HTTPException(400, str(e)) from e
+        logger.warning("édition du plugin %s refusée : %s", plugin_id, e)
+        return _vers_onglet_edition(plugin_id, erreur=f"Modification non enregistrée : {str(e).splitlines()[0]}")
     finally:
         conn.close()
 
@@ -2464,6 +3127,88 @@ async def catalog_version_status(request: Request, plugin_id: int,
         conn.close()
 
 
+@router.post("/catalog/{plugin_id}/candidate-visibility")
+@require_admin_or_service_token
+async def catalog_plugin_candidate_visibility(request: Request, plugin_id: int,
+                                              show: str = Form("")):
+    """Annonce (ou non) la version candidate du plugin au catalogue public."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE plugins SET show_candidate = %s, updated_at = NOW() WHERE id = %s RETURNING id",
+                        (_form_truthy(show), plugin_id))
+            if not cur.fetchone():
+                raise HTTPException(404, "Plugin introuvable")
+            audit_log(cur, actor=getattr(request.state, "admin_session", {}),
+                      action="plugin.candidate_visibility", resource_type="plugin",
+                      resource_id=str(plugin_id), payload={"show": _form_truthy(show)},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+        return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=versions", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.post("/catalog/{plugin_id}/versions/{version_id}/invite")
+@require_admin_or_service_token
+async def catalog_version_invite(request: Request, plugin_id: int, version_id: int,
+                                 emails: str = Form("")):
+    """Ajoute des personnes à la cohorte de l'essai en cours de cette version.
+
+    Leur plugin passera sur cette version à son prochain démarrage. La cohorte
+    est celle de la campagne d'expérimentation active de la version ; une
+    cohorte qui n'est pas une liste de personnes (pourcentage, motif d'adresse,
+    groupe Keycloak) n'est pas acceptée : ses membres ne sont pas lus.
+    """
+    addresses = [e.strip().lower() for e in re.split(r"[\s,;]+", emails or "") if e.strip()]
+    invalid = [e for e in addresses if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", e)]
+    if not addresses or invalid:
+        raise HTTPException(400, "Adresses attendues, séparées par des virgules ou des retours à la ligne"
+                                 + (f" (refusées : {', '.join(invalid[:5])})" if invalid else "") + ".")
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT c.id, c.target_cohort_id, co.type
+                FROM campaigns c JOIN cohorts co ON co.id = c.target_cohort_id
+                WHERE c.plugin_id = %s AND c.version_id = %s AND c.status = 'active'
+                  AND COALESCE(c.is_experiment, false)
+                ORDER BY c.created_at DESC LIMIT 1
+            """, (plugin_id, version_id))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(409, "Cette version n'a pas de campagne d'essai active sur une cohorte : "
+                                         "créez-la d'abord, ou envoyez le lien d'essai.")
+            campaign_id, cohort_id, cohort_type = row
+            # Seule une cohorte « manuelle » se lit dans la liste de ses membres. Y
+            # ajouter quelqu'un pour un autre type (pourcentage, motif d'adresse,
+            # groupe Keycloak) n'aurait aucun effet, et l'écran dirait le contraire.
+            if cohort_type != "manual":
+                raise HTTPException(409, "La cohorte de cet essai n'est pas une liste de personnes "
+                                         f"(type « {cohort_type} ») : on n'y ajoute personne nommément. "
+                                         "Envoyez le lien d'essai, ou changez la règle de la cohorte.")
+            added = cohorts_svc.add_members(cur, cohort_id, [("email", e) for e in addresses])
+            audit_log(cur, actor=getattr(request.state, "admin_session", {}),
+                      action="version.invite", resource_type="plugin_version",
+                      resource_id=str(version_id),
+                      payload={"plugin_id": plugin_id, "campaign_id": campaign_id,
+                               "cohort_id": cohort_id, "added": added},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+        return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=versions&invited={version_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
+
+
 @router.post("/catalog/{plugin_id}/general-version")
 @require_admin_or_service_token
 async def catalog_plugin_general_version(request: Request, plugin_id: int,
@@ -2488,6 +3233,91 @@ async def catalog_plugin_general_version(request: Request, plugin_id: int,
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=versions", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
+
+
+@router.post("/catalog/{plugin_id}/deploy-preview")
+@require_admin_or_service_token
+async def catalog_deploy_preview(request: Request, plugin_id: int):
+    """Ce que « Publier et déployer » ferait avec ces choix — lecture seule.
+
+    Corps JSON : les champs de l'étape « Déployer » (version, campaign_kind,
+    target_mode, cohort_id, percent, emails, deploy_strategy). Répond
+    {ok, summary, eligible, installed, reasons, notes, supersedes}, ou
+    {ok: false, error} quand le serveur refuserait le déploiement. Rien n'est
+    créé : ni cohorte, ni version, ni campagne (issue #132)."""
+    try:
+        body = await request.json()
+    except Exception as e:
+        raise HTTPException(400, "JSON attendu") from e
+    version = str(body.get("version", "")).strip()
+    experiment = str(body.get("campaign_kind", "ordinary")).strip().lower() == "experiment"
+    progressive = str(body.get("deploy_strategy", "patch_all")).strip() == "progressive"
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            if not catalog_svc.get_plugin(cur, plugin_id):
+                raise HTTPException(404, "Plugin introuvable")
+            if not version:
+                return JSONResponse({"ok": False, "error": "La version est requise."})
+            unreadable = None if experiment else unorderable_version_message(version)
+            if unreadable:
+                return JSONResponse({"ok": False, "error": unreadable})
+            try:
+                target = cohorts_svc.validate_deploy_target(
+                    cur, target_mode=body.get("target_mode", "all"),
+                    cohort_id=body.get("cohort_id", ""), percent=body.get("percent", ""),
+                    emails=body.get("emails", ""), experiment=experiment)
+            except cohorts_svc.TargetError as e:
+                return JSONResponse({"ok": False, "error": str(e)})
+            preview = campaigns_svc.preview_deployment(
+                cur, plugin_id=plugin_id, version=version, target=target,
+                is_experiment=experiment,
+                # Premier palier du déploiement progressif créé par ce formulaire.
+                first_stage_percent=5 if progressive else 100)
+        return JSONResponse({"ok": True, **preview})
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+@router.post("/catalog/{plugin_id}/general-campaign")
+@require_admin_or_service_token
+async def catalog_plugin_general_campaign(request: Request, plugin_id: int):
+    """Crée la campagne par défaut (active, tout le parc) de la version générale.
+
+    La version générale n'alimente que les canaux natifs : sans campagne, les
+    plugins qui ne lisent que /config ne la reçoivent jamais (issue #132)."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            coverage = campaigns_svc.general_version_coverage(cur, plugin_id)
+            if coverage is None:
+                raise HTTPException(400, "Ce plugin n'a pas de version générale.")
+            if coverage["coverage"] == "full":
+                raise HTTPException(400, f"La version {coverage['version']} est déjà portée "
+                                         "par une campagne active sur tout le parc.")
+            actor = getattr(request.state, "admin_session", {})
+            try:
+                campaign_id = campaigns_svc.create_default_campaign(
+                    cur, plugin_id=plugin_id, version_id=coverage["version_id"],
+                    created_by=actor.get("email"))
+            except campaigns_svc.DefaultCampaignError as e:
+                raise HTTPException(400, str(e)) from e
+            audit_log(cur, actor=actor, action="deploy.create",
+                      resource_type="campaign", resource_id=str(campaign_id),
+                      payload={"plugin_id": plugin_id, "version": coverage["version"],
+                               "via": "general-campaign", "target": "all"},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+        return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=deployments", status_code=303)
     except HTTPException:
         conn.rollback()
         raise
@@ -2647,9 +3477,20 @@ async def catalog_version_upload(request: Request, plugin_id: int):
         tag = body.get("tag", "")
         hypotheses = body.get("hypotheses", "")
         make_general = body.get("make_general", False)
+        confirm_overwrite = body.get("confirm_overwrite", False)
+        keep_bootstrap = body.get("keep_bootstrap", False)
+        confirm_ref = body.get("confirm_ref", False)
+        adapt_config = body.get("adapt_config", True)
+        confirm_prerelease = body.get("confirm_prerelease", False)
+        skip_signature = body.get("skip_signature", False)
+        restart_required = body.get("restart_required", False)
+        build_signature = await _signature_input(body.get("signature"))
+        campaign_kind = body.get("campaign_kind", "ordinary")
         upload_id = body.get("upload_id", "")
         if not upload_id:
             raise HTTPException(400, "Missing upload_id in JSON body")
+        # Paquet tiré d'une release GitHub par ce DM (issue #108) : son origine.
+        github_origin = _upload_github_origin(upload_id, plugin_id)
         result = _reassemble_upload(upload_id)
         if not result:
             raise HTTPException(400, "Upload not found or incomplete")
@@ -2673,6 +3514,16 @@ async def catalog_version_upload(request: Request, plugin_id: int):
         tag = form.get("tag", "")
         hypotheses = form.get("hypotheses", "")
         make_general = form.get("make_general", "")
+        confirm_overwrite = form.get("confirm_overwrite", "")
+        keep_bootstrap = form.get("keep_bootstrap", "")
+        confirm_ref = form.get("confirm_ref", "")
+        adapt_config = form.get("adapt_config", "1")
+        confirm_prerelease = form.get("confirm_prerelease", "")
+        skip_signature = form.get("skip_signature", "")
+        restart_required = form.get("restart_required", "")
+        build_signature = await _signature_input(form.get("signature"))
+        campaign_kind = form.get("campaign_kind", "ordinary")
+        upload_id, github_origin = "", None
         binary = form.get("binary")
         if not binary or not hasattr(binary, "read"):
             raise HTTPException(400, "Missing binary file")
@@ -2686,11 +3537,25 @@ async def catalog_version_upload(request: Request, plugin_id: int):
         raise HTTPException(400, "Missing version")
     if len(data) > artifacts_svc.MAX_UPLOAD_SIZE:
         raise HTTPException(400, "Fichier trop volumineux (>100 Mo)")
+    # Bornes d'hôte : portées par l'artefact, qui sert alors seulement les postes de
+    # cette plage. Un binaire borné sans variante en reçoit une dérivée des bornes,
+    # pour coexister avec l'autre binaire du même numéro.
+    host = _host_target(min_host_version, max_host_version, platform_variant)
+    platform_variant = host["variant"]
+    min_host_version, max_host_version = host["min"] or "", host["max"] or ""
 
     # Branche expérimentale (pull opt-in) : version publiée en 'experimental'
     # (jamais servie comme latest main), portant un tag + ses questions clés ; on
     # ne déploie PAS de campagne (action != 'deploy' → pas de push automatique).
-    is_experimental = (action == "experimental")
+    # « deploy » en campagne d'expérimentation (issue #132, tout se fait à
+    # l'envoi) : la version est une version d'essai — statut 'experimental',
+    # qui ne déprécie rien et ne devient jamais « dernière publiée » — et la
+    # campagne créée épingle cette version sur une cible délimitée.
+    campaign_kind = str(campaign_kind or "ordinary").strip().lower()
+    if campaign_kind not in ("ordinary", "experiment"):
+        raise HTTPException(400, "Type de campagne inconnu.")
+    experiment_campaign = (action == "deploy" and campaign_kind == "experiment")
+    is_experimental = (action == "experimental") or experiment_campaign
     if isinstance(hypotheses, list):
         hyp_list = [str(x).strip() for x in hypotheses if str(x).strip()] or None
     else:
@@ -2699,6 +3564,7 @@ async def catalog_version_upload(request: Request, plugin_id: int):
     # 2. Extract dm-config.json and dm-manifest.json before stripping
     deploy_config_template = None
     dm_manifest = None
+    config_report: list[dict] = []
     try:
         import zipfile as _zf
         with _zf.ZipFile(io.BytesIO(data)) as zf:
@@ -2707,16 +3573,13 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                 if basename in ("dm-config.json", "dm_config.json"):
                     raw = zf.read(name).decode("utf-8", errors="replace")
                     deploy_config_template = json.loads(raw)
-                    deploy_config_template = _apply_platform_defaults(deploy_config_template)
+                    deploy_config_template, config_report = _adapt_package_config(
+                        deploy_config_template, adapt_config)
                 elif basename in ("dm-manifest.json", "dm_manifest.json"):
                     raw = zf.read(name).decode("utf-8", errors="replace")
                     dm_manifest = json.loads(raw)
     except Exception:
         pass
-
-    # 3. Strip dm-config.json from binary, store artifact
-    data = _strip_dm_metadata_from_zip(data)
-    checksum = artifacts_svc.compute_checksum(data)
 
     conn = get_db_connection()
     try:
@@ -2739,6 +3602,66 @@ async def catalog_version_upload(request: Request, plugin_id: int):
             # (e.g. chromium + gecko × cibles) ne s'écrasent pas sur disque.
             _suffix = f"-{safe_segment(platform_variant, 'platform_variant')}" if platform_variant else ""
 
+            # 3. Import du paquet (issue #133, ADR-0006) : signature d'origine
+            # vérifiée, dm-config.json retiré, liste de DM de l'instance inscrite,
+            # paquet signé. L'empreinte porte sur le paquet tel qu'il sera servi.
+            try:
+                data, bootstrap_info = _prepare_package(
+                    data, keep_bootstrap, slug=_slug, version=version,
+                    filename=f"{_slug}-{version}{_suffix}{_ext}",
+                    build_signature=build_signature, confirm_ref=confirm_ref,
+                    slug_aliases=_plugin_aliases(cur, plugin_id), skip_signature=skip_signature,
+                    extension_id=plugin.get("extension_id") or "")
+            except HTTPException as refused:
+                # Un paquet tiré de GitHub et refusé sans appel : le refus se voit
+                # sur la fiche, à la ligne de la release (issue #108).
+                if github_origin and refused.status_code == 422:
+                    detail = refused.detail
+                    _note_github_refusal(plugin_id, str(github_origin.get("tag") or ""),
+                                         detail.get("message") if isinstance(detail, dict) else str(detail))
+                raise
+            if github_origin:
+                bootstrap_info["github"] = github_origin
+            _note_config_report(bootstrap_info, config_report)
+            checksum = artifacts_svc.compute_checksum(data)
+
+            # Contrôles AVANT d'écrire le binaire (issue #132) : un refus ne doit
+            # pas laisser sur disque un fichier que la base ne connaît pas.
+            try:
+                overwritten = artifacts_svc.check_overwrite(
+                    cur, device_type=device_type, platform_variant=platform_variant,
+                    version=version, checksum=checksum,
+                    confirmed=_form_truthy(confirm_overwrite), plugin_id=plugin_id)
+            except artifacts_svc.ArtifactTaken as e:
+                # Sans appel : la page ne propose pas de remplacer le binaire d'un autre plugin.
+                raise HTTPException(409, {"code": e.code, "message": str(e)}) from e
+            except artifacts_svc.ArtifactConflict as e:
+                raise HTTPException(409, str(e)) from e
+            target_cohort_id = None
+            if action == "deploy":
+                # Une campagne ordinaire ne sert à personne une version qu'on
+                # ne sait pas ordonner ; l'expérimentation, elle, l'épingle.
+                unreadable = None if experiment_campaign else unorderable_version_message(version)
+                if unreadable:
+                    raise HTTPException(400, unreadable)
+                # Pré-version en campagne ordinaire sur une production (issue #106) :
+                # l'exception se confirme, et l'audit de la campagne la retient.
+                prerelease_warning = (None if experiment_campaign else
+                                      prerelease_campaign_message(version, os.getenv("DM_APP_ENV", "")))
+                if prerelease_warning and not _form_truthy(confirm_prerelease):
+                    raise HTTPException(409, {"code": PRERELEASE_ORDINARY_CODE,
+                                              "message": prerelease_warning})
+                # Cible incomplète refusée (cohorts_svc.resolve_deploy_target).
+                try:
+                    target_cohort_id = cohorts_svc.resolve_deploy_target(
+                        cur, target_mode=target_mode, cohort_id=cohort_id,
+                        percent=percent, emails=emails,
+                        auto_name=f"auto-{device_type}-{version}-{environment}",
+                        auto_description=f"Auto: {environment}",
+                        experiment=experiment_campaign)
+                except cohorts_svc.TargetError as e:
+                    raise HTTPException(400, str(e)) from e
+
             binaries_dir = os.getenv("DM_LOCAL_BINARIES_DIR", "/data/content/binaries")
             rel_path = f"{device_type}/{_slug}-{version}{_suffix}{_ext}"
             os.makedirs(safe_path_join(binaries_dir, device_type), exist_ok=True)
@@ -2751,6 +3674,8 @@ async def catalog_version_upload(request: Request, plugin_id: int):
             artifact_id = artifacts_svc.create_artifact(
                 cur, device_type=device_type, platform_variant=platform_variant,
                 version=version, s3_path=local_path, checksum=checksum,
+                bootstrap_info=bootstrap_info, plugin_id=plugin_id,
+                min_host_version=host["min"], max_host_version=host["max"],
             )
 
             # 5. Create version. 'published' (main, immédiat) OU 'experimental'
@@ -2787,7 +3712,10 @@ async def catalog_version_upload(request: Request, plugin_id: int):
             # 6. Store config_template if extracted
             if deploy_config_template:
                 try:
-                    catalog_svc.update_plugin(cur, plugin_id, config_template=deploy_config_template)
+                    # json.dumps : psycopg2 ne sait pas adapter un dict. Passé tel quel,
+                    # l'écriture échouait et le gabarit du paquet n'était jamais enregistré.
+                    catalog_svc.update_plugin(cur, plugin_id,
+                                              config_template=json.dumps(deploy_config_template))
                 except Exception as ct_err:
                     logger.warning("version upload: config_template store failed: %s", ct_err)
                 # Chemin d'import du template comme les autres → même contrat :
@@ -2834,35 +3762,15 @@ async def catalog_version_upload(request: Request, plugin_id: int):
             audit_log(cur, actor=actor, action="version.upload",
                       resource_type="plugin_version", resource_id=str(vid),
                       payload={"plugin_id": plugin_id, "version": version,
-                               "has_config_template": bool(deploy_config_template)},
+                               "has_config_template": bool(deploy_config_template),
+                               "binary_overwritten": overwritten,
+                               "bootstrap": _bootstrap_audit(bootstrap_info)},
                       ip=request.client.host if request.client else None)
 
             # 7. Deploy if requested
             campaign_id = None
             if action == "deploy":
-                # Cohort
-                target_cohort_id = None
-                if target_mode == "existing" and cohort_id:
-                    target_cohort_id = int(cohort_id)
-                elif target_mode == "percent":
-                    pct = max(1, min(100, int(percent)))
-                    cid = cohorts_svc.create_cohort(
-                        cur, name=f"auto-{device_type}-{version}-{environment}-{pct}pct",
-                        description=f"Auto: {pct}% rollout on {environment}",
-                        type="percentage",
-                    )
-                    target_cohort_id = cid
-                elif target_mode == "emails":
-                    email_list = [e.strip() for e in emails.strip().splitlines() if e.strip()]
-                    if email_list:
-                        cid = cohorts_svc.create_cohort(
-                            cur, name=f"auto-{device_type}-{version}-{environment}-manual",
-                            description=f"Auto: {len(email_list)} emails on {environment}",
-                            type="manual",
-                        )
-                        cohorts_svc.add_members(cur, cid, [("email", e) for e in email_list])
-                        target_cohort_id = cid
-
+                # Cible résolue plus haut, avant l'écriture du binaire.
                 # Rollout config
                 rollout_config = None
                 urgency = "normal"
@@ -2879,7 +3787,8 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                 else:
                     urgency = "normal"
 
-                campaign_name = f"MaJ {plugin['name']} {version} [{environment}]"
+                campaign_name = (f"Essai {plugin['name']} {version} [{environment}]" if experiment_campaign
+                                 else f"MaJ {plugin['name']} {version} [{environment}]")
                 campaign_id = campaigns_svc.create_campaign(
                     cur, name=campaign_name, type="plugin_update",
                     artifact_id=artifact_id,
@@ -2888,29 +3797,203 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                     rollout_config=rollout_config,
                     created_by=actor.get("email"),
                     plugin_id=plugin_id,
+                    is_experiment=experiment_campaign,
                 )
                 # Set environment and plugin_id on campaign
                 cur.execute(
-                    "UPDATE campaigns SET environment = %s, plugin_id = %s, version_id = %s WHERE id = %s",
-                    (environment, plugin_id, vid, campaign_id),
+                    "UPDATE campaigns SET environment = %s, plugin_id = %s, version_id = %s, "
+                    "restart_required = %s WHERE id = %s",
+                    (environment, plugin_id, vid, _form_truthy(restart_required), campaign_id),
                 )
                 audit_log(cur, actor=actor, action="deploy.create",
                           resource_type="campaign", resource_id=str(campaign_id),
                           payload={"plugin_id": plugin_id, "version": version,
-                                   "environment": environment, "strategy": deploy_strategy},
+                                   "environment": environment, "strategy": deploy_strategy,
+                                   "is_experiment": experiment_campaign,
+                                   "restart_required": _form_truthy(restart_required),
+                                   "prerelease_confirmed": bool(prerelease_warning)},
                           ip=request.client.host if request.client else None)
+
+            # Le relevé GitHub retient que cette release est au catalogue (issue #108).
+            if github_origin:
+                github_svc.mark_release(cur, plugin_id, str(github_origin.get("tag") or ""),
+                                        github_svc.STATE_IMPORTED)
 
             conn.commit()
 
+        # Le paquet tiré de GitHub a servi : son dépôt n'a plus lieu d'être.
+        if github_origin:
+            _discard_upload(upload_id)
+
+        # Un écart de liste de DM se dit dès le retour sur la fiche (issue #133).
+        _notice = f"&bootstrap_notice={vid}" if bootstrap_info.get("message") else ""
         if campaign_id:
-            return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=deployments", status_code=303)
-        return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=versions", status_code=303)
+            return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=deployments{_notice}", status_code=303)
+        return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=versions{_notice}", status_code=303)
     except HTTPException:
         raise
     except Exception as e:
         conn.rollback()
         logger.error("catalog version upload failed: %s", e)
         raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
+
+
+# ─── Releases GitHub d'un plugin (issue #108) ───────────────────────
+
+@router.post("/catalog/{plugin_id}/github-source")
+@require_admin
+async def catalog_github_source(request: Request, plugin_id: int,
+                                repository: str = Form(""), component: str = Form(""),
+                                asset_pattern: str = Form(""), channel: str = Form("general")):
+    """Déclare (ou retire, dépôt vide) la source GitHub des paquets du plugin.
+
+    Le jeton d'accès ne se saisit pas ici : il vient de l'environnement du DM.
+    """
+    try:
+        source = github_svc.normalize_source({"repository": repository, "component": component,
+                                              "asset_pattern": asset_pattern, "channel": channel})
+    except github_svc.SourceError as e:
+        raise HTTPException(400, str(e)) from e
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            plugin = catalog_svc.get_plugin(cur, plugin_id)
+            if not plugin:
+                raise HTTPException(404, "Plugin introuvable")
+            previous = plugin.get("github_source")
+            cur.execute("UPDATE plugins SET github_source = %s, updated_at = NOW() WHERE id = %s",
+                        (json.dumps(source) if source else None, plugin_id))
+            if source != previous:
+                # Autre source : l'ancien relevé ne vaut plus, et le worker est
+                # prié de relever la nouvelle sans attendre son tour.
+                github_svc.reset(cur, plugin_id, request=source is not None)
+            audit_log(cur, actor=getattr(request.state, "admin_session", {}),
+                      action="plugin.github_source", resource_type="plugin",
+                      resource_id=str(plugin_id), payload={"from": previous, "to": source},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+        return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=versions&github=saved", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.post("/catalog/{plugin_id}/github/check")
+@require_admin
+async def catalog_github_check(request: Request, plugin_id: int):
+    """« Vérifier maintenant » : la demande est déposée en base, le worker la relève
+    à son prochain réveil. Aucun appel à GitHub depuis ce processus."""
+    from starlette.concurrency import run_in_threadpool
+
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            plugin = catalog_svc.get_plugin(cur, plugin_id)
+            if not plugin:
+                raise HTTPException(404, "Plugin introuvable")
+            if not plugin.get("github_source"):
+                raise HTTPException(400, "Ce plugin n'a pas de source GitHub.")
+        result = await run_in_threadpool(github_svc.request_check, plugin_id)
+        with conn.cursor() as cur:
+            audit_log(cur, actor=getattr(request.state, "admin_session", {}),
+                      action="plugin.github_check", resource_type="plugin",
+                      resource_id=str(plugin_id), payload=result,
+                      ip=request.client.host if request.client else None)
+        conn.commit()
+    finally:
+        conn.close()
+    if result.get("statut") != "demande_transmise":
+        raise HTTPException(503, "La demande de vérification n'a pas pu être déposée.")
+    return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=versions&github=asked", status_code=303)
+
+
+@router.post("/catalog/{plugin_id}/github/import")
+@require_admin
+async def catalog_github_import(request: Request, plugin_id: int):
+    """Tire d'une release GitHub le paquet et son enveloppe .sig.json, et les dépose
+    pour l'assistant « Nouvelle version ».
+
+    Rien n'est publié ni déployé ici : la réponse ({upload_id, filename, version,
+    signature, release_notes}) pré-remplit l'assistant, et l'envoi passe par
+    `catalog_version_upload`, comme un fichier choisi à la main.
+    """
+    from starlette.concurrency import run_in_threadpool
+
+    try:
+        body = await request.json()
+    except ValueError as e:
+        raise HTTPException(400, "Corps JSON attendu.") from e
+    tag = str((body if isinstance(body, dict) else {}).get("tag") or "").strip()
+    if not tag:
+        raise HTTPException(400, "Missing tag")
+
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            plugin = catalog_svc.get_plugin(cur, plugin_id)
+            if not plugin:
+                raise HTTPException(404, "Plugin introuvable")
+            try:
+                source = github_svc.normalize_source(plugin.get("github_source"))
+            except github_svc.SourceError as e:
+                raise HTTPException(400, str(e)) from e
+            if not source:
+                raise HTTPException(400, "Ce plugin n'a pas de source GitHub.")
+            release = github_svc.get_release(cur, plugin_id, tag)
+        if not release:
+            raise HTTPException(404, "Release inconnue du relevé : vérifiez d'abord les versions disponibles.")
+        if release["state"] not in (github_svc.STATE_AVAILABLE, github_svc.STATE_REFUSED) \
+                or not release.get("asset_api_url"):
+            raise HTTPException(409, release.get("reason") or "Cette release n'est pas importable.")
+        filename = os.path.basename(release["asset_name"] or "")
+        error = artifacts_svc.validate_upload(filename, 0)
+        if error:
+            raise HTTPException(400, error)
+
+        try:
+            data, signature = await run_in_threadpool(
+                github_svc.download_release, release, max_size=artifacts_svc.MAX_UPLOAD_SIZE)
+        except github_svc.GithubError as e:
+            raise HTTPException(502, {"code": e.code, "message": str(e)}) from e
+
+        published_at = release.get("published_at")
+        origin = {"repository": source["repository"], "tag": tag, "asset": filename,
+                  "release_url": release.get("release_url"),
+                  "published_at": published_at.isoformat() if published_at else None}
+        upload_id = _deposit_upload(data, filename, github=origin, plugin_id=plugin_id)
+
+        # Ce que l'import dira de ce paquet : un refus sans appel se note tout de
+        # suite sur le relevé (visible sur la fiche), sans attendre l'envoi.
+        package_preview, _config = _import_preview(
+            data, version=release["version"], filename=filename, plugin_id=str(plugin_id),
+            build_signature=signature)
+        refusal = (package_preview or {}).get("refusal")
+        final_refusal = refusal if refusal and not refusal.get("confirmable") else None
+        with conn.cursor() as cur:
+            if final_refusal:
+                github_svc.mark_release(cur, plugin_id, tag, github_svc.STATE_REFUSED,
+                                        final_refusal.get("message"))
+            elif release["state"] == github_svc.STATE_REFUSED:
+                github_svc.mark_release(cur, plugin_id, tag, github_svc.STATE_AVAILABLE)
+            audit_log(cur, actor=getattr(request.state, "admin_session", {}),
+                      action="plugin.github_import", resource_type="plugin",
+                      resource_id=str(plugin_id),
+                      payload={"repository": source["repository"], "tag": tag, "asset": filename,
+                               "version": release["version"], "size": len(data),
+                               "sha256": artifacts_svc.compute_checksum(data),
+                               "signature": signature is not None,
+                               "refusal": (final_refusal or {}).get("code")},
+                      ip=request.client.host if request.client else None)
+        conn.commit()
+        return JSONResponse({
+            "upload_id": upload_id, "filename": filename, "version": release["version"],
+            "tag": tag, "signature": signature, "release_notes": release.get("release_notes") or "",
+            "release_url": release.get("release_url"), "refusal": final_refusal,
+        })
     finally:
         conn.close()
 
@@ -3510,17 +4593,22 @@ async def catalog_alias_stats(request: Request, plugin_id: int):
 @router.post("/catalog/{plugin_id}/logo")
 @require_admin
 async def catalog_upload_logo(request: Request, plugin_id: int,
-                              logo: UploadFile = File(...)):
+                              logo: UploadFile | None = File(None)):
     """Upload plugin logo/mascot."""
     allowed_ext = {".png", ".jpg", ".jpeg", ".svg", ".webp"}
-    filename = logo.filename or ""
+    filename = (logo.filename if logo else "") or ""
+    if not filename:
+        return _vers_onglet_edition(plugin_id, erreur="Choisissez d'abord un fichier d'image.")
     ext = os.path.splitext(filename)[1].lower()
     if ext not in allowed_ext:
-        return HTMLResponse(f'<div class="dm-flash dm-flash--error">Format non supporte ({ext}). Utiliser PNG, JPG, SVG ou WebP.</div>')
+        return _vers_onglet_edition(plugin_id, erreur=f"Format non supporté ({ext or 'sans extension'}) : "
+                                                      "utiliser PNG, JPG, SVG ou WebP.")
 
     data = await logo.read()
     if len(data) > 2 * 1024 * 1024:
-        return HTMLResponse('<div class="dm-flash dm-flash--error">Fichier trop volumineux (max 2 Mo).</div>')
+        return _vers_onglet_edition(plugin_id, erreur="Fichier trop volumineux (2 Mo au plus).")
+    if not data:
+        return _vers_onglet_edition(plugin_id, erreur="Le fichier est vide.")
 
     import base64 as _b64
     mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -3530,21 +4618,22 @@ async def catalog_upload_logo(request: Request, plugin_id: int,
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            plugin = catalog_svc.get_plugin(cur, plugin_id)
-            if not plugin:
+            if not catalog_svc.update_plugin(cur, plugin_id, icon_url=data_url):
                 raise HTTPException(404, "Plugin non trouve")
-
-            catalog_svc.update_plugin(cur, plugin_id, icon_url=data_url)
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="plugin.logo.upload",
                       resource_type="plugin", resource_id=str(plugin_id),
                       payload={"filename": filename, "size": len(data)},
                       ip=request.client.host if request.client else None)
             conn.commit()
-        return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=edit", status_code=303)
+        return _vers_onglet_edition(plugin_id)
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
-        return HTMLResponse(f'<div class="dm-flash dm-flash--error">Erreur: {e}</div>')
+        logger.warning("logo du plugin %s refusé : %s", plugin_id, e)
+        return _vers_onglet_edition(plugin_id, erreur=f"Logo non enregistré : {str(e).splitlines()[0]}")
     finally:
         conn.close()
 

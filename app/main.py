@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
 from datetime import UTC, datetime
 from typing import Any
 from urllib import error as urllib_error
@@ -51,11 +52,19 @@ from . import observability as _observability
 from . import resilience as _resilience
 from . import runtime_config
 from .admin.services import catalog as _catalog_svc
+from .admin.services import cohorts as _cohorts_svc
 from .admin.services import communications as _comms_svc
 from .postgres_queue import PostgresQueue, QueueJob
 from .s3 import s3_client
+from .services import api_keys as _api_keys
 from .services import health as _health
+from .services import host_bounds as _host_bounds
 from .services import links as _links
+from .services import package_bootstrap as _package_bootstrap
+from .services import package_config as _package_config
+from .services import package_import as _package_import
+from .services import package_signing as _package_signing
+from .services import update_rules as _update_rules
 from .services.crypto import (
     SECRET_CONFIG_KEYS as _SVC_SECRET_CONFIG_KEYS,
 )
@@ -68,6 +77,7 @@ from .services.crypto import (
 from .services.crypto import (
     hash_relay_secret as _svc_hash_relay_secret,
 )
+from .services.crypto import is_sensitive_key as _is_sensitive_key
 from .services.db import (
     _with_db,
 )
@@ -98,8 +108,11 @@ from .services.db import (
 from .services.db import (
     wait_for_db as _svc_wait_for_db,
 )
+from .services.versions import libreoffice_numeric_version as _libreoffice_numeric_version
 from .services.versions import parse_version_tuple as _parse_version_tuple
+from .services.versions import version_nature as _version_nature
 from .settings import settings
+from .tools import registry as _tools_registry
 
 # Apply persisted runtime-config overrides to os.environ + settings BEFORE the
 # module-level constants (CORS, MAX_BODY_BYTES) and the admin auth globals capture
@@ -176,6 +189,18 @@ _RUNTIME_MODE = str(settings.runtime_mode or "api").strip().lower()
 from .version import router as _version_router  # noqa: E402
 
 app.include_router(_version_router)
+
+# ---- Page de simulation de système d'information (recherches Éloignement) : inerte tant
+# que DM_SIMULATION_SI_ENABLED n'est pas vrai.
+from .simulation import router as _simulation_router  # noqa: E402
+
+app.include_router(_simulation_router)
+
+# ---- Complément Word (IAssistant-Word) : inerte tant que DM_ADDIN_WORD_DIR n'est pas posé.
+from .addins import PREFIX as _ADDIN_WORD_PREFIX  # noqa: E402
+from .addins import router as _addins_router  # noqa: E402
+
+app.include_router(_addins_router)
 
 # ---- Admin UI router (Jinja2 + HTMX, no external JS build)
 if _RUNTIME_MODE in ("admin", "all"):
@@ -278,7 +303,9 @@ async def security_headers(request: Request, call_next):
         if response.status_code < 400 and any(path.startswith(p) for p in _CACHE_INVALIDATION_PATH_PREFIXES):
             _config_cache_clear()
 
-    response.headers["X-Frame-Options"] = "DENY"
+    # Word sur le web charge le volet du complément dans une iframe : pas de DENY sous son chemin.
+    if not request.url.path.startswith(_ADDIN_WORD_PREFIX):
+        response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     if request.url.path.startswith("/admin"):
@@ -322,6 +349,10 @@ def validate_security_config(app_env: str | None = None) -> list[str]:
         problems.append("CORS allow_origins is '*' — set DM_ALLOW_ORIGINS to an explicit allowlist")
     if _dev_autologin_enabled():
         problems.append("DM_DEV_AUTOLOGIN is enabled outside development")
+    if not settings.auth_verify_access_token and _tools_registry.enabled():
+        # Sans vérification, le jeton de la personne est seulement décodé : un poste enrôlé
+        # pourrait en fabriquer un et appeler un amont du relais sous l'identité de son choix.
+        problems.append("DM_AUTH_VERIFY_ACCESS_TOKEN is false while the tools relay is on (DM_TOOLS_ENABLED)")
 
     if problems:
         log = logger.critical if prod_like else logger.warning
@@ -644,7 +675,7 @@ def _log_device_connection(
 
 
 # Legacy fallback — only used when DB is unreachable
-_DEVICE_TYPE_FALLBACK = {"matisse", "libreoffice", "mirai-libreoffice"}
+_DEVICE_TYPE_FALLBACK = {"matisse", "pablo", "libreoffice", "mirai-libreoffice"}
 
 
 def _resolve_device(device: str, cur) -> tuple[str | None, str | None, int | None, str]:
@@ -740,6 +771,34 @@ def _apply_catalog_overrides(cfg: dict, *, plugin_id: int, profile: str, cur) ->
     return cfg
 
 
+def _require_verified_email() -> bool:
+    """Le ciblage par adresse n'accepte-t-il que l'adresse vérifiée à l'enrôlement ?"""
+    return os.getenv("DM_REQUIRE_VERIFIED_EMAIL", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _caller_email(request: Request, relay_ok: bool | None = None, relay_meta=None) -> tuple[str, bool]:
+    """(adresse de l'appelant, vérifiée ?) — issue #54.
+
+    L'adresse vérifiée est celle du jeton présenté à l'enrôlement, rattachée à
+    la paire relais (`relay_clients.email`) : elle prime toujours. L'en-tête
+    `X-User-Email`, que rien ne vérifie, n'est qu'un repli pour les postes sans
+    paire relais ; `DM_REQUIRE_VERIFIED_EMAIL` le retire, et l'adresse est alors
+    vide pour un appelant non authentifié.
+
+    `relay_ok` / `relay_meta` : résultat d'un contrôle relais déjà fait par
+    l'appelant, pour ne pas le refaire.
+    """
+    if relay_ok is None:
+        relay_ok, relay_meta = _relay_auth_from_request(request, target="config")
+    if relay_ok and isinstance(relay_meta, dict):
+        verified = str(relay_meta.get("email") or "").strip()
+        if verified:
+            return verified, True
+    if _require_verified_email():
+        return "", False
+    return request.headers.get("X-User-Email", "").strip(), False
+
+
 def _check_plugin_access(plugin_row: dict | None, request: Request, cur) -> bool:
     """Check if the caller has access to a restricted plugin. Returns True if access OK."""
     if not plugin_row:
@@ -766,12 +825,14 @@ def _check_plugin_access(plugin_row: dict | None, request: Request, cur) -> bool
         return False
 
     if access_mode == "waitlist":
-        email = request.headers.get("X-User-Email", "").strip()
+        # Adresse vérifiée d'abord (issue #54) ; comparaison sans casse, la
+        # colonne est un VARCHAR alors que relay_clients.email est un CITEXT.
+        email, _verified = _caller_email(request)
         if email:
             try:
                 cur.execute("""
                     SELECT 1 FROM plugin_waitlist
-                    WHERE plugin_id = %s AND email = %s AND status = 'approved'
+                    WHERE plugin_id = %s AND lower(email) = lower(%s) AND status = 'approved'
                 """, (plugin_row["id"], email))
                 return cur.fetchone() is not None
             except Exception:
@@ -888,15 +949,37 @@ def _load_config_template(profile: str, device: str | None = None,
 from app.pathsafe import safe_path_join as _safe_path_join  # noqa: E402 (alias historique placé près des appelants)
 from app.pathsafe import safe_segment as _safe_segment  # noqa: E402 (alias historique placé près des appelants)
 
+# Secrets qu'un gabarit de configuration a le droit de désigner : ceux que le DM
+# distribue à dessein (ils sont ensuite retirés pour un appelant sans paire relais),
+# et les deux repères de télémétrie que le chart documente comme repères de gabarit.
+_TEMPLATE_SECRET_ALLOWLIST = frozenset(
+    m.group(1) or m.group(2)
+    for placeholder in _package_config.GOVERNED.values()
+    for m in [_TEMPLATE_VAR_RE.search(placeholder)] if m
+) | {"TELEMETRY_KEY", "TELEMETRY_SALT"}
+_TEMPLATE_VARS_REFUSED: set[str] = set()
+
 
 def _substitute_env_in_str(value: str) -> str:
-    """Replace ${{VARNAME}} (or legacy ${VARNAME}) with os.environ['VARNAME'] if set, else empty string."""
+    """Replace ${{VARNAME}} (or legacy ${VARNAME}) with os.environ['VARNAME'] if set, else empty string.
+
+    Le gabarit vient d'un paquet de plugin : un repère qui désignerait un secret
+    du serveur (`${{DATABASE_URL}}`, clé de signature…) le ferait partir vers
+    tous les postes. Un nom sensible n'est donc résolu que s'il fait partie des
+    réglages que le DM distribue à dessein ; sinon il est remplacé par du vide.
+    """
 
     def repl(m: re.Match[str]) -> str:
         # group(1) matches the preferred ${{VARNAME}} syntax,
         # group(2) matches the legacy ${VARNAME} syntax.
-        var = m.group(1) or m.group(2)
-        return os.getenv(var or "", "")
+        var = m.group(1) or m.group(2) or ""
+        if var not in _TEMPLATE_SECRET_ALLOWLIST and _is_sensitive_key(var):
+            if var not in _TEMPLATE_VARS_REFUSED:
+                _TEMPLATE_VARS_REFUSED.add(var)
+                logger.error("gabarit de configuration : le repère ${{%s}} désigne un secret du serveur, "
+                             "il n'est pas résolu", var)
+            return ""
+        return os.getenv(var, "")
 
     return _TEMPLATE_VAR_RE.sub(repl, value)
 
@@ -1037,6 +1120,18 @@ _KC_GROUP_CACHE: dict[str, tuple[float, set]] = {}
 _KC_GROUP_CACHE_TTL = 300.0  # 5 minutes
 _KC_GROUP_CACHE_LOCK = threading.Lock()
 
+# /config evaluates every cohort for every request of every device: a cohort
+# whose config cannot be read is reported once per interval, not once per request.
+_INVALID_COHORT_LOG_INTERVAL = 600.0
+_INVALID_COHORT_LOGGED_AT: dict[tuple[int, str], float] = {}
+_INVALID_COHORT_LOG_LOCK = threading.Lock()
+
+# The fallbacks of /config also run on every request: while the database is down,
+# their traceback is written once per interval, not once per device request.
+_CONFIG_FALLBACK_LOG_INTERVAL = 60.0
+_CONFIG_FALLBACK_LOGGED_AT: dict[str, float] = {}
+_CONFIG_FALLBACK_LOG_LOCK = threading.Lock()
+
 
 # ---- Enriched config helpers
 
@@ -1054,16 +1149,40 @@ def _infer_platform_variant(platform_type: str, platform_version: str, manifest_
     return None
 
 
+def _log_config_fallback(message: str) -> None:
+    """Call from an except block: logs the current exception, at most once per interval."""
+    now = time.monotonic()
+    with _CONFIG_FALLBACK_LOG_LOCK:
+        last = _CONFIG_FALLBACK_LOGGED_AT.get(message)
+        if last is not None and now - last < _CONFIG_FALLBACK_LOG_INTERVAL:
+            return
+        _CONFIG_FALLBACK_LOGGED_AT[message] = now
+    logger.exception(message)
+
+
+def _warn_invalid_cohort(cohort_id: int, name: str, ctype: str, reason: str) -> None:
+    now = time.monotonic()
+    with _INVALID_COHORT_LOG_LOCK:
+        last = _INVALID_COHORT_LOGGED_AT.get((cohort_id, reason))
+        if last is not None and now - last < _INVALID_COHORT_LOG_INTERVAL:
+            return
+        _INVALID_COHORT_LOGGED_AT[(cohort_id, reason)] = now
+    logger.warning("cohort %s (%s, type %s) ignored: %s", cohort_id, name, ctype, reason)
+
+
 def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
     """Return a list of cohort IDs the device belongs to.
 
     Gracefully returns [] if the migration tables don't exist yet.
     Uses a single JOIN to resolve manual cohorts instead of N+1 queries.
+    A cohort whose config cannot be read for its type admits nobody and is
+    logged; the other cohorts are still evaluated.
     """
     try:
-        cur.execute("SELECT id, type, config FROM cohorts")
+        cur.execute("SELECT id, type, config, name FROM cohorts")
         cohorts = cur.fetchall()
     except Exception:
+        _log_config_fallback("cohorts could not be read: the device is treated as outside every cohort")
         return []
 
     if not cohorts:
@@ -1080,7 +1199,7 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
                 SELECT DISTINCT cohort_id FROM cohort_members
                 WHERE cohort_id IN ({placeholders})
                   AND (
-                    (identifier_type = 'email' AND identifier_value = %s)
+                    (identifier_type = 'email' AND lower(identifier_value) = lower(%s))
                     OR (identifier_type = 'client_uuid' AND identifier_value = %s)
                   )
                 """,
@@ -1088,40 +1207,62 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
             )
             manual_matched = {row[0] for row in cur.fetchall()}
         except Exception:
-            pass
+            _log_config_fallback("cohort members could not be read: manual cohorts admit nobody for this request")
 
     matched: list[int] = []
     for row in cohorts:
         cohort_id, ctype, cconfig = row[0], row[1], row[2] or {}
-        if isinstance(cconfig, str):
-            try:
-                cconfig = json.loads(cconfig)
-            except Exception:
-                cconfig = {}
+        name = row[3] if len(row) > 3 else ""
 
         if ctype == "manual":
             if cohort_id in manual_matched:
                 matched.append(cohort_id)
+            continue
 
-        elif ctype == "percentage":
-            pct = int(cconfig.get("percentage", 0))
-            if pct > 0 and client_uuid:
-                digest = hashlib.sha256(client_uuid.encode()).hexdigest()
-                if int(digest, 16) % 100 < pct:
-                    matched.append(cohort_id)
+        if isinstance(cconfig, str):
+            try:
+                cconfig = json.loads(cconfig)
+            except (ValueError, RecursionError):
+                pass
+        if not isinstance(cconfig, dict):
+            _warn_invalid_cohort(cohort_id, name, ctype, "config is not a JSON object")
+            continue
+
+        if ctype == "percentage":
+            raw_pct = cconfig.get("percentage")
+            if raw_pct is None or raw_pct == "":
+                _warn_invalid_cohort(cohort_id, name, ctype, "percentage is missing")
+                continue
+            pct = _update_rules.cohort_percentage(raw_pct)
+            if pct is None:
+                _warn_invalid_cohort(cohort_id, name, ctype, "percentage is not an integer")
+                continue
+            if _update_rules.percentage_cohort_admits(client_uuid, pct):
+                matched.append(cohort_id)
 
         elif ctype == "email_pattern":
-            pattern = str(cconfig.get("pattern", ""))
-            if pattern:
-                try:
-                    if re.match(pattern, email or "", re.IGNORECASE):
-                        matched.append(cohort_id)
-                except Exception:
-                    pass
+            raw_pattern = cconfig.get("pattern")
+            pattern = "" if raw_pattern is None else str(raw_pattern)
+            if not pattern:
+                _warn_invalid_cohort(cohort_id, name, ctype, "pattern is missing")
+                continue
+            try:
+                admitted = re.match(pattern, email or "", re.IGNORECASE)
+            except Exception:
+                # Not only re.error: a huge repeat count raises OverflowError,
+                # deep nesting RecursionError.
+                _warn_invalid_cohort(cohort_id, name, ctype, "pattern does not compile")
+                continue
+            if admitted:
+                matched.append(cohort_id)
 
         elif ctype == "keycloak_group":
-            group_name = str(cconfig.get("group_name", ""))
-            if group_name and email:
+            raw_group = cconfig.get("group_name")
+            group_name = "" if raw_group is None else str(raw_group)
+            if not group_name:
+                _warn_invalid_cohort(cohort_id, name, ctype, "group_name is missing")
+                continue
+            if email:
                 now = time.time()
                 group_emails: set | None = None
                 with _KC_GROUP_CACHE_LOCK:
@@ -1324,7 +1465,11 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
               ra.checksum AS rollback_checksum,
               c.rollout_config,
               c.created_at AS campaign_created_at,
-              c.is_experiment
+              c.is_experiment,
+              a.signature AS artifact_signature,
+              c.restart_required,
+              a.platform_variant  AS artifact_variant,
+              ra.platform_variant AS rollback_variant
             FROM campaigns c
             LEFT JOIN artifacts a  ON a.id  = c.artifact_id
             LEFT JOIN artifacts ra ON ra.id = c.rollback_artifact_id
@@ -1334,13 +1479,16 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
               AND (
                     (%(plugin_id)s::int IS NOT NULL AND c.plugin_id = %(plugin_id)s)
                  OR ((%(plugin_id)s::int IS NULL OR c.plugin_id IS NULL)
-                     AND a.device_type = %(device_type)s)
+                     AND a.device_type = %(device_type)s
+                     -- Campagne sans plugin : son artefact, s'il a un propriétaire,
+                     -- ne part qu'aux postes de ce plugin (issue #62).
+                     AND (a.plugin_id IS NULL OR %(plugin_id)s::int IS NULL
+                          OR a.plugin_id = %(plugin_id)s))
               )
             -- Précédence : un bras ciblé (cohorte) bat le rollout général non
             -- ciblé ; priority départage ; created_at en dernier ressort. Permet
             -- au rollout stable et aux campagnes d'expé cohorte de coexister.
             ORDER BY (c.target_cohort_id IS NOT NULL) DESC, c.priority DESC, c.created_at DESC
-            LIMIT 1
             """,
             {
                 "cohort_ids": cohort_filter if cohort_filter else [None],
@@ -1348,10 +1496,18 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
                 "device_type": device_type,
             },
         )
-        row = cur.fetchone()
+        rows = cur.fetchall()
     except Exception:
+        # Typiquement une base en retard d'une migration : sans ce journal, plus
+        # aucun poste ne reçoit de mise à jour et rien ne le dit.
+        logger.exception("résolution de la campagne active impossible : aucune directive servie")
         return None
 
+    # Bornes de version d'hôte de l'artefact (colonnes 8 et 9) : la première
+    # campagne, dans l'ordre de précédence, dont l'artefact sert l'hôte du poste.
+    # Le paquet Thunderbird 31 et le paquet Thunderbird 60 d'un même plugin ont
+    # chacun leur campagne : un poste écarté par la première passe à la suivante.
+    row = next((r for r in rows if _host_bounds.admits(platform_version, r[8], r[9])), None)
     if not row:
         return None
 
@@ -1360,16 +1516,12 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
         artifact_version, artifact_s3_path, artifact_checksum, changelog_url,
         min_host_version, max_host_version,
         rollback_s3_path, rollback_version, rollback_checksum,
-        rollout_config, campaign_created_at, is_experiment,
-    ) = row
-
-    # Filter by host (platform) version compatibility
-    if platform_version and min_host_version:
-        if _parse_version_tuple(platform_version) < _parse_version_tuple(min_host_version):
-            return None
-    if platform_version and max_host_version:
-        if _parse_version_tuple(platform_version) >= _parse_version_tuple(max_host_version):
-            return None
+        rollout_config, campaign_created_at, is_experiment, artifact_signature,
+        restart_required,
+    ) = row[:18]
+    # Variante des artefacts (colonnes ajoutées en fin de ligne) : un binaire de
+    # variante ne se désigne pas par « slug-version » (voir _pinned_artifact_url).
+    artifact_variant, rollback_variant = (tuple(row[18:20]) + (None, None))[:2]
 
     deadline_iso: str | None = None
     if deadline_at is not None:
@@ -1395,29 +1547,17 @@ def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: 
         "rollout_config": rollout_config if isinstance(rollout_config, dict) else None,
         "campaign_created_at": campaign_created_at,
         "is_experiment": bool(is_experiment),
+        # Enveloppe signée du paquet servi (ADR-0006), None si le DM ne signe pas.
+        "artifact_signature": artifact_signature if isinstance(artifact_signature, dict) else None,
+        "restart_required": bool(restart_required),
+        "artifact_variant": str(artifact_variant or ""),
+        "rollback_variant": str(rollback_variant or ""),
     }
 
 
 def _get_current_rollout_percent(campaign: dict, stages: list) -> int:
     """Return the active rollout percent based on elapsed time since campaign start."""
-    import datetime
-    start = campaign.get("campaign_created_at")
-    if start is None:
-        return 100
-    if hasattr(start, "timestamp"):
-        start_ts = start.timestamp()
-    else:
-        try:
-            start_ts = datetime.datetime.fromisoformat(str(start)).timestamp()
-        except Exception:
-            return 100
-    elapsed_hours = (time.time() - start_ts) / 3600
-    cumulative_hours = 0
-    for stage in stages:
-        cumulative_hours += stage.get("duration_hours", 0)
-        if elapsed_hours < cumulative_hours or stage.get("percent", 100) == 100:
-            return stage.get("percent", 100)
-    return 100
+    return _update_rules.current_rollout_percent(campaign.get("campaign_created_at"), stages)
 
 
 def _binaries_route_url(s3_path: str) -> str:
@@ -1439,31 +1579,27 @@ def _build_update_directive(
     device_name: str = "",
 ) -> dict | None:
     """Build the update directive dict, or return None if no action needed."""
-    if not plugin_version or plugin_version in ("unknown", "0", "") or not campaign:
+    if not campaign:
         return None
 
     artifact_version = campaign["artifact_version"]
-    if not artifact_version:
+    # Règle partagée avec l'admin (postes éligibles) : app.services.update_rules.
+    action, _reason = _update_rules.decide_update(
+        plugin_version=plugin_version,
+        target_version=artifact_version,
+        is_experiment=bool(campaign.get("is_experiment")),
+        has_rollback=bool(campaign["rollback_s3_path"] and campaign["rollback_version"]),
+    )
+    if action is None:
         return None
-
-    if plugin_version == artifact_version:
-        return None
-
-    pv = _parse_version_tuple(plugin_version)
-    av = _parse_version_tuple(artifact_version)
 
     # Check rollout percentage gating
-    rollout_config = campaign.get("rollout_config")
-    if rollout_config and isinstance(rollout_config, dict) and client_uuid:
-        stages = rollout_config.get("stages", [])
-        if stages:
-            current_percent = _get_current_rollout_percent(campaign, stages)
-            if current_percent < 100:
-                device_hash = int(hashlib.md5(client_uuid.encode(), usedforsecurity=False).hexdigest()[:8], 16) % 100
-                if device_hash >= current_percent:
-                    return None  # Not yet eligible for this rollout stage
+    current_percent = _update_rules.campaign_rollout_percent(
+        campaign.get("rollout_config"), campaign.get("campaign_created_at"))
+    if not _update_rules.rollout_admits(client_uuid, current_percent):
+        return None  # Not yet eligible for this rollout stage
 
-    def _pinned_artifact_url(s3_path, version):
+    def _pinned_artifact_url(s3_path, version, variant=""):
         """URL épinglée sur la version visée par la directive, pour TOUTE
         directive : update ordinaire, expérimentation et rollback (issue #40).
 
@@ -1478,51 +1614,29 @@ def _build_update_directive(
         exact dans tous les modes.
         """
         ext = os.path.splitext(str(s3_path or ""))[1]
+        # Binaire de variante (ex. le paquet Thunderbird 31 et le paquet
+        # Thunderbird 60 d'un même numéro) : « slug-version » désigne le binaire
+        # principal de la version, pas forcément celui-ci. On le nomme par son
+        # fichier, que catalog_download_file sert exactement
+        # (_serve_variant_by_filename, avec repli sur l'admin comme le reste).
+        if device_name and ext in _CATALOG_KNOWN_EXT and variant:
+            return f"/catalog/{device_name}/download/{os.path.basename(str(s3_path))}"
         if device_name and ext in _CATALOG_KNOWN_EXT:
             return f"/catalog/{device_name}/download/{device_name}-{version}{ext}"
         return _binaries_route_url(s3_path)
 
-    # Campagnes d'expérimentation : PIN de la version cible. On sert la cible dès
-    # que le device n'y est pas déjà (l'égalité stricte est court-circuitée plus
-    # haut), sans exiger cible > courante. C'est ce qui rend déployables les
-    # builds suffixées (ex. 1.6.0-rc1) que _parse_version_tuple réduit à (0,).
+    # Campagnes d'expérimentation : PIN de la version cible (servie dès que le
+    # device n'y est pas, sans exiger cible > courante). Campagne ordinaire :
+    # installée < cible, pré-versions comprises (« 1.6.0-rc1 » < « 1.6.0 »).
     # Le client DOIT renvoyer la version cible exacte ensuite, sinon re-update.
-    if campaign.get("is_experiment"):
-        return {
-            "action": "update",
-            "current_version": plugin_version,
-            "target_version": artifact_version,
-            "artifact_url": _pinned_artifact_url(campaign["artifact_s3_path"], artifact_version),
-            "checksum": campaign["artifact_checksum"],
-            "urgency": campaign["urgency"],
-            "changelog_url": campaign["changelog_url"],
-            "deadline_at": campaign["deadline_iso"],
-            "campaign_id": campaign["campaign_id"],
-            "plugin_slug": device_name or None,
-        }
-
-    if pv < av:
-        return {
-            "action": "update",
-            "current_version": plugin_version,
-            "target_version": artifact_version,
-            "artifact_url": _pinned_artifact_url(campaign["artifact_s3_path"], artifact_version),
-            "checksum": campaign["artifact_checksum"],
-            "urgency": campaign["urgency"],
-            "changelog_url": campaign["changelog_url"],
-            "deadline_at": campaign["deadline_iso"],
-            "campaign_id": campaign["campaign_id"],
-            "plugin_slug": device_name or None,
-        }
-
-    # plugin_version > artifact_version → possible rollback
-    if campaign["rollback_s3_path"] and campaign["rollback_version"]:
+    if action == _update_rules.ROLLBACK:
         return {
             "action": "rollback",
             "current_version": plugin_version,
             "target_version": campaign["rollback_version"],
             "artifact_url": _pinned_artifact_url(campaign["rollback_s3_path"],
-                                                 campaign["rollback_version"]),
+                                                 campaign["rollback_version"],
+                                                 campaign.get("rollback_variant", "")),
             "checksum": campaign["rollback_checksum"],
             "urgency": campaign["urgency"],
             "changelog_url": campaign["changelog_url"],
@@ -1531,7 +1645,29 @@ def _build_update_directive(
             "plugin_slug": device_name or None,
         }
 
-    return None
+    directive = {
+        "action": "update",
+        "current_version": plugin_version,
+        "target_version": artifact_version,
+        "artifact_url": _pinned_artifact_url(campaign["artifact_s3_path"], artifact_version,
+                                             campaign.get("artifact_variant", "")),
+        "checksum": campaign["artifact_checksum"],
+        "urgency": campaign["urgency"],
+        "changelog_url": campaign["changelog_url"],
+        "deadline_at": campaign["deadline_iso"],
+        "campaign_id": campaign["campaign_id"],
+        "plugin_slug": device_name or None,
+    }
+    # Signature du paquet servi (ADR-0006) : le plugin la vérifie avant d'installer.
+    # Absente si le DM ne signe pas ; la clé n'existe alors pas dans la directive.
+    if campaign.get("artifact_signature"):
+        directive["signature"] = _package_signing.with_current_delegation(campaign["artifact_signature"])
+    # Redémarrage du logiciel hôte demandé au déploiement : le plugin le propose
+    # à l'utilisateur après l'installation. Seul `true` est émis ; sans demande,
+    # la clé n'existe pas dans la directive.
+    if campaign.get("restart_required"):
+        directive["restart_required"] = True
+    return directive
 
 
 def _upsert_campaign_device_status(cur, *, campaign_id: int, client_uuid: str, email: str, version_before: str) -> None:
@@ -2128,6 +2264,18 @@ def _apply_llm_proxy_overrides(cfg: dict, *, relay_ok: bool, relay_meta: dict | 
     config_obj["rerankModel"] = rerank_model
     config_obj["rerankEndpoint"] = rerank_endpoint
     config_obj["rerankToken"] = str(config_obj.get("llmToken") or "") if rerank_endpoint else ""
+
+    # Éloignement : le modèle de vision qui lit une page ou une zone d'une pièce.
+    # Les requêtes passent par /llm/v1 comme les autres (routage par LLM_BACKENDS) ;
+    # ici on ne fait qu'annoncer le nom du modèle. Vide = on laisse la valeur du
+    # gabarit du plugin, s'il en déclare une.
+    vision_model = str(runtime_config.cfg("ELOIGNEMENT_VISION_MODEL_NAME", "") or "").strip()
+    if vision_model:
+        config_obj["eloignementOcrModele"] = vision_model
+    # Et le moteur de l'async-api qui lit une pièce entière, par le service `ocr` du relais d'outils.
+    ocr_service = str(runtime_config.cfg("ELOIGNEMENT_OCR_SERVICE_NAME", "") or "").strip()
+    if ocr_service:
+        config_obj["eloignementOcrService"] = ocr_service
     return cfg
 
 
@@ -3064,7 +3212,9 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
     manifest_version_str = request.headers.get("X-Manifest-Version", "").strip()
     manifest_version: int | None = int(manifest_version_str) if manifest_version_str.isdigit() else None
     client_uuid = request.headers.get("X-Client-UUID", "").strip()
-    email = request.headers.get("X-User-Email", "").strip()
+    # Adresse vérifiée à l'enrôlement d'abord, en-tête en repli (issue #54) : elle
+    # décide des cohortes, donc des campagnes, des flags et des communications.
+    email, _email_verified = _caller_email(request, bool(relay_ok), relay_meta)
 
     # ---- Step 2: Infer platform_variant
     platform_variant = _infer_platform_variant(platform_type, platform_version, manifest_version)
@@ -3130,6 +3280,8 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                         except Exception:
                             logger.debug("campaign_device_status upsert skipped (table may not exist)")
         except Exception:
+            _log_config_fallback("config enrichment failed: update directive, cohort flags and "
+                                 "communications are left out of this response")
             update_directive = None
             flags = {}
             communications = []
@@ -3194,6 +3346,8 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                 finally:
                     conn.close()
             except Exception:
+                _log_config_fallback("config enrichment failed: update directive, flags and "
+                                     "communications are left out of this response")
                 update_directive = None
                 flags = {}
                 forced_flags = {}
@@ -3724,8 +3878,31 @@ async def ack_communication_endpoint(comm_id: int, request: Request):
 # ── Campaign REST API ───────────────────────────────────────────────────
 
 
+def _unauthorized(request: Request) -> JSONResponse:
+    """Refus d'un appel à l'API. Pour une clé d'API, la raison est dite (expirée,
+    révoquée, portée ou plugin) : c'est ce qu'il faut à qui tient la clé pour agir."""
+    reason = getattr(request.state, "api_key_refusal", "")
+    if reason:
+        status = 403 if reason in (_api_keys.SCOPE, _api_keys.PLUGIN) else 401
+        return JSONResponse({"ok": False, "error": _api_keys.REASON_MESSAGES.get(reason, "Unauthorized"),
+                             "code": reason}, status_code=status)
+    return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+
+
 def _verify_admin_token(request: Request) -> bool:
-    """Check X-Admin-Token header against DM_QUEUE_ADMIN_TOKEN."""
+    """Jeton de service (X-Admin-Token == DM_QUEUE_ADMIN_TOKEN) ou clé d'API personnelle.
+
+    Clé d'API (`Authorization: Bearer dmk_…` ou `X-Admin-Token: dmk_…`) : portée,
+    plugins et échéance sont contrôlés pour CET appel ; l'identité du titulaire
+    est posée dans `request.state.api_actor`, pour l'audit.
+    """
+    key = _api_keys.token_from_headers(request.headers)
+    if key:
+        from app.admin.auth import authenticate_api_key as _authenticate_api_key
+        actor, reason = _authenticate_api_key(request, key, plugin=request.path_params.get("slug"))
+        request.state.api_actor = actor
+        request.state.api_key_refusal = reason
+        return actor is not None
     expected = os.getenv("DM_QUEUE_ADMIN_TOKEN", "")
     if not expected:
         return False
@@ -3747,9 +3924,35 @@ async def api_plugin_deploy(slug: str, request: Request):
       - general (bool, optional): déclare aussi cette version « générale »
         (issue #40), la seule annoncée par les canaux natifs. Défaut : non —
         publier ne diffuse plus à tout le parc.
+      - overwrite (bool, optional): confirme le remplacement du binaire quand
+        ce numéro de version existe déjà avec un binaire différent. Sans lui,
+        409 (issue #132) : les postes déjà sur ce numéro ne recevraient rien.
+      - signature (file, optional): enveloppe .sig.json publiée avec le paquet
+        (signature d'origine, ADR-0006). Exigée si l'instance est en politique
+        « require ».
+      - confirm_ref (bool, optional): accepte un paquet signé construit depuis
+        une référence hors de DM_PACKAGE_ALLOWED_REFS. Tracé.
+      - skip_signature (bool, optional): importe sans signature d'origine un
+        paquet d'un plugin listé dans DM_PACKAGE_SIGNATURE_OPTIONAL_PLUGINS
+        (chaîne de build qui ne signe pas encore). Sans lui, 409. Tracé.
+      - restart_required (bool, optional): la directive demandera au plugin de
+        proposer le redémarrage du logiciel hôte après l'installation.
+      - confirm_prerelease (bool, optional): sur une instance de production,
+        confirme le déploiement d'une pré-version (-rc.N, -dev.N) par cette
+        campagne ordinaire (issue #106). Sans lui, 409.
+      - adapt_config (bool, optional, défaut : oui): remplace les valeurs de
+        configuration que le DM gouverne (LLM, Keycloak) par celles de cette
+        instance (issue #107). « false » garde celles du paquet.
+      - min_host_version / max_host_version (str, optional): plage [min, max[ des
+        versions du logiciel hôte que ce binaire sert (ex. max_host_version=60 pour
+        le paquet Thunderbird 31, min_host_version=60 pour le paquet Thunderbird 60).
+        Deux binaires d'un même numéro, chacun borné, coexistent : /config sert à
+        chaque poste celui de son hôte (X-Platform-Version).
+      - platform_variant (str, optional): nom de la variante de ce binaire (ex.
+        tb31). Par défaut, dérivé des bornes (« hote-0-60 ») ; vide sans bornes.
     """
     if not _verify_admin_token(request):
-        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        return _unauthorized(request)
 
     form = await request.form()
     binary = form.get("binary")
@@ -3766,6 +3969,21 @@ async def api_plugin_deploy(slug: str, request: Request):
     urgency = str(form.get("urgency", "normal")).strip()
     cohort_id = form.get("cohort_id")
     make_general = str(form.get("general", "")).strip().lower() in ("1", "true", "on", "yes")
+    overwrite = str(form.get("overwrite", "")).strip().lower() in ("1", "true", "on", "yes")
+    keep_bootstrap = str(form.get("keep_bootstrap", "")).strip().lower() in ("1", "true", "on", "yes")
+    confirm_ref = str(form.get("confirm_ref", "")).strip().lower() in ("1", "true", "on", "yes")
+    skip_signature = str(form.get("skip_signature", "")).strip().lower() in ("1", "true", "on", "yes")
+    build_signature = await _form_file_bytes(form, "signature")
+    adapt_config = str(form.get("adapt_config", "true")).strip().lower() not in ("0", "false", "off", "no")
+    confirm_prerelease = str(form.get("confirm_prerelease", "")).strip().lower() in ("1", "true", "on", "yes")
+    restart_required = str(form.get("restart_required", "")).strip().lower() in ("1", "true", "on", "yes")
+    if cohort_id not in (None, "") and not str(cohort_id).strip().isdigit():
+        return JSONResponse({"ok": False, "error": "cohort_id must be an integer"}, status_code=400)
+    try:
+        host = _host_target(form.get("platform_variant"), form.get("min_host_version"),
+                            form.get("max_host_version"))
+    except ValueError as e:
+        return JSONResponse({"ok": False, "error": str(e), "code": "host_bounds"}, status_code=400)
 
     db_url = _db_url_bootstrap() or _db_url()
     if not psycopg2 or not db_url:
@@ -3775,16 +3993,77 @@ async def api_plugin_deploy(slug: str, request: Request):
     # aller-retour dans le threadpool, hors event-loop.
     return await run_in_threadpool(
         _deploy_plugin_db_work, slug, data, orig_filename, version, strategy, urgency, cohort_id, db_url,
-        make_general,
+        make_general, overwrite, keep_bootstrap, build_signature, confirm_ref, adapt_config,
+        confirm_prerelease, restart_required, skip_signature,
+        getattr(request.state, "api_actor", None), host,
     )
+
+
+def _host_target(platform_variant, min_host_version, max_host_version) -> dict:
+    """Variante et bornes d'hôte d'un binaire envoyé, vérifiées (ValueError sinon).
+
+    {variant, min, max} : `variant` est celle donnée ou celle dérivée des bornes
+    (app.services.host_bounds.variant), sûre dans un nom de fichier.
+    """
+    low, high = _host_bounds.normalize(min_host_version, max_host_version)
+    variant = _host_bounds.variant(platform_variant, low, high)
+    if variant:
+        try:
+            safe = _safe_segment(variant, "platform_variant")
+        except HTTPException:
+            safe = None
+        if safe != variant:
+            raise ValueError(f"Variante illisible (« {variant} ») : lettres, chiffres, point, "
+                             "tiret, « + » ou « _ », sans « / ».")
+    return {"variant": variant, "min": low, "max": high}
+
+
+async def _form_file_bytes(form, field: str) -> bytes | None:
+    """Contenu d'un fichier de formulaire facultatif (None s'il est absent ou vide)."""
+    item = form.get(field)
+    if item is None or not hasattr(item, "read"):
+        return None
+    content = await item.read()
+    return content or None
+
+
+def _audit_package_import(cur, *, route: str, artifact_id, slug: str, version: str, checksum: str,
+                          provenance: dict | None, signed: bool, actor: dict | None = None) -> None:
+    """Trace d'audit d'un import par l'API (jeton de service) : origine contrôlée ou non,
+    référence confirmée hors liste, paquet signé ou non. Jamais l'enveloppe elle-même."""
+    try:
+        from app.admin.helpers import audit_log as _audit_log
+        build = (provenance or {}).get("build") or {}
+        # Clé d'API : l'appel est attribué à son titulaire ; jeton de service : anonyme.
+        _audit_log(cur, actor=actor or {"email": "api-token", "sub": "service-token"}, action="package.import",
+                   resource_type="artifact", resource_id=str(artifact_id), plugin=slug or None,
+                   payload={"route": route, "version": version, "checksum": checksum, "signed": signed,
+                            "upstream_sha256": ((provenance or {}).get("upstream") or {}).get("sha256"),
+                            "build": {k: build.get(k) for k in ("status", "keyid", "repository", "ref", "commit",
+                                                                  "ref_allowed", "ref_confirmed", "waived")
+                                      if build.get(k) is not None}})
+    except Exception:
+        logger.exception("audit de l'import impossible")
+
+
+def _package_refused_response(e: _package_import.PackageRefused) -> JSONResponse:
+    """Refus d'import (ADR-0006) : 409 si une confirmation le lève, 422 sinon."""
+    status = 409 if e.code in (_package_import.REF_NOT_ALLOWED, _package_import.SIGNATURE_WAIVABLE) else 422
+    return JSONResponse({"ok": False, "error": str(e), "code": e.code,
+                         "build": e.info.get("build")}, status_code=status)
 
 
 def _deploy_plugin_db_work(
     slug: str, data: bytes, orig_filename: str, version: str, strategy: str, urgency: str, cohort_id, db_url: str,
-    make_general: bool = False,
+    make_general: bool = False, overwrite: bool = False, keep_bootstrap: bool = False,
+    build_signature: bytes | None = None, confirm_ref: bool = False, adapt_config: bool = True,
+    confirm_prerelease: bool = False, restart_required: bool = False, skip_signature: bool = False,
+    actor: dict | None = None, host: dict | None = None,
 ):
     """Partie bloquante de POST /api/plugins/{slug}/deploy (DB + zip + persist
     binaire) — exécutée en threadpool par l'endpoint async."""
+    host = host or {"variant": "", "min": None, "max": None}
+    _variant_part = f"-{host['variant']}" if host["variant"] else ""
     import io as _io
     import zipfile as _zf
 
@@ -3793,11 +4072,12 @@ def _deploy_plugin_db_work(
     conn.autocommit = True
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, device_type, name FROM plugins WHERE slug = %s AND status = 'active'", (slug,))
+            cur.execute("SELECT id, device_type, name, extension_id FROM plugins "
+                        "WHERE slug = %s AND status = 'active'", (slug,))
             prow = cur.fetchone()
             if not prow:
                 return JSONResponse({"ok": False, "error": f"Plugin '{slug}' not found"}, status_code=404)
-            plugin_id, device_type, plugin_name = prow
+            plugin_id, device_type, plugin_name, extension_id = prow
 
             # 2. Auto-detect version from package if not provided
             if not version:
@@ -3826,6 +4106,7 @@ def _deploy_plugin_db_work(
 
             # 3. Extract dm-config.json and dm-manifest.json
             deploy_config_template = None
+            config_report: list[dict] = []
             dm_manifest = None
             try:
                 with _zf.ZipFile(_io.BytesIO(data)) as zf:
@@ -3833,26 +4114,37 @@ def _deploy_plugin_db_work(
                         basename = zname.rsplit("/", 1)[-1].lower()
                         if basename in ("dm-config.json", "dm_config.json") and not deploy_config_template:
                             raw = zf.read(zname).decode("utf-8", errors="replace")
-                            deploy_config_template = json.loads(raw)
+                            deploy_config_template, config_report = _package_config.adapt(
+                                json.loads(raw), replace=adapt_config)
                         elif basename in ("dm-manifest.json", "dm_manifest.json") and not dm_manifest:
                             raw = zf.read(zname).decode("utf-8", errors="replace")
                             dm_manifest = json.loads(raw)
             except Exception:
                 pass
 
-            # 4. Strip dm metadata from binary, compute checksum, store
+            # 4. Strip dm metadata from binary, inscrire la liste de DM de
+            # l'instance si celle du paquet diffère (issue #133), compute checksum
+            # — sur le paquet tel qu'il sera servi —, store.
+            bootstrap_info = None
+            _ext = os.path.splitext(orig_filename or "")[1] or ".oxt"
             try:
-                strip_names = {"dm-config.json", "dm_config.json", "dm-manifest.json", "dm_manifest.json"}
-                src = _zf.ZipFile(_io.BytesIO(data))
-                buf = _io.BytesIO()
-                with _zf.ZipFile(buf, "w", _zf.ZIP_DEFLATED) as dst:
-                    for item in src.infolist():
-                        if item.filename.lower() in strip_names:
-                            continue
-                        dst.writestr(item, src.read(item.filename))
-                data = buf.getvalue()
-            except Exception:
-                pass
+                cur.execute("SELECT alias FROM plugin_aliases WHERE plugin_id = %s", (plugin_id,))
+                data, bootstrap_info = _package_import.import_package(
+                    data, slug=slug, version=version, filename=f"{slug}-{version}{_variant_part}{_ext}",
+                    build_signature=build_signature, keep_bootstrap=keep_bootstrap,
+                    confirm_ref=confirm_ref, slug_aliases=[row[0] for row in cur.fetchall()],
+                    skip_signature=skip_signature, extension_id=extension_id or "")
+            except _package_bootstrap.SignedPackageMismatch as e:
+                return JSONResponse({"ok": False, "error": str(e), "code": "bootstrap_signed",
+                                     "bootstrap": e.info}, status_code=409)
+            except _package_import.PackageRefused as e:
+                return _package_refused_response(e)
+            except zipfile.BadZipFile:
+                logger.warning("api_plugin_deploy: archive illisible, stockée telle quelle")
+            if bootstrap_info is not None and config_report:
+                _digest = _package_config.summary(config_report)
+                bootstrap_info["config"] = {k: _digest[k] for k in ("replaced", "kept_unknown", "kept")}
+                bootstrap_info["notes"] = list(bootstrap_info.get("notes") or []) + _digest["messages"]
 
             checksum = "sha256:" + hashlib.sha256(data).hexdigest()
             # Assainir chaque composant fourni par l'utilisateur avant de
@@ -3861,7 +4153,48 @@ def _deploy_plugin_db_work(
             device_type = _safe_segment(device_type, "device_type")
             version = _safe_segment(version, "version")
             filename = _safe_segment(orig_filename or f"{slug}-{version}.oxt", "filename")
-            rel_path = f"{device_type}/{version}_{filename}"
+            # Le slug dans le nom stocké : deux plugins de même type qui envoient un
+            # fichier de même nom pour le même numéro ne s'écrasent pas (issue #62).
+            _slug_part = _safe_segment(slug, "slug")
+            _stored = filename if filename.startswith(f"{_slug_part}-") else f"{_slug_part}-{filename}"
+            # La variante aussi : le paquet Thunderbird 31 et le paquet Thunderbird 60
+            # d'un même numéro, envoyés sous le même nom, ne s'écrasent pas.
+            if host["variant"]:
+                _stem, _dot, _suffix = _stored.rpartition(".")
+                _stored = (f"{_stem}-{host['variant']}.{_suffix}" if _dot
+                           else f"{_stored}-{host['variant']}")
+            rel_path = f"{device_type}/{version}_{_stored}"
+
+            # Contrôles AVANT de persister le binaire (issue #132). Cette route
+            # crée une campagne ordinaire : version qu'on ne sait pas ordonner = refus.
+            from app.services.versions import PRERELEASE_ORDINARY_CODE as _PRERELEASE_CODE
+            from app.services.versions import prerelease_campaign_message as _prerelease_message
+            from app.services.versions import unorderable_version_message as _unorderable
+            unreadable = _unorderable(version)
+            if unreadable:
+                return JSONResponse({"ok": False, "error": unreadable, "code": "version_format"},
+                                    status_code=400)
+            # Pré-version en campagne ordinaire sur une production (issue #106).
+            _prerelease_warning = _prerelease_message(version, os.getenv("DM_APP_ENV", ""))
+            if _prerelease_warning and not confirm_prerelease:
+                return JSONResponse({"ok": False, "error": _prerelease_warning, "code": _PRERELEASE_CODE},
+                                    status_code=409)
+            from app.admin.services import artifacts as _artifacts_svc
+            try:
+                _artifacts_svc.check_overwrite(
+                    cur, device_type=device_type, platform_variant=host["variant"], version=version,
+                    checksum=checksum, confirmed=overwrite, plugin_id=plugin_id)
+            except _artifacts_svc.ArtifactTaken as e:
+                return JSONResponse({"ok": False, "error": str(e), "code": e.code},
+                                    status_code=409)
+            except _artifacts_svc.ArtifactConflict as e:
+                return JSONResponse({"ok": False, "error": str(e), "code": "version_exists"},
+                                    status_code=409)
+            if cohort_id not in (None, ""):
+                cur.execute("SELECT 1 FROM cohorts WHERE id = %s", (int(cohort_id),))
+                if not cur.fetchone():
+                    return JSONResponse({"ok": False, "error": f"cohort {cohort_id} not found"},
+                                        status_code=400)
 
             # Persist (local PVC cache + admin forward, or straight to S3 — see
             # settings.binaries_mode) and use the returned reference as canonical.
@@ -3869,14 +4202,14 @@ def _deploy_plugin_db_work(
             binary_ref = _persist_plugin_binary(data, rel_path, filename, device_type)
 
             # 5. Upsert artifact — use the persisted reference as canonical
-            cur.execute("""
-                INSERT INTO artifacts (device_type, platform_variant, version, s3_path, checksum)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (device_type, platform_variant, version) DO UPDATE SET
-                    s3_path = EXCLUDED.s3_path, checksum = EXCLUDED.checksum, released_at = NOW()
-                RETURNING id
-            """, (device_type, "", version, binary_ref, checksum))
-            artifact_id = cur.fetchone()[0]
+            artifact_id = _artifacts_svc.create_artifact(
+                cur, device_type=device_type, platform_variant=host["variant"], version=version,
+                s3_path=binary_ref, checksum=checksum, bootstrap_info=bootstrap_info,
+                plugin_id=plugin_id, min_host_version=host["min"], max_host_version=host["max"])
+            bootstrap_info, package_signature, package_provenance = _package_import.split_info(bootstrap_info)
+            _audit_package_import(cur, route="api.plugin_deploy", artifact_id=artifact_id, slug=slug,
+                                  version=version, checksum=checksum, provenance=package_provenance,
+                                  signed=package_signature is not None, actor=actor)
 
             # 6. Deprecate old versions + upsert new version
             cur.execute("UPDATE plugin_versions SET status = 'deprecated' WHERE plugin_id = %s AND status = 'published' AND version <> %s", (plugin_id, version))
@@ -3897,6 +4230,13 @@ def _deploy_plugin_db_work(
                 RETURNING id
             """, (plugin_id, version, artifact_id, release_notes))
             version_id = cur.fetchone()[0]
+            if host["variant"]:
+                # Binaire borné par version d'hôte : rattaché à la version comme
+                # variante, à côté de l'autre binaire du même numéro (campagne par
+                # défaut, fiche du catalogue).
+                _catalog_svc.link_version_artifact(
+                    cur, plugin_version_id=version_id, artifact_id=artifact_id,
+                    platform_variant=host["variant"])
             if make_general:
                 previous_general, _ = _catalog_svc.set_general_version(cur, plugin_id, version_id)
                 try:
@@ -3941,7 +4281,8 @@ def _deploy_plugin_db_work(
             # mais laisse coexister les campagnes d'expérimentation (is_experiment).
             from app.admin.services import campaigns as _campaigns_svc
             _campaigns_svc.autocomplete_superseded(
-                cur, plugin_id=plugin_id, is_experiment=False, target_cohort_id=None)
+                cur, plugin_id=plugin_id, is_experiment=False, target_cohort_id=None,
+                artifact_id=artifact_id)
 
             rollout_config = None
             if strategy == "canary":
@@ -3955,8 +4296,8 @@ def _deploy_plugin_db_work(
 
             cur.execute("""
                 INSERT INTO campaigns (name, type, artifact_id, plugin_id, version_id,
-                    target_cohort_id, urgency, status, rollout_config, created_by)
-                VALUES (%s, 'plugin_update', %s, %s, %s, %s, %s, 'active', %s, 'api')
+                    target_cohort_id, urgency, status, rollout_config, created_by, restart_required)
+                VALUES (%s, 'plugin_update', %s, %s, %s, %s, %s, 'active', %s, %s, %s)
                 RETURNING id
             """, (
                 f"Release {plugin_name} v{version}",
@@ -3964,6 +4305,8 @@ def _deploy_plugin_db_work(
                 int(cohort_id) if cohort_id else None,
                 urgency,
                 json.dumps(rollout_config) if rollout_config else None,
+                (actor or {}).get("email") or "api",
+                restart_required,
             ))
             campaign_id = cur.fetchone()[0]
 
@@ -3978,6 +4321,14 @@ def _deploy_plugin_db_work(
             "strategy": strategy,
             "general": make_general,
             "feature_flags": flags_diff,
+            # Liste de DM que porte le paquet servi (issue #133) ; un écart ou une
+            # réécriture est aussi dit dans « warnings ».
+            "bootstrap": bootstrap_info,
+            # Contrôle d'origine et signature du paquet servi (ADR-0006).
+            "provenance": package_provenance,
+            "signed": package_signature is not None,
+            "warnings": ([bootstrap_info["message"]] if (bootstrap_info or {}).get("message") else [])
+                        + list((bootstrap_info or {}).get("notes") or []),
         }, status_code=201)
     except Exception as e:
         logger.exception("api_plugin_deploy failed")
@@ -3990,7 +4341,7 @@ def _deploy_plugin_db_work(
 async def api_create_campaign(request: Request):
     """Create a new campaign via REST API."""
     if not _verify_admin_token(request):
-        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        return _unauthorized(request)
     try:
         body = await request.json()
     except Exception:
@@ -4010,23 +4361,20 @@ def _create_campaign_db_work(body: dict, db_url: str):
         conn = psycopg2.connect(db_url)
         conn.autocommit = True
         with conn.cursor() as cur:
-            # Resolve plugin_id from artifact's device_type
+            # Plugin de l'artefact : son propriétaire, pas le premier plugin de son
+            # type venu (issue #62).
             plugin_id = body.get("plugin_id")
             artifact_id = body.get("artifact_id")
             if not plugin_id and artifact_id:
-                cur.execute("""
-                    SELECT p.id FROM plugins p
-                    JOIN artifacts a ON a.device_type = p.device_type
-                    WHERE a.id = %s AND p.status = 'active' LIMIT 1
-                """, (artifact_id,))
-                prow = cur.fetchone()
-                if prow:
-                    plugin_id = prow[0]
+                from app.admin.services.campaigns import plugin_id_for_artifact
+                plugin_id = plugin_id_for_artifact(cur, artifact_id)
 
             status = body.get("status", "draft")
             is_experiment = bool(body.get("is_experiment", False))
             priority = int(body.get("priority", 0) or 0)
             target_cohort_id = body.get("target_cohort_id")
+            if is_experiment:
+                _cohorts_svc.validate_experiment_cohort(cur, target_cohort_id)
 
             # Auto-complétion scopée (voir campaigns_svc.autocomplete_superseded) :
             # une release générale supersede les non-expé du plugin ; une expé ne
@@ -4036,7 +4384,8 @@ def _create_campaign_db_work(body: dict, db_url: str):
                 _campaigns_svc.autocomplete_superseded(
                     cur, plugin_id=plugin_id, is_experiment=is_experiment,
                     target_cohort_id=target_cohort_id,
-                    campaign_type=body.get("type", "plugin_update"))
+                    campaign_type=body.get("type", "plugin_update"),
+                    artifact_id=artifact_id)
 
             cur.execute(
                 """
@@ -4065,35 +4414,74 @@ def _create_campaign_db_work(body: dict, db_url: str):
             campaign_id = cur.fetchone()[0]
         conn.close()
         return JSONResponse({"ok": True, "campaign_id": campaign_id}, status_code=201)
+    except _cohorts_svc.TargetError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/api/campaigns")
+async def api_list_campaigns(request: Request, plugin: str | None = None,
+                             status: str | None = None, limit: int = 100):
+    """Liste des campagnes (issue #132) : plugin, version, statut, expérimentation,
+    cible, dates — pour diagnostiquer sans passer par la base.
+
+    Filtres : ``?plugin=<slug>``, ``?status=draft|active|paused|completed|rolled_back``,
+    ``?limit=`` (défaut 100, max 500). Les plus récentes d'abord.
+    """
+    if not _verify_admin_token(request):
+        return _unauthorized(request)
+    db_url = _db_url_bootstrap() or _db_url()
+    if not psycopg2 or not db_url:
+        return JSONResponse({"ok": False, "error": "Database not configured"}, status_code=500)
+    return await run_in_threadpool(_list_campaigns_db_work, plugin, status, limit, db_url)
+
+
+def _list_campaigns_db_work(plugin, status, limit, db_url: str):
+    """Partie bloquante de GET /api/campaigns — exécutée en threadpool."""
+    from app.admin.services import campaigns as _campaigns_svc
+    conn = None
+    try:
+        conn = psycopg2.connect(db_url)
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            items = _campaigns_svc.list_campaigns_api(
+                cur, plugin_slug=(plugin or "").strip() or None,
+                status=(status or "").strip() or None, limit=limit)
+        return JSONResponse({"ok": True, "count": len(items), "campaigns": items})
+    except Exception as e:
+        logger.exception("api_list_campaigns failed")
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @app.patch("/api/campaigns/{campaign_id}/start")
 async def api_start_campaign(campaign_id: int, request: Request):
     if not _verify_admin_token(request):
-        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        return _unauthorized(request)
     return _api_campaign_action(campaign_id, "active")
 
 
 @app.patch("/api/campaigns/{campaign_id}/pause")
 async def api_pause_campaign(campaign_id: int, request: Request):
     if not _verify_admin_token(request):
-        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        return _unauthorized(request)
     return _api_campaign_action(campaign_id, "paused")
 
 
 @app.patch("/api/campaigns/{campaign_id}/resume")
 async def api_resume_campaign(campaign_id: int, request: Request):
     if not _verify_admin_token(request):
-        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        return _unauthorized(request)
     return _api_campaign_action(campaign_id, "active")
 
 
 @app.patch("/api/campaigns/{campaign_id}/abort")
 async def api_abort_campaign(campaign_id: int, request: Request):
     if not _verify_admin_token(request):
-        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        return _unauthorized(request)
     return _api_campaign_action(campaign_id, "rolled_back")
 
 
@@ -4122,7 +4510,7 @@ def _api_campaign_action(campaign_id: int, new_status: str):
 @app.get("/api/campaigns/{campaign_id}/progress")
 async def api_campaign_progress(campaign_id: int, request: Request):
     if not _verify_admin_token(request):
-        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        return _unauthorized(request)
 
     db_url = _db_url()
     if not db_url:
@@ -4148,6 +4536,13 @@ async def api_campaign_progress(campaign_id: int, request: Request):
                 (campaign_id,),
             )
             stats = dict(cur.fetchall())
+            # Postes éligibles aujourd'hui et raisons des autres (issue #132).
+            try:
+                from app.admin.services import campaigns as _campaigns_svc
+                reach = _campaigns_svc.campaign_reach(cur, campaign_id)
+            except Exception:
+                logger.warning("campaign_reach indisponible pour %s", campaign_id, exc_info=True)
+                reach = None
         conn.close()
 
         total = sum(stats.values())
@@ -4179,6 +4574,7 @@ async def api_campaign_progress(campaign_id: int, request: Request):
             "notified": notified,
             "pending": pending,
             "failure_rate": failure_rate,
+            "reach": reach,
         })
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
@@ -4188,7 +4584,7 @@ async def api_campaign_progress(campaign_id: int, request: Request):
 async def api_upload_artifact(request: Request):
     """Upload an artifact binary via REST API."""
     if not _verify_admin_token(request):
-        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        return _unauthorized(request)
 
     form = await request.form()
     device_type = form.get("device_type", "libreoffice")
@@ -4206,8 +4602,24 @@ async def api_upload_artifact(request: Request):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version):
         return JSONResponse({"ok": False, "error": "invalid version"}, status_code=400)
     data = await binary.read()
-    checksum = "sha256:" + hashlib.sha256(data).hexdigest()
+    # Liste de DM du paquet alignée sur l'instance avant le calcul d'empreinte (issue #133).
+    keep_bootstrap = str(form.get("keep_bootstrap", "")).strip().lower() in ("1", "true", "on", "yes")
+    bootstrap_info = None
     filename = os.path.basename(binary.filename or f"mirai-{version}.oxt")
+    try:
+        data, bootstrap_info = _package_import.import_package(
+            data, version=version, filename=filename,
+            build_signature=await _form_file_bytes(form, "signature"),
+            keep_bootstrap=keep_bootstrap,
+            confirm_ref=str(form.get("confirm_ref", "")).strip().lower() in ("1", "true", "on", "yes"))
+    except _package_bootstrap.SignedPackageMismatch as e:
+        return JSONResponse({"ok": False, "error": str(e), "code": "bootstrap_signed",
+                             "bootstrap": e.info}, status_code=409)
+    except _package_import.PackageRefused as e:
+        return _package_refused_response(e)
+    except zipfile.BadZipFile:
+        logger.warning("api_upload_artifact: archive illisible, stockée telle quelle")
+    checksum = "sha256:" + hashlib.sha256(data).hexdigest()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", filename):
         return JSONResponse({"ok": False, "error": "invalid filename"}, status_code=400)
 
@@ -4228,17 +4640,31 @@ async def api_upload_artifact(request: Request):
         conn = psycopg2.connect(db_url)
         conn.autocommit = True
         with conn.cursor() as cur:
+            _bootstrap, _signature, _provenance = _package_import.split_info(bootstrap_info)
             cur.execute(
                 """
-                INSERT INTO artifacts (device_type, version, s3_path, checksum, changelog_url)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO artifacts (device_type, version, s3_path, checksum, changelog_url,
+                                       bootstrap_info, signature, provenance)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (device_type, version, local_path, checksum, changelog_url),
+                (device_type, version, local_path, checksum, changelog_url,
+                 json.dumps(_bootstrap) if _bootstrap else None,
+                 json.dumps(_signature) if _signature else None,
+                 json.dumps(_provenance) if _provenance else None),
             )
             artifact_id = cur.fetchone()[0]
+            bootstrap_info = _bootstrap
+            _audit_package_import(cur, route="api.artifacts", artifact_id=artifact_id, slug=device_type,
+                                  version=version, checksum=checksum, provenance=_provenance,
+                                  signed=_signature is not None,
+                                  actor=getattr(request.state, "api_actor", None))
         conn.close()
-        return JSONResponse({"ok": True, "artifact_id": artifact_id, "checksum": checksum}, status_code=201)
+        return JSONResponse({
+            "ok": True, "artifact_id": artifact_id, "checksum": checksum,
+            "bootstrap": bootstrap_info,
+            "warnings": [bootstrap_info["message"]] if (bootstrap_info or {}).get("message") else [],
+        }, status_code=201)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
@@ -4685,11 +5111,13 @@ _catalog_templates = _Jinja2Templates(
 )
 
 # Download extensions: .crx triggers Chrome auto-install block, use .zip instead
-_DEVICE_TYPE_EXT = {"libreoffice": "oxt", "firefox": "xpi", "chrome": "zip", "edge": "zip", "matisse": "xpi"}
+_DEVICE_TYPE_EXT = {"libreoffice": "oxt", "firefox": "xpi", "chrome": "zip", "edge": "zip", "matisse": "xpi",
+                    "pablo": "xpi"}
 # Extensions que /catalog/<slug>/download/<filename> sait retirer pour retrouver
 # la version. Source unique : catalog_download_file la consomme pour parser,
 # _build_update_directive pour construire une URL épinglée qu'elle saura parser.
 _CATALOG_KNOWN_EXT = (".oxt", ".xpi", ".crx", ".zip", ".bin")
+_SIGNATURE_SUFFIX = ".sig.json"
 
 
 @app.get("/catalog", response_class=Response)
@@ -4781,8 +5209,12 @@ def catalog_index(request: Request, category: str | None = None):
             conn.close()
 
 
-def _serve_plugin_download(slug: str, version_filter: str | None = None):
-    """Resolve and serve a plugin binary. version_filter=None → version générale."""
+def _serve_plugin_download(slug: str, version_filter: str | None = None, signature_only: bool = False):
+    """Resolve and serve a plugin binary. version_filter=None → version générale.
+
+    ``signature_only`` : sert l'enveloppe signée du paquet (ADR-0006) au lieu du
+    binaire ; 404 si le paquet n'a pas été signé par ce DM.
+    """
     db_url = _db_url_bootstrap() or _db_url()
     if not psycopg2 or not db_url:
         raise HTTPException(404, "Aucune version disponible")
@@ -4823,6 +5255,17 @@ def _serve_plugin_download(slug: str, version_filter: str | None = None):
             ext = _DEVICE_TYPE_EXT.get(device_type, "bin")
             filename = f"{slug}-{version}.{ext}"
 
+            if signature_only:
+                envelope = None
+                if dist_mode == "managed" and artifact_id:
+                    cur.execute("SELECT signature FROM artifacts WHERE id = %s", (artifact_id,))
+                    srow = cur.fetchone()
+                    envelope = srow[0] if srow else None
+                if not isinstance(envelope, dict):
+                    raise HTTPException(404, "Ce paquet n'est pas signé par cette instance")
+                return JSONResponse(_package_signing.with_current_delegation(envelope),
+                                    headers={"Cache-Control": "no-cache"})
+
             if dist_mode == "managed" and artifact_id:
                 cur.execute("SELECT s3_path, checksum FROM artifacts WHERE id = %s", (artifact_id,))
                 arow = cur.fetchone()
@@ -4851,9 +5294,19 @@ def catalog_download_file(slug: str, filename: str):
     (plugin_version_artifacts, ex. iassistant-direct-browser-1.0.0-chromium-scaleway.crx),
     sert CE binaire ; sinon retombe sur l'artefact primaire de la version.
     """
-    served = _serve_variant_by_filename(slug, filename)
-    if served is not None:
-        return served
+    # « <fichier>.sig.json » : enveloppe signée du paquet (ADR-0006), servie à
+    # côté du binaire pour qui installe à la main et veut vérifier.
+    signature_only = filename.endswith(_SIGNATURE_SUFFIX)
+    if signature_only:
+        filename = filename[:-len(_SIGNATURE_SUFFIX)]
+        variant_signature = _variant_signature_by_filename(slug, filename)
+        if variant_signature is not None:
+            return JSONResponse(_package_signing.with_current_delegation(variant_signature),
+                                headers={"Cache-Control": "no-cache"})
+    else:
+        served = _serve_variant_by_filename(slug, filename)
+        if served is not None:
+            return served
     # Strip known extensions, then remove slug prefix to get version
     base = filename
     for ext in _CATALOG_KNOWN_EXT:
@@ -4861,7 +5314,10 @@ def catalog_download_file(slug: str, filename: str):
             base = base[:-len(ext)]
             break
     version = base.removeprefix(f"{slug}-") if base.startswith(f"{slug}-") else base
-    return _serve_plugin_download(slug, version_filter=version if version != filename else None)
+    version_filter = version if version != filename else None
+    if signature_only:
+        return _serve_plugin_download(slug, version_filter=version_filter, signature_only=True)
+    return _serve_plugin_download(slug, version_filter=version_filter)
 
 
 @app.get("/catalog/{slug}/download")
@@ -5171,7 +5627,9 @@ def catalog_libreoffice_update_xml(slug: str, version: str | None = None):
         f'<description xmlns="{_LO_UPDATE_NS}"\n'
         '             xmlns:xlink="http://www.w3.org/1999/xlink">\n'
         f"  <identifier value={_xml_attr(extension_id)}/>\n"
-        f"  <version value={_xml_attr(announced)}/>\n"
+        # Écriture numérique d'une pré-version : LibreOffice rangerait « X.Y.Z-rc.N »
+        # après « X.Y.Z » et la reproposerait sans fin. Le fichier garde le numéro du DM.
+        f"  <version value={_xml_attr(_libreoffice_numeric_version(announced) or announced)}/>\n"
         "  <update-download>\n"
         f"    <src xlink:href={_xml_attr(download)}/>\n"
         "  </update-download>\n"
@@ -5378,15 +5836,42 @@ def _serve_variant_by_filename(slug: str, filename: str):
         if not pid:
             return None
         cur.execute("""
-            SELECT a.s3_path, a.checksum
-            FROM plugin_version_artifacts pva
-            JOIN artifacts a ON a.id = pva.artifact_id
-            JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
-            WHERE pv.plugin_id = %s
-        """, (pid,))
+            SELECT a.s3_path, a.checksum FROM artifacts a
+            WHERE a.id IN (SELECT pva.artifact_id
+                           FROM plugin_version_artifacts pva
+                           JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
+                           WHERE pv.plugin_id = %(pid)s)
+               -- Artefact de variante du plugin, même sans version de catalogue (envoi
+               -- par l'assistant) : la directive de mise à jour le désigne par son nom.
+               OR (a.plugin_id = %(pid)s AND COALESCE(a.platform_variant, '') <> '')
+        """, {"pid": pid})
         for s3_path, checksum in cur.fetchall():
             if s3_path and os.path.basename(s3_path) == filename:
                 return _serve_binary_path(s3_path, filename, checksum)
+        return None
+    try:
+        return _with_bootstrap_cursor(_q)
+    except HTTPException:
+        return None
+
+
+def _variant_signature_by_filename(slug: str, filename: str):
+    """Enveloppe signée de l'artefact de variante nommé `filename`, ou None s'il n'y en a pas."""
+    def _q(cur):
+        _slug, _dtype, pid, _via = _resolve_device(slug, cur)
+        if not pid:
+            return None
+        cur.execute("""
+            SELECT a.s3_path, a.signature FROM artifacts a
+            WHERE a.id IN (SELECT pva.artifact_id
+                           FROM plugin_version_artifacts pva
+                           JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
+                           WHERE pv.plugin_id = %(pid)s)
+               OR (a.plugin_id = %(pid)s AND COALESCE(a.platform_variant, '') <> '')
+        """, {"pid": pid})
+        for s3_path, signature in cur.fetchall():
+            if s3_path and os.path.basename(s3_path) == filename and isinstance(signature, dict):
+                return signature
         return None
     try:
         return _with_bootstrap_cursor(_q)
@@ -5488,7 +5973,7 @@ def updates_manifest_json(request: Request, slug: str, target: str):
 
 
 @app.get("/catalog/{slug}", response_class=Response)
-def catalog_detail(request: Request, slug: str, exp: str | None = None):
+def catalog_detail(request: Request, slug: str, exp: str | None = None, v: str | None = None):
     """Public HTML — plugin detail page.
 
     ``?exp=<tag>`` révèle la section « Versions expérimentales » (branches
@@ -5527,6 +6012,23 @@ def catalog_detail(request: Request, slug: str, exp: str | None = None):
                 """, (p["id"], general))
                 vrow = cur.fetchone()
 
+            # Binaires de la version générale bornés par version d'hôte (le paquet
+            # Thunderbird 31 et le paquet Thunderbird 60) : la page ne sait pas quel
+            # logiciel a le visiteur, elle propose chacun avec sa plage.
+            host_rows = []
+            if general:
+                cur.execute("""
+                    SELECT a.s3_path, a.min_host_version, a.max_host_version
+                    FROM plugin_versions pv
+                    JOIN plugin_version_artifacts pva ON pva.plugin_version_id = pv.id
+                    JOIN artifacts a ON a.id = pva.artifact_id
+                    WHERE pv.plugin_id = %s AND pv.version = %s
+                      AND (a.min_host_version IS NOT NULL OR a.max_host_version IS NOT NULL)
+                      AND a.s3_path IS NOT NULL AND a.s3_path <> ''
+                    ORDER BY a.id
+                """, (p["id"], general))
+                host_rows = cur.fetchall()
+
             cur.execute(
                 "SELECT COUNT(DISTINCT client_uuid) FROM plugin_installations WHERE plugin_id=%s AND status='active'",
                 (p["id"],),
@@ -5543,6 +6045,25 @@ def catalog_detail(request: Request, slug: str, exp: str | None = None):
                     ORDER BY published_at DESC NULLS LAST
                 """, (p["id"], exp))
                 exp_rows = cur.fetchall()
+                # ?v=<version> : une seule version de l'étiquette. C'est le lien du bloc
+                # « Préversion », public : il ne doit montrer que la candidate, pas un
+                # essai rangé sous la même étiquette.
+                if v:
+                    exp_rows = [row for row in exp_rows if row[0] == v]
+
+            # Version candidate annoncée à tous (bloc « Préversion »), si
+            # l'administrateur l'a choisi. Les essais, eux, ne sont jamais listés.
+            candidate = None
+            if p.get("show_candidate"):
+                cur.execute("""
+                    SELECT version, tag FROM plugin_versions
+                    WHERE plugin_id = %s AND status = 'experimental' AND tag IS NOT NULL
+                    ORDER BY published_at DESC NULLS LAST, created_at DESC
+                """, (p["id"],))
+                for _cv, _ctag in cur.fetchall():
+                    if _version_nature(_cv) == "rc":
+                        candidate = {"version": _cv, "tag": _ctag}
+                        break
 
         kf = p.get("key_features") or []
         if isinstance(kf, str):
@@ -5567,6 +6088,13 @@ def catalog_detail(request: Request, slug: str, exp: str | None = None):
 
         device_type = p.get("device_type") or ""
         file_ext = _DEVICE_TYPE_EXT.get(device_type)
+        _host = _host_bounds.host_name(device_type)
+        host_binaries = sorted(
+            ({"label": _host_bounds.label(_min, _max, _host),
+              "url": f"/catalog/{p['slug']}/download/{os.path.basename(_path)}",
+              "min": _min}
+             for _path, _min, _max in host_rows),
+            key=lambda item: _host_bounds.sort_key(item["min"]))
 
         updated_at = p.get("updated_at")
         if updated_at:
@@ -5596,9 +6124,16 @@ def catalog_detail(request: Request, slug: str, exp: str | None = None):
             "license": p.get("license"),
             "updated_at": updated_at,
         }
+        # Un complément Word n'a pas de paquet : le catalogue donne son manifeste et la marche à suivre.
+        from .addins import manifest_download_url
         return _catalog_templates.TemplateResponse(request, "catalog_detail.html", {
             "request": request, "plugin": plugin, "file_ext": file_ext,
+            "word_manifest_url": manifest_download_url() if device_type == "word" else None,
+            "host_binaries": host_binaries,
             "experiments": experiments,
+            # Lien d'essai suivi (?exp=<tag>) : la page le dit d'emblée.
+            "trial_tag": exp if experiments else None,
+            "candidate": candidate,
         })
     finally:
         if pool_ctx is not None:
@@ -5926,9 +6461,17 @@ if _RUNTIME_MODE in ("api", "all", "llm"):
     # helpers injectés ; le jeton de la personne est vérifié par _verify_access_token.
     from .tools.router import build_router as _build_tools_router
 
+    def _verify_access_token_for_tools(token: str) -> dict:
+        # Le garde-fou de démarrage (validate_security_config) ne voit pas un relais allumé à
+        # chaud par l'admin : en production, sans vérification du jeton, le relais ne sert pas.
+        if not settings.auth_verify_access_token and (settings.app_env or "").strip().lower() in _PROD_LIKE_ENVS:
+            logger.error("tools: appel refusé, DM_AUTH_VERIFY_ACCESS_TOKEN est à false en production")
+            raise HTTPException(status_code=503, detail="Access token verification is disabled.")
+        return _verify_access_token(token)
+
     app.include_router(_build_tools_router(
         relay_auth=_relay_auth_from_request,
-        verify_access_token=_verify_access_token,
+        verify_access_token=_verify_access_token_for_tools,
     ))
 
 
@@ -6103,6 +6646,38 @@ def _shutdown_parc_export() -> None:
         _parc_export_thread.join(timeout=3)
     _parc_export_stop = None
     _parc_export_thread = None
+
+
+# ---- Relevé des releases GitHub des plugins (issue #108) ---------------------
+_github_releases_stop: threading.Event | None = None
+_github_releases_thread: threading.Thread | None = None
+
+
+@app.on_event("startup")
+def _startup_github_releases() -> None:
+    """Boucle de relevé — seulement en mode all ; le worker dédié la porte dans
+    worker_main. Les rôles web (api, admin…) ne relèvent jamais périodiquement."""
+    global _github_releases_stop, _github_releases_thread
+    if psycopg2 is None or not _db_url_bootstrap():
+        return
+    if _github_releases_thread and _github_releases_thread.is_alive():
+        return
+    from .services import github_releases as _github_releases
+    if not _github_releases.runs_here(_RUNTIME_MODE):
+        return
+    _github_releases_stop = threading.Event()
+    _github_releases_thread = _github_releases.start_background(_github_releases_stop, _RUNTIME_MODE)
+
+
+@app.on_event("shutdown")
+def _shutdown_github_releases() -> None:
+    global _github_releases_stop, _github_releases_thread
+    if _github_releases_stop:
+        _github_releases_stop.set()
+    if _github_releases_thread and _github_releases_thread.is_alive():
+        _github_releases_thread.join(timeout=3)
+    _github_releases_stop = None
+    _github_releases_thread = None
 
 
 # ---- Runtime config sync (all FastAPI roles: api / admin / all) -------------
