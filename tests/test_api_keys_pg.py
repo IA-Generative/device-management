@@ -80,7 +80,7 @@ def test_e2e_a_key_calls_the_api_and_the_audit_names_its_owner(site, keys):
 
 def test_e2e_the_secret_is_never_stored_listed_nor_logged(site, keys):
     token, row = keys()
-    secret = token.rsplit("_", 1)[1]
+    secret = token.split("_", 2)[2]  # le secret peut contenir « _ » (token_urlsafe)
     stored = site.sql("SELECT row_to_json(k)::text FROM api_keys k WHERE id = %s", (row["id"],))[0][0]
     assert secret not in stored and token not in stored
     assert _deploy(site, _bearer(token), "1.0.0").status_code == 201
@@ -186,7 +186,7 @@ def test_e2e_renewing_a_key_gives_a_new_secret_and_a_new_expiry(site, keys):
                       "expires_at - now() <= interval '120 days' FROM api_keys WHERE id = %s", (row["id"],))[0]
     assert stored == ("CI à renouveler", OWNER, [_SLUG], "admin@test.invalid", True, True)
     audit = site.sql("SELECT payload FROM admin_audit_log WHERE action = 'api_key.renew' ORDER BY id DESC LIMIT 1")[0][0]
-    assert audit["rotated"] is True and new.rsplit("_", 1)[1] not in json.dumps(audit)
+    assert audit["rotated"] is True and new.split("_", 2)[2] not in json.dumps(audit)
 
 
 def test_e2e_the_expiry_alone_can_be_changed_and_an_expired_key_comes_back(site, keys):
