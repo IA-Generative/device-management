@@ -459,12 +459,12 @@ def test_deploy_refuses_an_address_list_with_a_line_without_an_at_sign(base):
 
 def test_refusal_names_five_lines_at_most_and_cuts_a_long_one():
     from app.admin.services import cohorts
-    lines = [f"ligne-{n}" for n in range(7)] + ["x" * 500]
+    lines = ["x" * 500] + [f"ligne-{n}" for n in range(6)]
     with pytest.raises(cohorts.MemberError) as refused:
         cohorts.parse_member_lines("\n".join(lines))
     message = str(refused.value)
-    assert "ligne-4" in message and "ligne-5" not in message
-    assert len(message) < 300
+    assert "x" * 40 + "…" in message and "x" * 41 not in message
+    assert "ligne-3" in message and "ligne-4" not in message
 
 
 def test_cohort_page_marks_a_uuid_member_as_ignored(base):
