@@ -112,13 +112,17 @@ class TargetError(ValueError):
 
 
 def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
-                           emails: str = "", experiment: bool = False) -> tuple:
+                           emails: str = "", experiment: bool = False,
+                           progressive: bool = False) -> tuple:
     """Cible demandée, contrôlée sans rien créer.
 
     Renvoie ("all",), ("cohort", id), ("percent", n) ou ("emails", [adresses]).
     Une cible incomplète est REFUSÉE (TargetError) : avant l'issue #132,
     « cohorte existante » sans cohorte et une liste d'adresses vide retombaient
     en silence sur tout le parc.
+
+    `progressive` : le déploiement demandé élargit ses paliers avec le temps.
+    La cible « pourcentage » est un palier fixe, elle le refuse.
 
     `experiment` : une campagne d'expérimentation épingle sa version, y compris
     en arrière, et coexiste avec le rollout général. Elle exige une cible
@@ -159,6 +163,10 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
             raise TargetError("Cible « pourcentage » : indiquez un nombre entre 1 et 100.") from e
         if not 1 <= pct <= 100:
             raise TargetError("Cible « pourcentage » : indiquez un nombre entre 1 et 100.")
+        if progressive:
+            raise TargetError("Cible « pourcentage » : c'est un palier fixe, qui ne s'élargit pas tout seul "
+                              "et ne se combine pas avec le déploiement progressif. Choisissez le "
+                              "déploiement immédiat, ou « Tous les utilisateurs » pour un déploiement progressif.")
         return ("percent", pct)
     if mode == "emails":
         email_list, refused = _address_lines(emails)
@@ -184,33 +192,33 @@ def validate_experiment_cohort(cur, target_cohort_id) -> None:
 
 def resolve_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
                           emails: str = "", auto_name: str, auto_description: str = "",
-                          experiment: bool = False) -> int | None:
-    """Cohorte visée par un déploiement, ou None pour « tout le parc ».
+                          experiment: bool = False,
+                          progressive: bool = False) -> tuple[int | None, int | None]:
+    """(cohorte visée par un déploiement, pourcentage de son palier fixe).
+
+    La cohorte est None pour « tout le parc » et pour la cible « pourcentage »,
+    qui n'est pas une cohorte mais un palier fixe de la campagne ; le
+    pourcentage est None pour les autres cibles.
 
     Implémentation unique pour les formulaires de déploiement : contrôle
     (validate_deploy_target) puis création de la cohorte d'office s'il en faut
-    une. `auto_name` : préfixe de son nom (suffixé par `-<n>pct` ou `-manual`).
-    La cohorte « pourcentage » porte son pourcentage sous la clé `percentage`,
-    celle que lit app.main._resolve_device_cohorts (créée sans, elle ne
-    contenait personne).
+    une. `auto_name` : préfixe de son nom (suffixé par `-manual`).
     """
     spec = validate_deploy_target(cur, target_mode=target_mode, cohort_id=cohort_id,
-                                  percent=percent, emails=emails, experiment=experiment)
+                                  percent=percent, emails=emails, experiment=experiment,
+                                  progressive=progressive)
     if spec[0] == "all":
-        return None
+        return None, None
     if spec[0] == "cohort":
-        return spec[1]
+        return spec[1], None
     if spec[0] == "percent":
-        pct = spec[1]
-        return create_cohort(cur, name=f"{auto_name}-{pct}pct",
-                             description=auto_description or f"Auto: {pct}%",
-                             type="percentage", config={"percentage": pct})
+        return None, spec[1]
     email_list = spec[1]
     cid = create_cohort(cur, name=f"{auto_name}-manual",
                         description=auto_description or f"Auto: {len(email_list)} emails",
                         type="manual")
     add_members(cur, cid, [("email", e) for e in email_list])
-    return cid
+    return cid, None
 
 
 def delete_cohort(cur, cohort_id: int) -> bool:

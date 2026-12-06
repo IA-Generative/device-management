@@ -31,7 +31,7 @@ from .. import runtime_config as rcfg
 from ..services import api_keys as api_keys_svc
 from ..services import binaries as binaries_svc
 from ..services import github_releases as github_svc
-from ..services import host_bounds, package_bootstrap, package_config, package_import
+from ..services import host_bounds, package_bootstrap, package_config, package_import, update_rules
 from ..services.crypto import encrypt_secret, secrets_encryption_available
 from ..services.versions import (
     PRERELEASE_ORDINARY_CODE,
@@ -1816,11 +1816,12 @@ async def deploy_create(request: Request,
                 raise HTTPException(409, str(e)) from e
             # 2. Cohort — cible incomplète refusée (cohorts_svc.resolve_deploy_target).
             try:
-                target_cohort_id = cohorts_svc.resolve_deploy_target(
+                target_cohort_id, fixed_percent = cohorts_svc.resolve_deploy_target(
                     cur, target_mode=target_mode, cohort_id=cohort_id,
                     percent=percent, emails=emails,
                     auto_name=f"auto-{device_type}-{version}",
-                    auto_description="Auto-created")
+                    auto_description="Auto-created",
+                    progressive=deploy_type == "progressive")
             except cohorts_svc.TargetError as e:
                 raise HTTPException(400, str(e)) from e
 
@@ -1838,7 +1839,9 @@ async def deploy_create(request: Request,
             # 3. Campaign
             rollout_config = None
             urgency = "normal"
-            if deploy_type == "progressive":
+            if fixed_percent is not None:
+                rollout_config = update_rules.fixed_stage_config(fixed_percent)
+            elif deploy_type == "progressive":
                 hours = max(1, int(stage_hours))
                 rollout_config = {
                     "stages": [
@@ -1991,6 +1994,12 @@ async def api_deploy_progress(request: Request, campaign_id: int):
         stages = (rollout_config or {}).get("stages", [])
 
         created_at = campaign.get("created_at")
+        fixed_percent = update_rules.fixed_stage_percent(rollout_config)
+        if fixed_percent is not None and hasattr(created_at, "timestamp"):
+            # Le graphique trace chaque palier sur sa durée. Celle d'un palier fixe
+            # (cent ans, pour la version précédente) est ramenée à aujourd'hui.
+            age_hours = (time.time() - created_at.timestamp()) / 3600
+            stages = [{"percent": fixed_percent, "duration_hours": age_hours + 1, "label": "Palier fixe"}]
         created_iso = created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at)
 
         event_list = []
@@ -2860,6 +2869,7 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
                         "restart_required": bool(d.get("restart_required")),
                         "cohort_id": d.get("target_cohort_id"), "cohort_name": d.get("cohort_name"),
                         "cohort_type": d.get("cohort_type"),
+                        "fixed_percent": update_rules.fixed_stage_percent(d.get("rollout_config")),
                     })
             # Add progress_pct
             for d in deployments:
@@ -3283,7 +3293,7 @@ async def catalog_deploy_preview(request: Request, plugin_id: int):
                 target = cohorts_svc.validate_deploy_target(
                     cur, target_mode=body.get("target_mode", "all"),
                     cohort_id=body.get("cohort_id", ""), percent=body.get("percent", ""),
-                    emails=body.get("emails", ""), experiment=experiment)
+                    emails=body.get("emails", ""), experiment=experiment, progressive=progressive)
             except cohorts_svc.TargetError as e:
                 return JSONResponse({"ok": False, "error": str(e)})
             preview = campaigns_svc.preview_deployment(
@@ -3646,7 +3656,7 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                 raise HTTPException(409, {"code": e.code, "message": str(e)}) from e
             except artifacts_svc.ArtifactConflict as e:
                 raise HTTPException(409, str(e)) from e
-            target_cohort_id = None
+            target_cohort_id = fixed_percent = None
             if action == "deploy":
                 # Une campagne ordinaire ne sert à personne une version qu'on
                 # ne sait pas ordonner ; l'expérimentation, elle, l'épingle.
@@ -3662,12 +3672,13 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                                               "message": prerelease_warning})
                 # Cible incomplète refusée (cohorts_svc.resolve_deploy_target).
                 try:
-                    target_cohort_id = cohorts_svc.resolve_deploy_target(
+                    target_cohort_id, fixed_percent = cohorts_svc.resolve_deploy_target(
                         cur, target_mode=target_mode, cohort_id=cohort_id,
                         percent=percent, emails=emails,
                         auto_name=f"auto-{device_type}-{version}-{environment}",
                         auto_description=f"Auto: {environment}",
-                        experiment=experiment_campaign)
+                        experiment=experiment_campaign,
+                        progressive=deploy_strategy == "progressive")
                 except cohorts_svc.TargetError as e:
                     raise HTTPException(400, str(e)) from e
 
@@ -3783,7 +3794,9 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                 # Rollout config
                 rollout_config = None
                 urgency = "normal"
-                if deploy_strategy == "progressive":
+                if fixed_percent is not None:
+                    rollout_config = update_rules.fixed_stage_config(fixed_percent)
+                elif deploy_strategy == "progressive":
                     hours = max(1, int(stage_hours))
                     rollout_config = {
                         "stages": [

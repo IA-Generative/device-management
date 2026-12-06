@@ -92,7 +92,7 @@
     Version cible {{ reach.target_version or '-' }}
     {% if reach.is_experiment %}(experimentation : version epinglee){% endif %}
     | Cible : {{ reach.cohort or 'tout le parc' }}
-    {% if reach.rollout_percent < 100 %}| Palier en cours : {{ reach.rollout_percent }} %{% endif %}
+    {% if reach.rollout_percent < 100 %}| {% if reach.fixed_stage %}Palier fixe{% else %}Palier en cours{% endif %} : {{ reach.rollout_percent }} %{% endif %}
     {% if reach.rollbacks %}| dont {{ reach.rollbacks }} retour(s) arriere{% endif %}
   </div>
   {% if reach.zero_reason %}
