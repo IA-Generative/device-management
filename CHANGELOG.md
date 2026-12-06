@@ -6,6 +6,27 @@ il ne porte ni détail d'infrastructure ni détail technique fin (ceux-là viven
 documentation). Historique reconstitué le 2026-09-28 depuis les commits, puis reformulé ; les versions
 suivantes seront tenues par release-please. Titres au format `## [X.Y.Z] - date`.
 
+## [0.14.0](https://github.com/IA-Generative/device-management/compare/v0.13.1...v0.14.0) (2026-12-06)
+
+
+### Nouveautés
+
+* **catalogue:** .crx et .xpi d'une extension navigateur sous un même numéro ([221113c](https://github.com/IA-Generative/device-management/commit/221113ce1cf713ea36ff13cebb9f87c30dd85518))
+* **catalogue:** .crx et .xpi d'une extension navigateur sous un même numéro ([#212](https://github.com/IA-Generative/device-management/issues/212)) ([3869c76](https://github.com/IA-Generative/device-management/commit/3869c7651d663bcb10ea07646da4e4a904060a4c))
+* **cohortes:** une cohorte désigne des personnes, par leur adresse ([c3165a0](https://github.com/IA-Generative/device-management/commit/c3165a0d72928e987a35bd21ad942a7b351c38ea))
+
+
+### Corrections
+
+* **admin:** list ignored members first on the cohort page ([87aa77e](https://github.com/IA-Generative/device-management/commit/87aa77e5ce1452544ff76f794d51729c94e55b52))
+* **admin:** show every ignored member of a cohort, outside the window ([36c71f2](https://github.com/IA-Generative/device-management/commit/36c71f20dd09dc9faab46813696d2596e13b71c0))
+* **catalogue:** cible d'une variante navigateur sans égard à la casse ([0b310cc](https://github.com/IA-Generative/device-management/commit/0b310cc53d163a73bb93c088b692c65a5e7ac65c))
+* **catalogue:** cible d'une variante navigateur sans égard à la casse ([df3374a](https://github.com/IA-Generative/device-management/commit/df3374a3d430e14d85e1b24740c84aac2624bc46))
+* **catalogue:** cible manquante signalée à l'étape 2, déduite du nom du paquet ([d90b0c2](https://github.com/IA-Generative/device-management/commit/d90b0c2964df040c6edf49cf590e107a6c063e68))
+* **catalogue:** cible manquante signalée à l'étape 2, déduite du nom du paquet ([693b888](https://github.com/IA-Generative/device-management/commit/693b888edf0ef1a5344d63d97700541b2f8585b0))
+* **catalogue:** identifiants Chrome et Firefox d'une extension repris du paquet ([439eaef](https://github.com/IA-Generative/device-management/commit/439eaef3b7a905228a6f9bc7be37af30dc390687))
+* **catalogue:** identifiants Chrome et Firefox d'une extension repris du paquet ([950fe20](https://github.com/IA-Generative/device-management/commit/950fe204e994fde1af7eb360eea4672727715517))
+
 ## [0.13.1](https://github.com/IA-Generative/device-management/compare/v0.13.0...v0.13.1) (2026-12-06)
 
 
