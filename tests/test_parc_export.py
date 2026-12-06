@@ -390,6 +390,71 @@ def test_mapping_erreur_assistant_run():
         "libreoffice", "conversation.envoyee", False)
 
 
+# Ce que l'extension LibreOffice envoie réellement : nom du span ET plugin.action
+# (entrypoint.py `_ACTION_NAMES`, presets.py, entry.py, telemetry_steps.py).
+SPANS_LIBREOFFICE_REELS = [
+    ("AssistantOpen", "assistant.open", "assistant.ouvert"),
+    ("SummarizeSelection", "summarize", "texte.resume"),
+    ("SimplifySelection", "simplify", "texte.reformule"),
+    ("ResizeSelection", "resize", "texte.reformule"),
+    ("CorrectSelection", "correct", "texte.corrige"),
+    ("TranslateSelection", "translate", "texte.traduit"),
+    ("AssistantRun", "assistant.run", "conversation.envoyee"),
+    ("OpenDocumentation", "docs", "aide.ouverte"),
+    ("EnrollSuccess", "enroll.ok", "compte.lie"),
+]
+
+
+@pytest.mark.parametrize("span,action,fonction", SPANS_LIBREOFFICE_REELS)
+def test_mapping_libreoffice_tel_qu_emis(span, action, fonction):
+    """plugin.action fait la clé : les noms courts de l'extension sont reconnus."""
+    assert pm.mapper_evenement(span, {"plugin.action": action, "via": "palette"}) == (
+        "libreoffice", fonction, False)
+
+
+def test_mapping_libreoffice_erreur_et_technique():
+    """Un run en échec reste une erreur sous sa clé réelle ; une étape technique
+    (AssistantStep, plugin.action par défaut = nom du span) n'est jamais exportée."""
+    assert pm.mapper_evenement(
+        "AssistantRun", {"plugin.action": "assistant.run", "assistant.ok": False}
+    ) == ("libreoffice", "conversation.envoyee", True)
+    assert pm.mapper_evenement(
+        "AssistantStep", {"plugin.action": "AssistantStep", "step.name": "preset.done"}) is None
+    assert pm.mapper_evenement("UpdateStaged", {"plugin.action": "update"}) is None
+
+
+def test_agregation_libreoffice_tel_qu_emis():
+    """Bout à bout sur le lot : deux résumés et un run en échec sont comptés."""
+    lot = [
+        _evenement(1, UUID_A, "SummarizeSelection", AUJOURDHUI,
+                   attributes={"plugin.action": "summarize", "via": "palette"}),
+        _evenement(2, UUID_B, "SummarizeSelection", AUJOURDHUI,
+                   attributes={"plugin.action": "summarize", "via": "palette"}),
+        _evenement(3, UUID_A, "AssistantRun", AUJOURDHUI,
+                   attributes={"plugin.action": "assistant.run", "assistant.ok": False}),
+    ]
+    compteurs, dernier = pe.agreger_evenements(lot, {AUJOURDHUI})
+    assert dernier == 3
+    assert compteurs[(AUJOURDHUI, "libreoffice", "0.2.1", "texte.resume")] == [2, 0]
+    assert compteurs[(AUJOURDHUI, "libreoffice", "0.2.1", "conversation.envoyee")] == [1, 1]
+    assert sorted(pm.cles_pour("libreoffice", "texte.resume")) == ["SummarizeSelection", "summarize"]
+
+
+def test_matisse_catalogue_et_mapping():
+    """La clé est plugin.action = « matisse.<fonction> » ; plugin.ok faux = erreur."""
+    for fonction in pm.FONCTIONS["matisse"]:
+        assert pm.mapper_evenement(
+            "PluginAction", {"plugin.action": f"matisse.{fonction}"}
+        ) == ("matisse", fonction, False)
+    assert pm.mapper_evenement(
+        "PluginAction", {"plugin.action": "matisse.fil.resume", "plugin.ok": False}
+    ) == ("matisse", "fil.resume", True)
+    assert pm.mapper_evenement("PluginAction", {"plugin.action": "matisse.brief.genere"}) is None
+    # Les spans techniques du module Thunderbird ne sont pas des gestes.
+    assert pm.mapper_evenement("ChatTurn", {"outcome": "repondu"}) is None
+    assert pm.mapper_evenement("MenuSelected", {}) is None
+
+
 def test_mapping_span_inconnu_jamais_exporte_et_journalise_une_fois(caplog):
     """Plancher assumé : AssistantToolCall/LlmRelayError non attribuables → non
     exportés ; un span inconnu est journalisé UNE fois par nom, en debug."""
