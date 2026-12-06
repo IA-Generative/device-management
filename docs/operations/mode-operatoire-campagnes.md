@@ -681,7 +681,9 @@ ORDER BY created_at DESC LIMIT 10;
 
 -- Vérifier l'appartenance à la cohorte (cohort manuelle). L'application compare elle-même les
 -- adresses, sans casse ni espaces autour : sur une base en locale C, cette requête ne retrouve pas
--- une adresse qui diffère par une majuscule accentuée. En cas de doute, lire la page de la cohorte.
+-- une adresse qui diffère par une majuscule accentuée. En cas de doute, lister les adresses de la
+-- cohorte : SELECT identifier_value FROM cohort_members
+--           WHERE cohort_id = <cohort_id> AND identifier_type = 'email' ORDER BY 1;
 SELECT * FROM cohort_members WHERE identifier_type = 'email' AND lower(identifier_value) = lower('<email>');
 ```
 
