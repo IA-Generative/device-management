@@ -390,6 +390,71 @@ def test_mapping_erreur_assistant_run():
         "libreoffice", "conversation.envoyee", False)
 
 
+# Ce que l'extension LibreOffice envoie réellement : nom du span ET plugin.action
+# (entrypoint.py `_ACTION_NAMES`, presets.py, entry.py, telemetry_steps.py).
+SPANS_LIBREOFFICE_REELS = [
+    ("AssistantOpen", "assistant.open", "assistant.ouvert"),
+    ("SummarizeSelection", "summarize", "texte.resume"),
+    ("SimplifySelection", "simplify", "texte.reformule"),
+    ("ResizeSelection", "resize", "texte.reformule"),
+    ("CorrectSelection", "correct", "texte.corrige"),
+    ("TranslateSelection", "translate", "texte.traduit"),
+    ("AssistantRun", "assistant.run", "conversation.envoyee"),
+    ("OpenDocumentation", "docs", "aide.ouverte"),
+    ("EnrollSuccess", "enroll.ok", "compte.lie"),
+]
+
+
+@pytest.mark.parametrize("span,action,fonction", SPANS_LIBREOFFICE_REELS)
+def test_mapping_libreoffice_tel_qu_emis(span, action, fonction):
+    """plugin.action fait la clé : les noms courts de l'extension sont reconnus."""
+    assert pm.mapper_evenement(span, {"plugin.action": action, "via": "palette"}) == (
+        "libreoffice", fonction, False)
+
+
+def test_mapping_libreoffice_erreur_et_technique():
+    """Un run en échec reste une erreur sous sa clé réelle ; une étape technique
+    (AssistantStep, plugin.action par défaut = nom du span) n'est jamais exportée."""
+    assert pm.mapper_evenement(
+        "AssistantRun", {"plugin.action": "assistant.run", "assistant.ok": False}
+    ) == ("libreoffice", "conversation.envoyee", True)
+    assert pm.mapper_evenement(
+        "AssistantStep", {"plugin.action": "AssistantStep", "step.name": "preset.done"}) is None
+    assert pm.mapper_evenement("UpdateStaged", {"plugin.action": "update"}) is None
+
+
+def test_agregation_libreoffice_tel_qu_emis():
+    """Bout à bout sur le lot : deux résumés et un run en échec sont comptés."""
+    lot = [
+        _evenement(1, UUID_A, "SummarizeSelection", AUJOURDHUI,
+                   attributes={"plugin.action": "summarize", "via": "palette"}),
+        _evenement(2, UUID_B, "SummarizeSelection", AUJOURDHUI,
+                   attributes={"plugin.action": "summarize", "via": "palette"}),
+        _evenement(3, UUID_A, "AssistantRun", AUJOURDHUI,
+                   attributes={"plugin.action": "assistant.run", "assistant.ok": False}),
+    ]
+    compteurs, dernier = pe.agreger_evenements(lot, {AUJOURDHUI})
+    assert dernier == 3
+    assert compteurs[(AUJOURDHUI, "libreoffice", "0.2.1", "texte.resume")] == [2, 0]
+    assert compteurs[(AUJOURDHUI, "libreoffice", "0.2.1", "conversation.envoyee")] == [1, 1]
+    assert sorted(pm.cles_pour("libreoffice", "texte.resume")) == ["SummarizeSelection", "summarize"]
+
+
+def test_matisse_catalogue_et_mapping():
+    """La clé est plugin.action = « matisse.<fonction> » ; plugin.ok faux = erreur."""
+    for fonction in pm.FONCTIONS["matisse"]:
+        assert pm.mapper_evenement(
+            "PluginAction", {"plugin.action": f"matisse.{fonction}"}
+        ) == ("matisse", fonction, False)
+    assert pm.mapper_evenement(
+        "PluginAction", {"plugin.action": "matisse.fil.resume", "plugin.ok": False}
+    ) == ("matisse", "fil.resume", True)
+    assert pm.mapper_evenement("PluginAction", {"plugin.action": "matisse.brief.genere"}) is None
+    # Les spans techniques du module Thunderbird ne sont pas des gestes.
+    assert pm.mapper_evenement("ChatTurn", {"outcome": "repondu"}) is None
+    assert pm.mapper_evenement("MenuSelected", {}) is None
+
+
 def test_mapping_span_inconnu_jamais_exporte_et_journalise_une_fois(caplog):
     """Plancher assumé : AssistantToolCall/LlmRelayError non attribuables → non
     exportés ; un span inconnu est journalisé UNE fois par nom, en debug."""
@@ -944,3 +1009,168 @@ def test_declencheur_admin_delegue_hors_role_et_execute_en_mode_all(env_export, 
     monkeypatch.setattr(settings, "runtime_mode", "all")
     monkeypatch.setattr(pe, "executer_cycle", lambda **kw: {"statut": "envoye", **kw})
     assert _parc_export_declencher() == {"statut": "envoye", "force": True}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Éloignement : plugin optionnel, à petits effectifs
+# ═══════════════════════════════════════════════════════════════════════════
+
+FONCTIONS_ELOIGNEMENT = {
+    "pieces.ouvertes", "piece.lue", "scan.decoupe", "alias.valide", "motif.valide",
+    "si.recherche.lancee", "identifiant.reporte", "pieces.versees", "dossier.active",
+    "dossier.rattache",
+}
+
+
+def _action(evt_id, uuid, fonction, jour=None, ok=None, version="60.9.1"):
+    attributes = {"plugin.action": f"eloignement.{fonction}"}
+    if ok is not None:
+        attributes["plugin.ok"] = ok
+    return _evenement(evt_id, uuid, "EloignementAction", jour or AUJOURDHUI,
+                      version=version, attributes=attributes)
+
+
+def _uuid(n: int) -> str:
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+@pytest.fixture()
+def env_eloignement(env_export, monkeypatch):
+    """env_export + le plugin eloignement au catalogue, OUVERT, seuil 5."""
+    from app.settings import settings
+    env_export.plugins["eloignement"] = 3
+    env_export.catalogue_versions["eloignement"] = [
+        ("60.9.1", "published", date(2026, 11, 20), "beta")]
+    env_export.installations["eloignement"] = [("60.9.1", 3, 2)]
+    monkeypatch.setattr(settings, "parc_export_plugins_optionnels", "eloignement")
+    monkeypatch.setattr(settings, "parc_export_seuil_postes", 5)
+    pe.PLUGINS_NON_RESOLUS.clear()
+    return env_export
+
+
+def test_eloignement_catalogue_et_mapping():
+    """La clé est plugin.action = « eloignement.<fonction> » ; plugin.ok faux = erreur."""
+    assert pm.FONCTIONS["eloignement"] == FONCTIONS_ELOIGNEMENT
+    assert pm.PLUGINS_EXPORTES["eloignement"] == "eloignement"
+    for fonction in FONCTIONS_ELOIGNEMENT:
+        assert pm.mapper_evenement(
+            "EloignementAction", {"plugin.action": f"eloignement.{fonction}"}
+        ) == ("eloignement", fonction, False)
+    assert pm.mapper_evenement(
+        "EloignementAction", {"plugin.action": "eloignement.piece.lue", "plugin.ok": False}
+    ) == ("eloignement", "piece.lue", True)
+    assert pm.mapper_evenement(
+        "EloignementAction", {"plugin.action": "eloignement.piece.lue", "plugin.ok": True}
+    ) == ("eloignement", "piece.lue", False)
+    # Hors catalogue, ou span sans action : jamais exporté.
+    assert pm.mapper_evenement(
+        "EloignementAction", {"plugin.action": "eloignement.dossier.supprime"}) is None
+    assert pm.mapper_evenement("EloignementAction", {}) is None
+    # plugin.ok ne déborde pas sur les autres plugins.
+    assert pm.mapper_evenement("SummarizeSelection", {"plugin.ok": False}) == (
+        "libreoffice", "texte.resume", False)
+
+
+def test_eloignement_ferme_par_defaut_rien_ne_sort(env_export, faux_bus):
+    """Sans PARC_EXPORT_PLUGINS_OPTIONNELS, le bus ne voit JAMAIS le mot : ni
+    ligne, ni groupe vide dans l'instantané (un plugin inconnu = 400 au corps)."""
+    env_export.plugins["eloignement"] = 3
+    env_export.catalogue_versions["eloignement"] = [
+        ("60.9.1", "published", date(2026, 11, 20), "beta")]
+    env_export.evenements.append(_action(8, UUID_A, "pieces.ouvertes"))
+    pe.PLUGINS_NON_RESOLUS.clear()
+    assert pe.executer_cycle(force=True)["statut"] == "envoye"
+    assert "eloignement" not in pe.plugins_actifs()
+    for _chemin, corps in faux_bus.requetes:
+        assert b"eloignement" not in corps
+    assert not any(k[1] == "eloignement" for k in env_export.agregat)
+    assert not any(k[1] == "eloignement" for k in env_export.version_etat)
+    # Le plugin fermé n'est pas attendu : son absence du catalogue n'alerte pas.
+    assert "eloignement" not in pe.PLUGINS_NON_RESOLUS
+    # Les autres plugins sortent comme avant.
+    assert (AUJOURDHUI.isoformat(), "libreoffice", "0.2.1", "texte.resume") in faux_bus.etat["usage"]
+
+
+def test_eloignement_ouvert_postes_masques_sous_le_seuil(env_eloignement, faux_bus):
+    db = env_eloignement
+    # pieces.ouvertes : 2 postes (sous le seuil), 3 appels dont 1 échec.
+    db.evenements += [
+        _action(8, _uuid(1), "pieces.ouvertes"),
+        _action(9, _uuid(1), "pieces.ouvertes", ok=False),
+        _action(10, _uuid(2), "pieces.ouvertes", ok=True),
+    ]
+    # piece.lue : 5 postes (au seuil) → le nombre sort.
+    db.evenements += [_action(11 + i, _uuid(10 + i), "piece.lue") for i in range(5)]
+    assert pe.executer_cycle(force=True)["statut"] == "envoye"
+
+    jour = AUJOURDHUI.isoformat()
+    etat_bus = faux_bus.etat["usage"]
+    assert etat_bus[(jour, "eloignement", "60.9.1", "pieces.ouvertes")] == (3, 0, 1)
+    assert etat_bus[(jour, "eloignement", "60.9.1", "piece.lue")] == (5, 5, 0)
+    # En base, le vrai nombre reste connu (un entier, aucune identité).
+    assert db.agregat[(AUJOURDHUI, "eloignement", "60.9.1", "pieces.ouvertes")][1] == 2
+    # Les lignes de version sortent (adoption), dans le groupe du plugin.
+    instantane = json.loads(faux_bus.requetes[0][1])
+    groupes = {g["plugin"]: g for g in instantane["plugins"]}
+    assert [v["version"] for v in groupes["eloignement"]["versions"]] == ["60.9.1"]
+    assert groupes["eloignement"]["versions"][0]["installations"] == 3
+    # Les petits effectifs ne masquent rien chez les autres plugins.
+    assert etat_bus[(jour, "libreoffice", "0.2.1", "conversation.envoyee")] == (1, 1, 1)
+    # L'empreinte est calculée sur les valeurs TELLES QU'ELLES SORTENT.
+    versions, usage = pe._etat_fenetre(FauxConnexion(db), [AUJOURDHUI, HIER])
+    assert {u["postes"] for u in usage if u["fonction"] == "pieces.ouvertes"} == {0}
+    assert json.loads(faux_bus.requetes[-1][1])["empreinte"] == pe.calculer_empreinte(versions, usage)
+    # Anti-fuite : aucun identifiant de poste dans ce qui est parti.
+    for _chemin, corps in faux_bus.requetes:
+        assert b"00000000-0000-4000-8000" not in corps
+
+
+def test_eloignement_le_delta_masque_aussi(env_eloignement, faux_bus):
+    pe.executer_cycle(force=True)
+    env_eloignement.evenements.append(_action(8, _uuid(1), "scan.decoupe"))
+    pe.executer_cycle(force=True)
+    delta = json.loads(faux_bus.requetes[-1][1])
+    assert delta["schema"] == "parc.delta.v1"
+    [ligne] = [u for u in delta["usage"] if u["plugin"] == "eloignement"]
+    assert (ligne["fonction"], ligne["appels"], ligne["postes"], ligne["erreurs"]) == (
+        "scan.decoupe", 1, 0, 0)
+
+
+def test_seuil_postes_reglable(monkeypatch):
+    from app.settings import settings
+    monkeypatch.setattr(settings, "parc_export_seuil_postes", 3)
+    assert pe.postes_exportes("eloignement", 2) == 0
+    assert pe.postes_exportes("eloignement", 3) == 3
+    assert pe.postes_exportes("libreoffice", 1) == 1
+    # 0 ou 1 : aucun masquage.
+    monkeypatch.setattr(settings, "parc_export_seuil_postes", 0)
+    assert pe.postes_exportes("eloignement", 1) == 1
+    # Seuil hors d'atteinte : `postes` ne sort jamais pour ce plugin.
+    monkeypatch.setattr(settings, "parc_export_seuil_postes", 10**9)
+    assert pe.postes_exportes("eloignement", 10**7) == 0
+    # Valeur illisible : repli sur le défaut prudent (5), jamais sur « pas de seuil ».
+    monkeypatch.setattr(settings, "parc_export_seuil_postes", "abc")
+    assert pe.postes_exportes("eloignement", 4) == 0
+
+
+def test_eloignement_referme_ne_sort_plus(env_eloignement, faux_bus, monkeypatch):
+    """Refermer le plugin retire ses lignes de la sortie, même encore en base."""
+    from app.settings import settings
+    env_eloignement.evenements.append(_action(8, _uuid(1), "dossier.active"))
+    pe.executer_cycle(force=True)
+    assert any(k[1] == "eloignement" for k in env_eloignement.agregat)
+    monkeypatch.setattr(settings, "parc_export_plugins_optionnels", "")
+    versions, usage = pe._etat_fenetre(FauxConnexion(env_eloignement), [AUJOURDHUI, HIER])
+    assert not any(ligne["plugin"] == "eloignement" for ligne in versions + usage)
+    instantane = pe.construire_instantane(seq=9, empreinte="e", versions=versions, usage=usage)
+    assert "eloignement" not in [g["plugin"] for g in instantane["plugins"]]
+
+
+def test_plugin_optionnel_inconnu_ignore(monkeypatch, caplog):
+    from app.settings import settings
+    pe._optionnels_inconnus_vus.clear()
+    monkeypatch.setattr(settings, "parc_export_plugins_optionnels", " Eloignement , fantome ")
+    with caplog.at_level("WARNING", logger="dm-parc-export"):
+        assert sorted(pe.plugins_actifs()) == ["eloignement", "libreoffice", "matisse"]
+        pe.plugins_actifs()
+    assert sum("fantome" in r.getMessage() for r in caplog.records) == 1

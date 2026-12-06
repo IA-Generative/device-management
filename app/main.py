@@ -1121,6 +1121,12 @@ _INVALID_COHORT_LOG_INTERVAL = 600.0
 _INVALID_COHORT_LOGGED_AT: dict[tuple[int, str], float] = {}
 _INVALID_COHORT_LOG_LOCK = threading.Lock()
 
+# The fallbacks of /config also run on every request: while the database is down,
+# their traceback is written once per interval, not once per device request.
+_CONFIG_FALLBACK_LOG_INTERVAL = 60.0
+_CONFIG_FALLBACK_LOGGED_AT: dict[str, float] = {}
+_CONFIG_FALLBACK_LOG_LOCK = threading.Lock()
+
 
 # ---- Enriched config helpers
 
@@ -1136,6 +1142,17 @@ def _infer_platform_variant(platform_type: str, platform_version: str, manifest_
     if platform_type in ("chrome", "edge"):
         return f"mv{manifest_version}" if manifest_version else "mv3"
     return None
+
+
+def _log_config_fallback(message: str) -> None:
+    """Call from an except block: logs the current exception, at most once per interval."""
+    now = time.monotonic()
+    with _CONFIG_FALLBACK_LOG_LOCK:
+        last = _CONFIG_FALLBACK_LOGGED_AT.get(message)
+        if last is not None and now - last < _CONFIG_FALLBACK_LOG_INTERVAL:
+            return
+        _CONFIG_FALLBACK_LOGGED_AT[message] = now
+    logger.exception(message)
 
 
 def _warn_invalid_cohort(cohort_id: int, name: str, ctype: str, reason: str) -> None:
@@ -1160,7 +1177,7 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
         cur.execute("SELECT id, type, config, name FROM cohorts")
         cohorts = cur.fetchall()
     except Exception:
-        logger.exception("cohorts could not be read: the device is treated as outside every cohort")
+        _log_config_fallback("cohorts could not be read: the device is treated as outside every cohort")
         return []
 
     if not cohorts:
@@ -1171,7 +1188,7 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
     try:
         manual_matched = _cohort_rules.manual_cohorts_admitting(cur, manual_ids, email)
     except Exception:
-        logger.exception("cohort members could not be read: manual cohorts admit nobody for this request")
+        _log_config_fallback("cohort members could not be read: manual cohorts admit nobody for this request")
 
     matched: list[int] = []
     for row in cohorts:
@@ -3185,8 +3202,8 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                         except Exception:
                             logger.debug("campaign_device_status upsert skipped (table may not exist)")
         except Exception:
-            logger.exception("config enrichment failed: update directive, cohort flags and "
-                             "communications are left out of this response")
+            _log_config_fallback("config enrichment failed: update directive, cohort flags and "
+                                 "communications are left out of this response")
             update_directive = None
             flags = {}
             communications = []
@@ -3251,8 +3268,8 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                 finally:
                     conn.close()
             except Exception:
-                logger.exception("config enrichment failed: update directive, flags and "
-                                 "communications are left out of this response")
+                _log_config_fallback("config enrichment failed: update directive, flags and "
+                                     "communications are left out of this response")
                 update_directive = None
                 flags = {}
                 forced_flags = {}
@@ -3977,11 +3994,12 @@ def _deploy_plugin_db_work(
     conn.autocommit = True
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, device_type, name FROM plugins WHERE slug = %s AND status = 'active'", (slug,))
+            cur.execute("SELECT id, device_type, name, extension_id FROM plugins "
+                        "WHERE slug = %s AND status = 'active'", (slug,))
             prow = cur.fetchone()
             if not prow:
                 return JSONResponse({"ok": False, "error": f"Plugin '{slug}' not found"}, status_code=404)
-            plugin_id, device_type, plugin_name = prow
+            plugin_id, device_type, plugin_name, extension_id = prow
 
             # 2. Auto-detect version from package if not provided
             if not version:
@@ -4037,7 +4055,7 @@ def _deploy_plugin_db_work(
                     data, slug=slug, version=version, filename=f"{slug}-{version}{_variant_part}{_ext}",
                     build_signature=build_signature, keep_bootstrap=keep_bootstrap,
                     confirm_ref=confirm_ref, slug_aliases=[row[0] for row in cur.fetchall()],
-                    skip_signature=skip_signature)
+                    skip_signature=skip_signature, extension_id=extension_id or "")
             except _package_bootstrap.SignedPackageMismatch as e:
                 return JSONResponse({"ok": False, "error": str(e), "code": "bootstrap_signed",
                                      "bootstrap": e.info}, status_code=409)
@@ -4941,6 +4959,22 @@ def ops_relay_probe(request: Request):
     res = relay_probe.sonder_toutes()
     return JSONResponse({**res, "cibles": {c: {**v, "detail_complet": relay_probe.detail_complet(v)}
                                            for c, v in res["cibles"].items()}})
+
+
+@app.get("/ops/tools/secrets")
+def ops_tools_secrets(request: Request):
+    """Secrets du relais d'outils vus depuis l'api : pour chaque service, la variable
+    désignée, si elle est admise et si elle est renseignée. Jamais de valeur.
+
+    Même garde que /ops/relay/probe. La page /admin/debug l'appelle : c'est l'api qui
+    porte les secrets des amonts, pas forcément le pod d'administration.
+    """
+    expected = os.getenv("DM_QUEUE_ADMIN_TOKEN", "")
+    provided = request.headers.get("X-Internal-Token", "")
+    if not expected or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    from app.tools import registry as tools_registry
+    return JSONResponse({"secrets": tools_registry.etat_secrets()})
 
 
 @app.get("/ops/metrics")
@@ -6587,6 +6621,14 @@ def _shutdown_github_releases() -> None:
 # ---- Runtime config sync (all FastAPI roles: api / admin / all) -------------
 _config_sync_stop: threading.Event | None = None
 _config_sync_threads: list[threading.Thread] = []
+
+
+@app.on_event("startup")
+def _startup_tools_secrets() -> None:
+    """Relais d'outils : signaler dès le démarrage un service servi sans son secret."""
+    if str(settings.runtime_mode or "api").strip().lower() in ("api", "all"):
+        from app.tools import registry as tools_registry
+        tools_registry.journaliser_secrets_manquants()
 
 
 @app.on_event("startup")

@@ -75,3 +75,14 @@ def test_resolver_logs_when_the_members_cannot_be_read_and_evaluates_the_other_c
         assert mod._resolve_device_cohorts(cur, email="alice@example.org", client_uuid="u") == [8]
     [record] = _logged_errors(caplog, "cohort members could not be read")
     assert "relation cohort_members does not exist" in str(record.exc_info[1])
+
+
+def test_a_lasting_failure_is_logged_once_per_interval_not_once_per_request(caplog):
+    """Base en panne : chaque requête de chaque poste passe par le repli."""
+    mod = _load_module()
+    cur = MagicMock()
+    cur.execute.side_effect = RuntimeError("base injoignable")
+    with caplog.at_level(logging.WARNING, logger="device-management"):
+        for _ in range(3):
+            assert mod._resolve_device_cohorts(cur, email="alice@example.org", client_uuid="u") == []
+    assert len(_logged_errors(caplog, "cohorts could not be read")) == 1

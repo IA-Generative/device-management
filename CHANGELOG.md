@@ -6,6 +6,44 @@ il ne porte ni détail d'infrastructure ni détail technique fin (ceux-là viven
 documentation). Historique reconstitué le 2026-09-28 depuis les commits, puis reformulé ; les versions
 suivantes seront tenues par release-please. Titres au format `## [X.Y.Z] - date`.
 
+## [0.13.1](https://github.com/IA-Generative/device-management/compare/v0.13.0...v0.13.1) (2026-12-06)
+
+
+### Corrections
+
+* **parc:** gestes LibreOffice comptés par leur plugin.action, table Matisse ([8063c96](https://github.com/IA-Generative/device-management/commit/8063c96edccf5d10e62e8449d195300739e02468))
+* **parc:** gestes LibreOffice comptés par leur plugin.action, table Matisse ([abe387f](https://github.com/IA-Generative/device-management/commit/abe387fc4b8d6775ac8d04b9139f36f85125e814)), closes [#201](https://github.com/IA-Generative/device-management/issues/201)
+
+## [0.13.0](https://github.com/IA-Generative/device-management/compare/v0.12.0...v0.13.0) (2026-12-05)
+
+
+### Nouveautés
+
+* **catalogue:** paquet LibreOffice servi sous le nom et l'identifiant de l'objet ([ac756e6](https://github.com/IA-Generative/device-management/commit/ac756e648d92df2a800b7914438657b8db312f34))
+
+
+### Corrections
+
+* **catalogue:** nom et logo d'un objet modifiables après sa création ([55e052d](https://github.com/IA-Generative/device-management/commit/55e052d93e8c81f10704fba02f416679f7dea17c))
+* **cohortes:** trace d'un repli de /config écrite une fois par minute, aide de cohorte exacte ([b3eb3f9](https://github.com/IA-Generative/device-management/commit/b3eb3f9f8e7c997dbbb8182474462cb8785a2fe6))
+* **cohortes:** une cohorte mal configurée ne prive plus le parc de ses mises à jour ([fb9ca2f](https://github.com/IA-Generative/device-management/commit/fb9ca2fa3cac0edf067cbb892e9838ebf26d8521))
+* **debug:** secrets du relais signalés et modifiables, variables de déploiement ([7f7aa78](https://github.com/IA-Generative/device-management/commit/7f7aa78fb128ec1862735c0fe6c742b0f9a2c86d))
+* **tools:** code upstream_error pour une erreur d'outil amont, blocked réservé aux refus ([587b524](https://github.com/IA-Generative/device-management/commit/587b52490a44e924561006eabc82f209039fbd88))
+
+## [0.12.0](https://github.com/IA-Generative/device-management/compare/v0.11.0...v0.12.0) (2026-12-05)
+
+
+### Nouveautés
+
+* **parc:** export optionnel du plugin eloignement, postes masqués sous un seuil ([da0adac](https://github.com/IA-Generative/device-management/commit/da0adac1a1818ef11d7ac582f1baef15887d573d))
+* **parc:** export optionnel du plugin eloignement, postes masqués sous un seuil ([4e4c744](https://github.com/IA-Generative/device-management/commit/4e4c744fc8074ed0c0257ea350016f903facaf71))
+
+
+### Corrections
+
+* **artefacts:** le plugin entre dans la clé d'unicité d'un artefact ([871ad82](https://github.com/IA-Generative/device-management/commit/871ad827f6601e4ee099c580defafb87ca17ae12))
+* **artefacts:** le plugin entre dans la clé d'unicité d'un artefact ([9cb9643](https://github.com/IA-Generative/device-management/commit/9cb9643c22a99a02b6384ef59bbe2a0d7199fa19)), closes [#62](https://github.com/IA-Generative/device-management/issues/62)
+
 ## [0.11.0](https://github.com/IA-Generative/device-management/compare/v0.10.2...v0.11.0) (2026-11-29)
 
 

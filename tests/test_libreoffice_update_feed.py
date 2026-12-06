@@ -402,7 +402,8 @@ def test_update_plugin_still_rejects_unknown_column():
 
 def _edit_plugin(extension_id: str):
     """Appelle le handler POST /admin/catalog/{id}/edit sans la garde de session
-    (``__wrapped__``) ; renvoie les champs passés à update_plugin, ou l'exception."""
+    (``__wrapped__``) ; renvoie les champs passés à update_plugin, ou la réponse
+    (retour à la fiche avec son message) si rien n'a été enregistré."""
     import asyncio
 
     from fastapi import HTTPException
@@ -412,15 +413,17 @@ def _edit_plugin(extension_id: str):
     request = MagicMock()
     request.state.admin_session = {"sub": "t"}
     form = dict(name="Assistant", description="", intent="", key_features="", changelog="",
-                category="productivity", homepage_url="", support_email="",
+                changelog_affiche="", category="productivity", homepage_url="", support_email="",
                 extension_id=extension_id, publisher="DNUM", visibility="public")
     with patch.object(admin_router, "get_db_connection", return_value=MagicMock()), \
          patch.object(admin_router.catalog_svc, "update_plugin") as update, \
          patch.object(admin_router, "audit_log"):
         try:
-            asyncio.run(handler(request, 7, **form))
+            response = asyncio.run(handler(request, 7, **form))
         except HTTPException as exc:
             return exc, update
+    if not update.called:
+        return response, update
     return update.call_args.kwargs, update
 
 
@@ -444,6 +447,7 @@ def test_admin_edit_extension_id_is_stripped():
 
 @pytest.mark.parametrize("bad", ["x" * 65, "fr.gouv mirai", 'fr"><script>'])
 def test_admin_edit_rejects_invalid_extension_id_before_the_db(bad):
-    exc, update = _edit_plugin(bad)
-    assert getattr(exc, "status_code", None) == 400
+    response, update = _edit_plugin(bad)
+    assert response.status_code == 303
+    assert "erreur=" in response.headers["location"] and "tab=edit" in response.headers["location"]
     update.assert_not_called()
