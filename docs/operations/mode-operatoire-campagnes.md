@@ -164,6 +164,13 @@ personne reçoivent la même chose. Un membre `client_uuid` n'admet plus personn
 ligne `cohort.uuid_members_replaced`, avec le nombre de membres remplacés et restés. La page de la
 cohorte affiche les autres avec la mention « ignoré », et il reste à y ajouter l'adresse de la personne.
 
+### 2.2 Cohorte pourcentage (retirée)
+
+Le type `percentage` est retiré : plus rien ne le crée, et le serveur ne l'évalue plus. Une cohorte de ce
+type restée en base n'admet personne, sans WARNING dans les journaux. L'écran « Cohortes » l'affiche
+« retirée », et les dérogations de flag et les communications qui la visent ne s'appliquent plus. Toute
+campagne qui la vise est refusée (400), ordinaire ou d'expérimentation.
+
 La migration 017 (ou `db/schema.sql`, rejoué à chaque démarrage hors chart) a retiré, une seule fois, le
 type `percentage` : chaque campagne ordinaire qui visait une cohorte de ce type perd la cohorte et reçoit
 un palier fixe au même pourcentage (ses paliers horaires sont abandonnés ; à 100 %, elle n'a plus de
@@ -177,13 +184,6 @@ Depuis cette version, le palier d'une campagne se tire sur l'adresse de la perso
 l'identifiant de l'installation. Sur une campagne en cours au moment de la montée de version, les postes
 déjà mis à jour le restent et le palier désigne d'autres personnes : une campagne à 10 % peut atteindre
 jusqu'à 20 % du parc.
-
-### 2.2 Cohorte pourcentage (retirée)
-
-Le type `percentage` est retiré : plus rien ne le crée, et le serveur ne l'évalue plus. Une cohorte de ce
-type restée en base n'admet personne, sans WARNING dans les journaux. L'écran « Cohortes » l'affiche
-« retirée », et les dérogations de flag et les communications qui la visent ne s'appliquent plus. Toute
-campagne qui la vise est refusée (400), ordinaire ou d'expérimentation.
 
 Le pourcentage s'exprime désormais comme palier fixe de la campagne : création au §3.1, élargissement au §6.3.
 
