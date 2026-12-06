@@ -3568,6 +3568,9 @@ async def catalog_version_upload(request: Request, plugin_id: int):
     # pour coexister avec l'autre binaire du même numéro.
     host = _host_target(min_host_version, max_host_version, platform_variant)
     platform_variant = host["variant"]
+    # Variante de navigateur en minuscules : /updates/{slug}/{cible} la cherche ainsi.
+    if browser_variants.split(platform_variant):
+        platform_variant = platform_variant.lower()
     min_host_version, max_host_version = host["min"] or "", host["max"] or ""
 
     # Branche expérimentale (pull opt-in) : version publiée en 'experimental'
