@@ -874,3 +874,62 @@ SELECT 'migration', 'alembic-016', 'cohort.uuid_members_replaced', 'cohort',
                  - (SELECT count(*) FROM removed))
  WHERE NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced')
 RETURNING (payload->>'replaced')::int, (payload->>'left')::int;
+
+-- Un seul pourcentage, le palier de campagne (issue #188) : une campagne ordinaire
+-- qui visait une cohorte « pourcentage » perd sa cohorte et reçoit un palier fixe à
+-- ce pourcentage, écrit aussi comme un palier de cent ans pour la version précédente.
+-- La cohorte que plus rien ne vise est supprimée ; les autres restent, et n'admettent
+-- plus personne (alembic 017).
+-- Une seule fois par base : la ligne laissée au journal d'audit empêche de le refaire.
+WITH todo AS (
+  SELECT c.id AS campaign_id,
+         LEAST(GREATEST(
+           CASE
+             WHEN jsonb_typeof(co.config -> 'percentage') = 'number'
+                  AND (co.config ->> 'percentage')::numeric = trunc((co.config ->> 'percentage')::numeric)
+               THEN (co.config ->> 'percentage')::numeric
+             WHEN jsonb_typeof(co.config -> 'percentage') = 'string'
+                  AND btrim(co.config ->> 'percentage') ~ '^[+-]?[0-9]+$'
+               THEN btrim(co.config ->> 'percentage')::numeric
+             ELSE 0
+           END, 0), 100)::int AS pct
+    FROM campaigns c
+    JOIN cohorts co ON co.id = c.target_cohort_id
+   WHERE co.type = 'percentage'
+     AND COALESCE(c.is_experiment, false) = false
+     AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
+), moved AS (
+  UPDATE campaigns c
+     SET target_cohort_id = NULL,
+         rollout_config = CASE WHEN t.pct >= 100 THEN NULL ELSE jsonb_build_object(
+           'fixed_percent', t.pct,
+           'stages', jsonb_build_array(jsonb_build_object(
+             'percent', t.pct, 'duration_hours', 876000, 'label', 'Palier fixe'))) END,
+         updated_at = now()
+    FROM todo t
+   WHERE c.id = t.campaign_id
+  RETURNING 1
+), deleted AS (
+  DELETE FROM cohorts co
+   WHERE co.type = 'percentage'
+     AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
+     AND NOT EXISTS (SELECT 1 FROM campaigns c
+                      WHERE c.target_cohort_id = co.id
+                        AND c.id NOT IN (SELECT campaign_id FROM todo))
+     AND NOT EXISTS (SELECT 1 FROM feature_flag_overrides o WHERE o.cohort_id = co.id)
+     AND NOT EXISTS (SELECT 1 FROM communications m WHERE m.target_cohort_id = co.id)
+  RETURNING 1
+)
+INSERT INTO admin_audit_log (actor_email, actor_sub, action, resource_type, payload)
+SELECT 'migration', 'alembic-017', 'cohort.percentage_retired', 'cohort',
+       jsonb_build_object(
+         'moved', (SELECT count(*) FROM moved),
+         'deleted', (SELECT count(*) FROM deleted),
+         'kept', (SELECT count(*) FROM cohorts WHERE type = 'percentage')
+                 - (SELECT count(*) FROM deleted),
+         'experiments', (SELECT count(*) FROM campaigns c
+                           JOIN cohorts co ON co.id = c.target_cohort_id
+                          WHERE co.type = 'percentage' AND COALESCE(c.is_experiment, false) = true))
+ WHERE NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
+RETURNING (payload->>'moved')::int, (payload->>'deleted')::int,
+          (payload->>'kept')::int, (payload->>'experiments')::int;

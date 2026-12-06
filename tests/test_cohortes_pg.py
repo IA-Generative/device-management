@@ -696,15 +696,20 @@ class _Op:
         return self.cur.fetchone()
 
 
+def _load_migration(file_name: str, cur):
+    path = os.path.join(_REPO_ROOT, "alembic", "versions", file_name)
+    spec = importlib.util.spec_from_file_location(f"it_migration_{file_name[:3]}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.op = _Op(cur)
+    return module
+
+
 @pytest.fixture
 def migration(fixt):
     """La migration 016, branchée sur la transaction du test, sur une base qui ne l'a pas reçue
     et ne tient aucun autre membre UUID."""
-    path = os.path.join(_REPO_ROOT, "alembic", "versions", "016_cohort_members_addresses.py")
-    spec = importlib.util.spec_from_file_location("it_migration_016", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.op = _Op(fixt.cur)
+    module = _load_migration("016_cohort_members_addresses.py", fixt.cur)
     fixt.cur.execute("DELETE FROM cohort_members WHERE identifier_type = 'client_uuid'")
     fixt.cur.execute("DELETE FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced'")
     return module
@@ -858,3 +863,124 @@ def test_schema_sql_carries_the_statement_of_migration_016(migration):
     with open(os.path.join(_REPO_ROOT, "db", "schema.sql"), encoding="utf-8") as f:
         schema = " ".join(f.read().split())
     assert " ".join(migration._REPLACE.split()) + ";" in schema
+
+
+# ── Migration 017 : le pourcentage n'est plus une cohorte ────────────────────
+
+@pytest.fixture
+def retirement(fixt):
+    """La migration 017, branchée sur la transaction du test, sur une base qui ne l'a pas reçue
+    et ne tient aucune cohorte en pourcentage."""
+    module = _load_migration("017_single_percentage.py", fixt.cur)
+    retired = "(SELECT id FROM cohorts WHERE type = 'percentage')"
+    fixt.cur.execute(f"UPDATE campaigns SET target_cohort_id = NULL WHERE target_cohort_id IN {retired}")
+    fixt.cur.execute(f"DELETE FROM communications WHERE target_cohort_id IN {retired}")
+    fixt.cur.execute("DELETE FROM cohorts WHERE type = 'percentage'")
+    fixt.cur.execute("DELETE FROM admin_audit_log WHERE action = 'cohort.percentage_retired'")
+    return module
+
+
+def _campaign_targets(cur, campaign_ids) -> dict:
+    cur.execute("SELECT id, target_cohort_id, rollout_config FROM campaigns WHERE id = ANY(%s)", (list(campaign_ids),))
+    return {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+
+
+def _percentage_cohorts(cur) -> set:
+    cur.execute("SELECT id FROM cohorts WHERE type = 'percentage'")
+    return {row[0] for row in cur.fetchall()}
+
+
+# (config de la cohorte, palier fixe de la campagne qui la visait)
+_MIGRATED = [
+    ({"percentage": 10}, 10),
+    ({"percentage": 100}, 100),
+    ({"percentage": 150}, 100),
+    ({"percentage": "25"}, 25),
+    ({"percentage": " 30 "}, 30),
+    ({"percentage": 40.0}, 40),
+    # Illisible : la cohorte n'admettait personne.
+    ({"percentage": 12.5}, 0),
+    ({"percentage": "abc"}, 0),
+    ({"percentage": True}, 0),
+    ({"percentage": -5}, 0),
+    ({}, 0),
+    ([10], 0),
+]
+
+
+def test_migration_moves_campaigns_of_percentage_cohorts_to_a_fixed_stage(fixt, retirement, caplog):
+    from app.services import update_rules
+    cur = fixt.cur
+    _, artifact_id = fixt.version("1.0.0")
+    stages = {"stages": [{"percent": 5, "duration_hours": 24}, {"percent": 100, "duration_hours": 0}]}
+    statuses = ["active", "paused", "draft", "completed"]
+
+    expected = {}
+    for i, (config, percent) in enumerate(_MIGRATED):
+        cohort = _cohort(cur, f"it-cohortes-pourcentage-{i}", "percentage", config)
+        campaign = fixt.campaign(artifact_id, target_cohort_id=cohort, status=statuses[i % 4],
+                                 rollout_config=stages if i % 2 == 0 else None)
+        expected[campaign] = (None, update_rules.fixed_stage_config(percent))
+
+    # Encore visée par un flag : la campagne part, la cohorte reste.
+    flagged = _cohort(cur, "it-cohortes-pourcentage-flag", "percentage", {"percentage": 10})
+    expected[fixt.campaign(artifact_id, target_cohort_id=flagged, status="draft")] = (
+        None, update_rules.fixed_stage_config(10))
+    cur.execute("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_retiree', 'it-cohortes') RETURNING id")
+    cur.execute("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, true)",
+                (cur.fetchone()[0], flagged))
+    announced = _cohort(cur, "it-cohortes-pourcentage-annonce", "percentage", {"percentage": 20})
+    cur.execute("""INSERT INTO communications (type, title, body, target_cohort_id, status)
+                   VALUES ('announcement', 'it-cohortes-annonce', 'x', %s, 'active')""", (announced,))
+    # Une expérimentation n'est pas touchée : sans cohorte, elle épinglerait sa version sur tout le parc.
+    trial = _cohort(cur, "it-cohortes-pourcentage-essai", "percentage", {"percentage": 30})
+    expected[fixt.campaign(artifact_id, target_cohort_id=trial, is_experiment=True, rollout_config=stages)] = (
+        trial, stages)
+    _cohort(cur, "it-cohortes-pourcentage-orpheline", "percentage", {"percentage": 50})
+    manual = _cohort(cur, "it-cohortes-manuelle", "manual", {}, members=[("email", _ALICE)])
+    expected[fixt.campaign(artifact_id, target_cohort_id=manual, status="draft", rollout_config=stages)] = (
+        manual, stages)
+
+    moved, deleted = len(_MIGRATED) + 1, len(_MIGRATED) + 1
+    with caplog.at_level(logging.INFO, logger="alembic.runtime.migration"):
+        retirement.upgrade()
+
+        assert _campaign_targets(cur, expected) == expected
+        assert _percentage_cohorts(cur) == {flagged, announced, trial}
+        cur.execute("SELECT count(*) FROM feature_flag_overrides WHERE cohort_id = %s", (flagged,))
+        assert cur.fetchone() == (1,)
+        assert _migration_log(caplog) == [
+            f"cohorts: {moved} campaign(s) moved from a percentage cohort to a fixed stage, "
+            f"{deleted} percentage cohort(s) deleted, 3 kept as retired, "
+            "1 experiment(s) left on a retired cohort"]
+        cur.execute("SELECT actor_email, resource_type, payload FROM admin_audit_log "
+                    "WHERE action = 'cohort.percentage_retired'")
+        assert cur.fetchall() == [("migration", "cohort", {
+            "moved": moved, "deleted": deleted, "kept": 3, "experiments": 1})]
+
+        # Rejouée, elle ne touche plus à rien : ni ce qui reste, ni ce qui a été écrit depuis.
+        late = _cohort(cur, "it-cohortes-pourcentage-tardive", "percentage", {"percentage": 10})
+        expected[fixt.campaign(artifact_id, target_cohort_id=late, status="draft")] = (late, None)
+        retirement.upgrade()
+
+        assert _campaign_targets(cur, expected) == expected
+        assert _percentage_cohorts(cur) == {flagged, announced, trial, late}
+        assert _migration_log(caplog)[1:] == [
+            "cohorts: percentage cohorts were already retired on this base, nothing changed"]
+
+    retirement.downgrade()
+    assert _campaign_targets(cur, expected) == expected
+
+
+def test_migration_017_logs_zeros_when_there_is_nothing_to_retire(fixt, retirement, caplog):
+    with caplog.at_level(logging.INFO, logger="alembic.runtime.migration"):
+        retirement.upgrade()
+    assert _migration_log(caplog) == [
+        "cohorts: 0 campaign(s) moved from a percentage cohort to a fixed stage, "
+        "0 percentage cohort(s) deleted, 0 kept as retired, 0 experiment(s) left on a retired cohort"]
+
+
+def test_schema_sql_carries_the_statement_of_migration_017(retirement):
+    with open(os.path.join(_REPO_ROOT, "db", "schema.sql"), encoding="utf-8") as f:
+        schema = " ".join(f.read().split())
+    assert " ".join(retirement._RETIRE.split()) + ";" in schema
