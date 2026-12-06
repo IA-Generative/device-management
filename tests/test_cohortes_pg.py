@@ -33,6 +33,7 @@ from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
     _db_url,
     _Fixt,
     _page,
+    _wizard,
     _xpi,
     fixt,
     mod,
@@ -651,6 +652,21 @@ def test_plugin_deploy_api_refuses_a_percentage_cohort(targets):
         files={"binary": (f"{_SLUG}-2.0.0.xpi", _xpi("2.0.0"), "application/octet-stream")})
     assert res.status_code == 400
     assert "cohorte en pourcentage" in res.json()["error"]
+    assert targets.versions() == {"1.0.0": "published"}
+    assert targets.sql("SELECT count(*) FROM campaigns WHERE plugin_id = %s", (targets.plugin_id,)) == [(0,)]
+    assert len(targets.stored_files()) == 1
+
+
+def test_deploy_forms_refuse_a_percentage_cohort_and_leave_nothing_behind(targets):
+    retired = str(targets.targets["percentage"])
+    _page(targets, "/admin/campaigns")     # pose la session d'administration
+    refusals = [
+        targets.upload("2.0.0", target_mode="existing", cohort_id=retired),
+        _wizard(targets, target_mode="existing", cohort_id=retired, deploy_type="urgent"),
+    ]
+    for res in refusals:
+        assert res.status_code == 400
+        assert "cohorte en pourcentage" in res.json()["detail"]
     assert targets.versions() == {"1.0.0": "published"}
     assert targets.sql("SELECT count(*) FROM campaigns WHERE plugin_id = %s", (targets.plugin_id,)) == [(0,)]
     assert len(targets.stored_files()) == 1
