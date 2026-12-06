@@ -175,6 +175,60 @@ def test_campaign_rollout_percent_follows_the_stages():
     assert rules.campaign_rollout_percent({"stages": []}, now) == 100
 
 
+@pytest.mark.parametrize("percent", [0, 10, 99])
+def test_fixed_stage_stays_at_its_percent_whatever_the_age(percent):
+    config = rules.fixed_stage_config(percent)
+    now = datetime.now(UTC)
+    for started_at in (now, now - timedelta(days=400), now - timedelta(days=365 * 200), None):
+        assert rules.campaign_rollout_percent(config, started_at) == percent
+
+
+def test_fixed_stage_at_100_is_no_stage():
+    assert rules.fixed_stage_config(100) is None
+    assert rules.fixed_stage_config(150) is None
+
+
+def _previous_version_percent(rollout_config, started_at) -> int:
+    """Le calcul de palier de la version 0.13, recopié tel quel.
+
+    Une copie, et non un appel : les pods de cette version lisent les campagnes
+    à palier fixe pendant une montée de version et après un retour arrière, et
+    leur code ne changera plus.
+    """
+    if not isinstance(rollout_config, dict):
+        return 100
+    stages = rollout_config.get("stages") or []
+    if not stages:
+        return 100
+    if started_at is None:
+        return 100
+    elapsed_hours = (datetime.now(UTC).timestamp() - started_at.timestamp()) / 3600
+    cumulative_hours = 0
+    for stage in stages:
+        cumulative_hours += stage.get("duration_hours", 0)
+        if elapsed_hours < cumulative_hours or stage.get("percent", 100) == 100:
+            return stage.get("percent", 100)
+    return 100
+
+
+@pytest.mark.parametrize("percent", [0, 10, 99])
+def test_fixed_stage_is_read_at_its_percent_by_the_previous_version(percent):
+    config = rules.fixed_stage_config(percent)
+    now = datetime.now(UTC)
+    for age in (timedelta(0), timedelta(days=365), timedelta(days=365 * 50)):
+        assert _previous_version_percent(config, now - age) == percent
+
+
+def test_fixed_percent_wins_over_a_stale_stage_and_bad_values_are_ignored():
+    now = datetime.now(UTC)
+    stale = [{"percent": 10, "duration_hours": 876000}]
+    assert rules.campaign_rollout_percent({"fixed_percent": 20, "stages": stale}, now) == 20
+    assert rules.campaign_rollout_percent({"fixed_percent": "20", "stages": stale}, now) == 10
+    assert rules.campaign_rollout_percent({"fixed_percent": True, "stages": stale}, now) == 10
+    assert rules.campaign_rollout_percent({"fixed_percent": 150, "stages": stale}, now) == 100
+    assert rules.campaign_rollout_percent({"fixed_percent": -5, "stages": stale}, now) == 0
+
+
 def test_percentage_cohort_with_zero_contains_nobody():
     """Le défaut d'origine : cohorte créée sans pourcentage → 0 → personne."""
     uuids = [f"u-{i}" for i in range(500)]

@@ -77,10 +77,42 @@ def current_rollout_percent(started_at, stages: list) -> int:
     return 100
 
 
+# Durée du palier écrit à côté de `fixed_percent` : cent ans. La version
+# précédente ne connaît que `stages` et repasse à 100 % une fois les durées
+# écoulées ; elle lit des campagnes à palier fixe pendant une montée de version
+# et après un retour arrière.
+FIXED_STAGE_HOURS = 876000
+
+
+def fixed_stage_config(percent: int) -> dict | None:
+    """`rollout_config` d'un palier fixe à `percent` %, qui ne s'élargit pas avec le temps.
+
+    None à 100 % : une campagne sans palier.
+    """
+    if percent >= 100:
+        return None
+    percent = max(0, percent)
+    return {"fixed_percent": percent,
+            "stages": [{"percent": percent, "duration_hours": FIXED_STAGE_HOURS, "label": "Palier fixe"}]}
+
+
+def fixed_stage_percent(rollout_config) -> int | None:
+    """Pourcentage du palier fixe d'une campagne, ou None si elle n'en a pas."""
+    if not isinstance(rollout_config, dict):
+        return None
+    fixed = rollout_config.get("fixed_percent")
+    if isinstance(fixed, bool) or not isinstance(fixed, int):
+        return None
+    return max(0, min(100, fixed))
+
+
 def campaign_rollout_percent(rollout_config, started_at) -> int:
     """Palier courant d'une campagne ; 100 sans déploiement progressif."""
     if not isinstance(rollout_config, dict):
         return 100
+    fixed = fixed_stage_percent(rollout_config)
+    if fixed is not None:
+        return fixed
     stages = rollout_config.get("stages") or []
     if not stages:
         return 100
