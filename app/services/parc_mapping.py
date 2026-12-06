@@ -95,11 +95,25 @@ SPAN_VERS_FONCTION: dict[str, dict[str, str]] = {
         "TranslateSelection": "texte.traduit",
         # Un tour de conversation avec l'assistant (chaque AssistantRun = un envoi).
         "AssistantRun": "conversation.envoyee",
+        # Depuis sa 0.2.1, l'extension pose `plugin.action` sur TOUS ses spans,
+        # avec ses propres noms courts (entrypoint.py `_ACTION_NAMES`, presets,
+        # entry.py, telemetry_steps.py). Cet attribut fait la clé : sans les
+        # lignes qui suivent, aucun geste LibreOffice n'était compté.
+        "assistant.open": "assistant.ouvert",
+        "summarize": "texte.resume",
+        "simplify": "texte.reformule",
+        "resize": "texte.reformule",
+        "correct": "texte.corrige",
+        "translate": "texte.traduit",
+        "assistant.run": "conversation.envoyee",
+        "docs": "aide.ouverte",
+        # Premier enrôlement réussi, connexion interactive comprise.
+        "enroll.ok": "compte.lie",
     },
-    # TODO matisse : aucun span connu à ce jour (le plugin Thunderbird n'émet
-    # pas encore de télémétrie mappable) — dict volontairement vide ; à remplir
-    # dès les premiers spans observés, fonction par fonction.
-    "matisse": {},
+    # Matisse : span « PluginAction », `plugin.action` = « matisse.<fonction> »
+    # (modules/usage.js du plugin Thunderbird). Table dérivée du catalogue,
+    # comme Éloignement.
+    "matisse": {f"matisse.{f}": f for f in sorted(FONCTIONS["matisse"])},
     # Éloignement : le plugin émet un span « EloignementAction » dont l'attribut
     # `plugin.action` vaut « eloignement.<fonction> » — c'est cet attribut qui
     # fait la clé (cf. cle_evenement). Table dérivée du catalogue : une fonction
@@ -116,12 +130,14 @@ SPAN_VERS_FONCTION: dict[str, dict[str, str]] = {
 # le compteur `erreurs` est donc un plancher, jamais un plafond.
 _ATTRIBUT_ERREUR: dict[tuple[str, str], str] = {
     ("libreoffice", "AssistantRun"): "assistant.ok",
+    ("libreoffice", "assistant.run"): "assistant.ok",
 }
 
 # Attribut d'erreur commun à TOUTES les fonctions d'un plugin, quand chaque span
 # est un geste unique qui dit lui-même s'il a réussi (valeur fausse = une erreur
 # de la fonction). L'entrée par (plugin, span) ci-dessus prime.
 _ATTRIBUT_ERREUR_PLUGIN: dict[str, str] = {
+    "matisse": "plugin.ok",
     "eloignement": "plugin.ok",
 }
 
