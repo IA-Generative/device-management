@@ -6,6 +6,14 @@ il ne porte ni détail d'infrastructure ni détail technique fin (ceux-là viven
 documentation). Historique reconstitué le 2026-09-28 depuis les commits, puis reformulé ; les versions
 suivantes seront tenues par release-please. Titres au format `## [X.Y.Z] - date`.
 
+## [0.13.1](https://github.com/IA-Generative/device-management/compare/v0.13.0...v0.13.1) (2026-12-06)
+
+
+### Corrections
+
+* **parc:** gestes LibreOffice comptés par leur plugin.action, table Matisse ([8063c96](https://github.com/IA-Generative/device-management/commit/8063c96edccf5d10e62e8449d195300739e02468))
+* **parc:** gestes LibreOffice comptés par leur plugin.action, table Matisse ([abe387f](https://github.com/IA-Generative/device-management/commit/abe387fc4b8d6775ac8d04b9139f36f85125e814)), closes [#201](https://github.com/IA-Generative/device-management/issues/201)
+
 ## [0.13.0](https://github.com/IA-Generative/device-management/compare/v0.12.0...v0.13.0) (2026-12-05)
 
 
