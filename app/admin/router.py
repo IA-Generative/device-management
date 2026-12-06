@@ -932,7 +932,8 @@ async def cohort_detail(request: Request, cohort_id: int):
             cohort = cohorts_svc.get_cohort(cur, cohort_id)
             if not cohort:
                 raise HTTPException(404, "Cohorte non trouvee")
-            members = cohorts_svc.get_cohort_members(cur, cohort_id)
+            members = (cohorts_svc.get_ignored_members(cur, cohort_id)
+                       + cohorts_svc.get_cohort_members(cur, cohort_id))
         return templates.TemplateResponse(request, "cohort_edit.html", {
             "request": request, "cohort": cohort, "members": members,
         })

@@ -494,6 +494,19 @@ def test_cohort_page_shows_an_ignored_member_older_than_the_members_it_lists(bas
     assert "ignoré" in uuid_row
 
 
+def test_cohort_page_shows_every_ignored_member_and_still_the_latest_addresses(base):
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    base.sql("""INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value)
+                SELECT %s, 'client_uuid', 'installation-' || n FROM generate_series(1, 120) n""", (cohort_id,))
+    assert _add_members(base, cohort_id, "bob@example.org").status_code == 303
+
+    rows = re.findall(r"<tr>.*?</tr>", _page(base, f"/admin/cohorts/{cohort_id}"), flags=re.S)
+
+    assert sum("ignoré" in row for row in rows) == 120
+    assert [row for row in rows if "bob@example.org" in row] and [row for row in rows if _ALICE in row]
+
+
 def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
     form = _page(base, "/admin/cohorts").split('hx-post="/admin/cohorts"')[1].split("</form>")[0]
     assert 'name="type"' not in form
@@ -728,8 +741,8 @@ def test_migration_turns_an_address_filed_as_a_uuid_into_an_address_member(fixt,
 
 
 def test_migration_keeps_the_date_the_member_was_added(fixt, migration):
-    # La page de la cohorte liste les membres du plus récent au plus ancien : daté du jour de la
-    # migration, un membre remplacé passerait devant les membres UUID restés, hors de la vue.
+    # La page de la cohorte liste les adresses de la plus récente à la plus ancienne : l'adresse
+    # de remplacement garde la date à laquelle la personne a été ajoutée.
     installation = fixt.device("0.9.0", email=_ALICE)
     cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[("client_uuid", installation)])
     fixt.cur.execute("UPDATE cohort_members SET added_at = '2026-01-15T10:00:00+00' WHERE cohort_id = %s", (cohort,))

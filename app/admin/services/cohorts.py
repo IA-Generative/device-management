@@ -33,14 +33,29 @@ def get_cohort(cur, cohort_id: int) -> dict | None:
 
 def get_cohort_members(cur, cohort_id: int, limit: int = 100,
                        offset: int = 0) -> list[dict]:
+    """Les adresses membres, de la plus récente à la plus ancienne."""
     cur.execute("""
         SELECT identifier_type, identifier_value, added_at
         FROM cohort_members
-        WHERE cohort_id = %s
-        -- Les membres ignorés d'abord : la fenêtre ne doit pas cacher ceux qu'il reste à corriger.
-        ORDER BY (identifier_type = 'client_uuid') DESC, added_at DESC
+        WHERE cohort_id = %s AND identifier_type = 'email'
+        ORDER BY added_at DESC, identifier_value
         LIMIT %s OFFSET %s
     """, (cohort_id, limit, offset))
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+
+
+def get_ignored_members(cur, cohort_id: int) -> list[dict]:
+    """Les membres désignés par un identifiant d'installation, qui n'admettent personne.
+
+    Tous, sans fenêtre : ce sont ceux qu'il reste à remplacer par une adresse.
+    """
+    cur.execute("""
+        SELECT identifier_type, identifier_value, added_at
+        FROM cohort_members
+        WHERE cohort_id = %s AND identifier_type = 'client_uuid'
+        ORDER BY added_at DESC, identifier_value
+    """, (cohort_id,))
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
 
