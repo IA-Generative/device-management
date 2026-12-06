@@ -1815,6 +1815,14 @@ async function nvSubmit(action) {
       {% endif %}
       <input type="text" name="extension_id" class="dm-input" maxlength="64" pattern="[A-Za-z0-9._@\{\}\-]{1,64}" value="{{ plugin.extension_id or '' }}">
     </div>
+    {% if is_browser %}
+    <div class="dm-form-row">
+      <label class="dm-label">Identifiant Firefox (gecko id) — cle du manifeste de mise a jour .json</label>
+      <input type="text" name="gecko_id" class="dm-input" maxlength="64" pattern="[A-Za-z0-9._@\{\}\-]{1,64}" value="{{ plugin.gecko_id or '' }}">
+      <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0 0;">Les deux identifiants sont repris du paquet a l'envoi
+        s'ils sont vides : la cle publique du manifest.json pour Chrome et Edge, browser_specific_settings.gecko.id pour Firefox.</p>
+    </div>
+    {% endif %}
     <div class="dm-form-row">
       <label class="dm-label">Changelog (markdown)</label>
       <textarea name="changelog" class="dm-input" rows="10">{{ plugin.changelog or '' }}</textarea>

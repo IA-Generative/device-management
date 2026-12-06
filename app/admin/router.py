@@ -2960,6 +2960,7 @@ async def catalog_plugin_edit(request: Request, plugin_id: int,
                               homepage_url: str = Form(""),
                               support_email: str = Form(""),
                               extension_id: str = Form(""),
+                              gecko_id: str | None = Form(None),
                               publisher: str = Form("DNUM"),
                               visibility: str = Form("public")):
     name = name.strip()
@@ -2970,9 +2971,17 @@ async def catalog_plugin_edit(request: Request, plugin_id: int,
     if extension_id and not _EXTENSION_ID_RE.fullmatch(extension_id):
         return _vers_onglet_edition(plugin_id, erreur="Identifiant d'extension invalide : 64 caractères "
                                                       "au plus, lettres, chiffres et . _ - @ { }")
+    # Champ affiché pour les extensions de navigateur seulement : absent, la valeur ne bouge pas.
+    gecko_id = gecko_id.strip() if isinstance(gecko_id, str) else None
+    if gecko_id and not _EXTENSION_ID_RE.fullmatch(gecko_id):
+        return _vers_onglet_edition(plugin_id, erreur="Identifiant Firefox invalide : 64 caractères "
+                                                      "au plus, lettres, chiffres et . _ - @ { }")
     champs = dict(name=name, description=description, intent=intent, key_features=features,
                   category=category, homepage_url=homepage_url, support_email=support_email,
-                  extension_id=extension_id or None, publisher=publisher, visibility=visibility)
+                  extension_id=extension_id or None,
+                  publisher=publisher, visibility=visibility)
+    if gecko_id is not None:
+        champs["gecko_id"] = gecko_id or None
     # La page affiche le changelog mis en forme en texte, pas le JSON de la colonne : le
     # renvoyer tel quel échouait (colonne JSONB) et faisait perdre TOUTE la modification,
     # nom compris. On ne le réécrit donc que si la personne l'a changé.
@@ -3590,6 +3599,7 @@ async def catalog_version_upload(request: Request, plugin_id: int):
     # 2. Extract dm-config.json and dm-manifest.json before stripping
     deploy_config_template = None
     dm_manifest = None
+    package_ids: dict = {}
     config_report: list[dict] = []
     try:
         import zipfile as _zf
@@ -3604,6 +3614,9 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                 elif basename in ("dm-manifest.json", "dm_manifest.json"):
                     raw = zf.read(name).decode("utf-8", errors="replace")
                     dm_manifest = json.loads(raw)
+                elif name == "manifest.json":
+                    package_ids = browser_variants.manifest_ids(
+                        json.loads(zf.read(name).decode("utf-8-sig", errors="replace")))
     except Exception:
         pass
 
@@ -3734,6 +3747,13 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                     cur, plugin_version_id=vid, artifact_id=artifact_id,
                     platform_variant=platform_variant,
                 )
+
+            # 5c. Extension de navigateur : /updates/{slug}/{cible}.* doit nommer l'extension par
+            # l'identifiant que le navigateur connaît. Pris dans le paquet s'il manque sur la fiche.
+            if browser_variants.is_browser(plugin.get("device_type")):
+                missing_ids = {k: v for k, v in package_ids.items() if not plugin.get(k)}
+                if missing_ids:
+                    catalog_svc.update_plugin(cur, plugin_id, **missing_ids)
 
             # 6. Store config_template if extracted
             if deploy_config_template:
