@@ -4113,10 +4113,16 @@ def _deploy_plugin_db_work(
                 return JSONResponse({"ok": False, "error": str(e), "code": "version_exists"},
                                     status_code=409)
             if cohort_id not in (None, ""):
-                cur.execute("SELECT 1 FROM cohorts WHERE id = %s", (int(cohort_id),))
-                if not cur.fetchone():
+                cur.execute("SELECT type FROM cohorts WHERE id = %s", (int(cohort_id),))
+                cohort = cur.fetchone()
+                if not cohort:
                     return JSONResponse({"ok": False, "error": f"cohort {cohort_id} not found"},
                                         status_code=400)
+                if cohort[0] == _cohort_rules.RETIRED_TYPE:
+                    return JSONResponse(
+                        {"ok": False, "error": f"cohort {cohort_id} : une campagne ne peut pas viser une "
+                                               "cohorte en pourcentage, ce type est retiré"},
+                        status_code=400)
 
             # Persist (local PVC cache + admin forward, or straight to S3 — see
             # settings.binaries_mode) and use the returned reference as canonical.
@@ -4295,8 +4301,7 @@ def _create_campaign_db_work(body: dict, db_url: str):
             is_experiment = bool(body.get("is_experiment", False))
             priority = int(body.get("priority", 0) or 0)
             target_cohort_id = body.get("target_cohort_id")
-            if is_experiment:
-                _cohorts_svc.validate_experiment_cohort(cur, target_cohort_id)
+            _cohorts_svc.validate_campaign_cohort(cur, target_cohort_id, experiment=is_experiment)
 
             # Auto-complétion scopée (voir campaigns_svc.autocomplete_superseded) :
             # une release générale supersede les non-expé du plugin ; une expé ne

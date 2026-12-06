@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from ...services import cohort_rules
+
 
 def list_cohorts(cur) -> list[dict]:
     cur.execute("""
@@ -17,6 +19,11 @@ def list_cohorts(cur) -> list[dict]:
     """)
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+
+
+def list_targetable_cohorts(cur) -> list[dict]:
+    """Les cohortes qu'une campagne, un flag ou une communication peut viser : pas celles du type retiré."""
+    return [c for c in list_cohorts(cur) if c["type"] != cohort_rules.RETIRED_TYPE]
 
 
 def get_cohort(cur, cohort_id: int) -> dict | None:
@@ -127,8 +134,9 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
     `experiment` : une campagne d'expérimentation épingle sa version, y compris
     en arrière, et coexiste avec le rollout général. Elle exige une cible
     délimitée — cohorte manuelle, motif d'adresse, groupe Keycloak ou liste
-    d'adresses — jamais tout le parc ni un pourcentage (deux cohortes en
-    pourcentage se recouvrent au lieu de partitionner).
+    d'adresses — jamais tout le parc ni un pourcentage.
+
+    Aucune campagne ne vise une cohorte en pourcentage : ce type est retiré.
     """
     mode = (target_mode or "all").strip()
     if mode == "all":
@@ -148,10 +156,10 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
         cohort = get_cohort(cur, cid)
         if cohort is None:
             raise TargetError("Cohorte introuvable.")
-        if experiment and cohort["type"] == "percentage":
-            raise TargetError("Une campagne d'expérimentation ne peut pas viser une cohorte en "
-                              "pourcentage : choisissez une cohorte manuelle, par motif d'adresse "
-                              "ou par groupe Keycloak.")
+        if cohort["type"] == cohort_rules.RETIRED_TYPE:
+            raise TargetError("Une campagne ne peut pas viser une cohorte en pourcentage : ce type est "
+                              "retiré et n'admet plus personne. Choisissez une cohorte manuelle, par "
+                              "motif d'adresse ou par groupe Keycloak.")
         return ("cohort", cid)
     if mode == "percent":
         if experiment:
@@ -179,15 +187,16 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
     raise TargetError(f"Cible inconnue : {mode}.")
 
 
-def validate_experiment_cohort(cur, target_cohort_id) -> None:
+def validate_campaign_cohort(cur, target_cohort_id, *, experiment: bool) -> None:
     """Garde des routes qui créent une campagne sans passer par l'assistant de
-    déploiement : une expérimentation y vise une cohorte existante, pas en
-    pourcentage. Sans cohorte, sa version serait épinglée pour tout le parc.
-    Lève TargetError, avec le message de l'assistant.
+    déploiement : la cohorte visée existe et n'est pas du type retiré. Une
+    expérimentation en exige une : sans cohorte, sa version serait épinglée
+    pour tout le parc. Lève TargetError, avec le message de l'assistant.
     """
     has_cohort = target_cohort_id is not None and str(target_cohort_id).strip() != ""
-    validate_deploy_target(cur, target_mode="existing" if has_cohort else "all",
-                           cohort_id=target_cohort_id, experiment=True)
+    if has_cohort or experiment:
+        validate_deploy_target(cur, target_mode="existing" if has_cohort else "all",
+                               cohort_id=target_cohort_id, experiment=experiment)
 
 
 def resolve_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
@@ -228,15 +237,6 @@ def delete_cohort(cur, cohort_id: int) -> bool:
 
 def estimate_device_count(cur, cohort_type: str, value: str) -> int:
     """Estimate how many devices match a cohort definition."""
-    if cohort_type == "percentage":
-        total = 0
-        cur.execute("SELECT COUNT(DISTINCT client_uuid) FROM device_connections")
-        total = cur.fetchone()[0]
-        try:
-            pct = int(value)
-        except (ValueError, TypeError):
-            pct = 0
-        return round(total * pct / 100)
     if cohort_type == "email_pattern":
         cur.execute("""
             SELECT COUNT(DISTINCT client_uuid)

@@ -358,7 +358,7 @@ def test_reach_flags_a_percentage_cohort_without_percentage(fixt):
     broken = cohorts.create_cohort(fixt.cur, name="IT 132 cassée", description="", type="percentage")
     reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(aid, target_cohort_id=broken))
     assert reach["eligible"] == 0
-    assert any("n'a pas de pourcentage" in n for n in reach["notes"])
+    assert any("retirée" in n for n in reach["notes"])
 
 
 def test_reach_counts_the_current_rollout_stage(fixt):

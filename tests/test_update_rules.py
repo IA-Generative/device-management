@@ -151,7 +151,7 @@ def test_decide_update_experiment_pins_whatever_the_order():
                                is_experiment=True) == (None, rules.UP_TO_DATE)
 
 
-# ── Paliers et cohorte « pourcentage » ───────────────────────────────────────
+# ── Paliers ──────────────────────────────────────────────────────────────────
 
 def test_rollout_admits_is_stable_and_proportional():
     uuids = [f"00000000-0000-0000-0000-{i:012d}" for i in range(2000)]
@@ -227,16 +227,6 @@ def test_fixed_percent_wins_over_a_stale_stage_and_bad_values_are_ignored():
     assert rules.campaign_rollout_percent({"fixed_percent": True, "stages": stale}, now) == 10
     assert rules.campaign_rollout_percent({"fixed_percent": 150, "stages": stale}, now) == 100
     assert rules.campaign_rollout_percent({"fixed_percent": -5, "stages": stale}, now) == 0
-
-
-def test_percentage_cohort_with_zero_contains_nobody():
-    """Le défaut d'origine : cohorte créée sans pourcentage → 0 → personne."""
-    uuids = [f"u-{i}" for i in range(500)]
-    assert not any(rules.percentage_cohort_admits(u, 0) for u in uuids)
-    assert all(rules.percentage_cohort_admits(u, 100) for u in uuids)
-    assert rules.percentage_cohort_admits("", 100) is False
-    share = sum(rules.percentage_cohort_admits(u, 10) for u in uuids) / len(uuids)
-    assert 0.04 < share < 0.17
 
 
 # ── /config : la directive servie ────────────────────────────────────────────

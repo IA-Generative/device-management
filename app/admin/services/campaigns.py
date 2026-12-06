@@ -265,9 +265,8 @@ def _cohort_matcher(cur, cohort_id, cohort_type, cohort_config):
     note = None
     if cohort_type == "manual":
         manual_members = cohort_rules.manual_member_addresses(cur, cohort_id)
-    elif cohort_type == "percentage":
-        if reason or (update_rules.cohort_percentage(_as_dict(cohort_config).get("percentage")) or 0) <= 0:
-            note = "La cohorte « pourcentage » visée n'a pas de pourcentage : elle ne contient personne."
+    elif cohort_type == cohort_rules.RETIRED_TYPE:
+        note = "La cohorte en pourcentage visée est retirée : elle ne contient plus personne."
     elif cohort_type == "email_pattern":
         if reason:
             note = "Le motif d'adresse de la cohorte visée est vide ou invalide."

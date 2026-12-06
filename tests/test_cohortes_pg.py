@@ -5,8 +5,9 @@ les communications à tous les postes, sans journal : `/config` évalue toutes
 les cohortes pour chaque poste, et l'erreur de l'une emportait la réponse.
 
 Une cohorte désigne des personnes, par leur adresse : `/config` et
-l'administration décident de l'appartenance avec la même règle, et
-l'identifiant d'installation n'y entre que pour les cohortes « pourcentage ».
+l'administration décident de l'appartenance avec la même règle, où
+l'identifiant d'installation n'entre plus. Le type « pourcentage » est retiré :
+une telle cohorte restée en base n'admet personne.
 
 Marqué `integration`. Même montage que tests/test_deploy_guidance_pg.py.
 """
@@ -32,6 +33,7 @@ from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
     _db_url,
     _Fixt,
     _page,
+    _xpi,
     fixt,
     mod,
     site,
@@ -43,13 +45,6 @@ _ALICE = "alice@example.org"
 
 # (type, config illisible pour ce type, motif journalisé)
 _INVALID = [
-    ("percentage", {"percentage": "abc"}, "percentage is not an integer"),
-    ("percentage", {"percentage": 12.5}, "percentage is not an integer"),
-    ("percentage", {"percentage": True}, "percentage is not an integer"),
-    ("percentage", {"percentage": [10]}, "percentage is not an integer"),
-    ("percentage", {"percentage": ""}, "percentage is missing"),
-    ("percentage", {}, "percentage is missing"),
-    ("percentage", [5], "config is not a JSON object"),
     ("email_pattern", {}, "pattern is missing"),
     ("email_pattern", {"pattern": ""}, "pattern is missing"),
     ("email_pattern", {"pattern": None}, "pattern is missing"),
@@ -63,19 +58,15 @@ _INVALID = [
 
 # (type, config lisible, adresse du poste, admis ?) : aucune n'est journalisée.
 _READABLE = [
-    ("percentage", {"percentage": 0}, "alice@example.org", False),
-    ("percentage", {"percentage": -5}, "alice@example.org", False),
-    ("percentage", {"percentage": 150}, "alice@example.org", True),
-    ("percentage", {"percentage": "100"}, "alice@example.org", True),
-    ("percentage", {"percentage": 100.0}, "alice@example.org", True),
-    # Config enregistrée comme une chaîne JSON qui contient l'objet.
-    ("percentage", json.dumps({"percentage": 100}), "alice@example.org", True),
     ("email_pattern", {"pattern": r".*@example\.org"}, "alice@example.org", True),
     ("email_pattern", {"pattern": r".*@example\.org"}, "bob@example.com", False),
     # Un motif qui n'est pas du texte est lu comme son écriture.
     ("email_pattern", {"pattern": 123}, "123.alice@example.org", True),
     ("keycloak_group", {"group_name": "pilotes"}, "alice@example.org", False),
 ]
+
+# Type retiré : quelle que soit sa config, lisible ou non.
+_RETIRED = [{"percentage": 100}, {"percentage": "100"}, {"percentage": 12.5}, {}, [5]]
 
 
 def _cohort(cur, name: str, type: str, config, members=()) -> int:
@@ -93,12 +84,11 @@ def test_invalid_cohort_is_left_out_and_the_valid_ones_still_match(fixt, mod, ct
     # Lue en premier : les cohortes qui la suivent doivent rester évaluées.
     broken = _cohort(fixt.cur, "it-cohortes-invalide", ctype, config)
     manual = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("email", _ALICE)])
-    everyone = _cohort(fixt.cur, "it-cohortes-tous", "percentage", {"percentage": 100})
     pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": r".*@example\.org"})
 
     matched = mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=str(uuid.uuid4()))
 
-    assert {manual, everyone, pattern} <= set(matched)
+    assert {manual, pattern} <= set(matched)
     assert broken not in matched
 
 
@@ -142,6 +132,15 @@ def test_readable_config_is_evaluated_without_a_warning(fixt, mod, caplog, ctype
     assert _warnings_about(caplog, "it-cohortes-lisible") == []
 
 
+@pytest.mark.parametrize("config", _RETIRED)
+def test_percentage_cohort_admits_nobody_and_logs_nothing(fixt, mod, caplog, config):
+    cohort = _cohort(fixt.cur, "it-cohortes-retiree", "percentage", config)
+    with caplog.at_level(logging.WARNING, logger="device-management"):
+        matched = mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=str(uuid.uuid4()))
+    assert cohort not in matched
+    assert _warnings_about(caplog, "it-cohortes-retiree") == []
+
+
 def test_two_installations_with_the_same_address_get_the_same_cohorts(fixt, mod):
     manual = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("email", _ALICE)])
     pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": r".*@example\.org"})
@@ -167,14 +166,12 @@ def test_device_without_address_is_outside_manual_pattern_and_keycloak_cohorts(f
                      members=[("client_uuid", client_uuid), ("email", "")])
     pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": ".*"})
     keycloak = _cohort(fixt.cur, "it-cohortes-groupe", "keycloak_group", {"group_name": "pilotes"})
-    everyone = _cohort(fixt.cur, "it-cohortes-tous", "percentage", {"percentage": 100})
 
     matched = mod._resolve_device_cohorts(fixt.cur, email=address, client_uuid=client_uuid)
 
     assert manual not in matched
     assert pattern not in matched
     assert keycloak not in matched
-    assert everyone in matched
 
 
 def test_invalid_pattern_cohort_is_still_reported_for_a_device_without_address(fixt, mod, caplog):
@@ -188,20 +185,20 @@ def test_invalid_pattern_cohort_is_still_reported_for_a_device_without_address(f
         f"cohort {broken} (it-cohortes-invalide, type email_pattern) ignored: pattern does not compile"]
 
 
-def test_reach_count_agrees_with_config_on_a_percentage_that_is_not_an_integer(fixt, mod):
+def test_reach_count_of_a_percentage_cohort_is_zero_with_a_note(fixt, mod):
     from app.admin.services import campaigns
     _, artifact_id = fixt.version("1.0.0")
-    devices = [fixt.device("0.9.0") for _ in range(40)]
-    # Tronqué à 99, ce pourcentage admettrait presque tous les postes.
-    cohort = _cohort(fixt.cur, "it-cohortes-invalide", "percentage", {"percentage": 99.5})
+    devices = [(fixt.device("0.9.0", email=f"agent-{i}@example.org"), f"agent-{i}@example.org") for i in range(40)]
+    cohort = _cohort(fixt.cur, "it-cohortes-retiree", "percentage", {"percentage": 100})
     campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
 
-    served = [u for u in devices if cohort in mod._resolve_device_cohorts(fixt.cur, email="", client_uuid=u)]
+    served = [u for u, email in devices
+              if cohort in mod._resolve_device_cohorts(fixt.cur, email=email, client_uuid=u)]
     reach = campaigns.campaign_reach(fixt.cur, campaign_id)
 
     assert served == []
     assert reach["eligible"] == 0
-    assert any("ne contient personne" in note for note in reach["notes"])
+    assert any("retirée" in note for note in reach["notes"])
 
 
 def test_reach_count_agrees_with_config_on_a_null_pattern(fixt, mod):
@@ -347,8 +344,8 @@ def _config(site, *, email: str = "", plugin_version: str = "0.9.0") -> dict:
 
 def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
     # Créée avant les autres, donc lue en premier.
-    base.sql("INSERT INTO cohorts (name, description, type, config) VALUES ('it-cohortes-invalide', '', 'percentage', %s)",
-             (json.dumps({"percentage": "abc"}),))
+    base.sql("INSERT INTO cohorts (name, description, type, config) VALUES ('it-cohortes-invalide', '', 'email_pattern', %s)",
+             (json.dumps({"pattern": "("}),))
     assert base.upload("1.0.0", target_mode="emails", emails=_ALICE).status_code == 303
     [(pilots,)] = base.sql("SELECT target_cohort_id FROM campaigns WHERE plugin_id = %s", (base.plugin_id,))
     [(flag,)] = base.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) RETURNING id",
@@ -362,6 +359,24 @@ def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
     assert body["update"]["target_version"] == "1.0.0"
     assert body["features"]["it_cohortes_pilote"] is True
     assert "it-cohortes-annonce" in [c["title"] for c in body["communications"]]
+
+
+def test_flag_override_and_communication_on_a_percentage_cohort_no_longer_apply(base):
+    [(retired,)] = base.sql("INSERT INTO cohorts (name, description, type, config) "
+                            "VALUES ('it-cohortes-retiree', '', 'percentage', %s) RETURNING id",
+                            (json.dumps({"percentage": 100}),))
+    [(flag,)] = base.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) RETURNING id",
+                         (_SLUG,))
+    base.sql("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, true)", (flag, retired))
+    base.sql("""INSERT INTO communications (type, title, body, target_cohort_id, status)
+                VALUES ('announcement', 'it-cohortes-annonce', 'Pour dix pour cent', %s, 'active')""", (retired,))
+    assert base.upload("1.0.0").status_code == 303
+
+    body = _config(base, email=_ALICE)
+
+    assert body["update"]["target_version"] == "1.0.0"
+    assert body["features"].get("it_cohortes_pilote") is not True
+    assert "it-cohortes-annonce" not in [c["title"] for c in body["communications"]]
 
 
 def test_config_serves_an_untargeted_campaign_to_a_device_without_address(base):
@@ -572,10 +587,23 @@ def test_campaign_form_creates_an_experiment_on_a_manual_cohort_and_ordinary_cam
     assert _campaigns_created(targets) == [("active", True, targets.targets["manual"])]
     targets.sql("DELETE FROM campaigns WHERE name = 'it-cohortes-essai'")
 
-    for target in ("none", "percentage"):
+    for target in ("none", "manual"):
         assert _campaign_form(targets, target).status_code == 303
     assert sorted(_campaigns_created(targets), key=str) == sorted(
-        [("draft", False, None), ("draft", False, targets.targets["percentage"])], key=str)
+        [("draft", False, None), ("draft", False, targets.targets["manual"])], key=str)
+
+
+# Une campagne ordinaire aussi : sa cohorte doit exister et ne pas être du type retiré.
+_REFUSED_ORDINARY_TARGETS = [("percentage", "cohorte en pourcentage"), ("unknown", "Cohorte introuvable")]
+
+
+@pytest.mark.parametrize("start_status", ["draft", "active"])
+@pytest.mark.parametrize("target, message", _REFUSED_ORDINARY_TARGETS)
+def test_campaign_form_refuses_an_ordinary_campaign_on_a_percentage_cohort(targets, target, message, start_status):
+    res = _campaign_form(targets, target, start_status=start_status)
+    assert res.status_code == 400
+    assert message in res.json()["detail"]
+    assert _campaigns_created(targets) == []
 
 
 def _campaign_api(site, target: str, **body):
@@ -600,10 +628,51 @@ def test_campaign_api_creates_an_experiment_on_a_manual_cohort_and_ordinary_camp
     assert _campaigns_created(targets) == [("active", True, targets.targets["manual"])]
     targets.sql("DELETE FROM campaigns WHERE name = 'it-cohortes-essai'")
 
-    for target in ("none", "percentage"):
+    for target in ("none", "manual"):
         assert _campaign_api(targets, target).status_code == 201
     assert sorted(_campaigns_created(targets), key=str) == sorted(
-        [("draft", False, None), ("draft", False, targets.targets["percentage"])], key=str)
+        [("draft", False, None), ("draft", False, targets.targets["manual"])], key=str)
+
+
+@pytest.mark.parametrize("status", ["draft", "active"])
+@pytest.mark.parametrize("target, message", _REFUSED_ORDINARY_TARGETS)
+def test_campaign_api_refuses_an_ordinary_campaign_on_a_percentage_cohort(targets, target, message, status):
+    res = _campaign_api(targets, target, status=status)
+    assert res.status_code == 400
+    body = res.json()
+    assert body["ok"] is False and message in body["error"]
+    assert _campaigns_created(targets) == []
+
+
+def test_plugin_deploy_api_refuses_a_percentage_cohort(targets):
+    res = targets.http.post(
+        f"/api/plugins/{_SLUG}/deploy", headers={"X-Admin-Token": _TOKEN},
+        data={"version": "2.0.0", "strategy": "immediate", "cohort_id": str(targets.targets["percentage"])},
+        files={"binary": (f"{_SLUG}-2.0.0.xpi", _xpi("2.0.0"), "application/octet-stream")})
+    assert res.status_code == 400
+    assert "cohorte en pourcentage" in res.json()["error"]
+    assert targets.versions() == {"1.0.0": "published"}
+    assert targets.sql("SELECT count(*) FROM campaigns WHERE plugin_id = %s", (targets.plugin_id,)) == [(0,)]
+    assert len(targets.stored_files()) == 1
+
+
+def test_cohort_screens_show_a_percentage_cohort_as_retired(targets):
+    rows = re.findall(r"<tr>.*?</tr>", _page(targets, "/admin/cohorts"), flags=re.S)
+    [retired] = [row for row in rows if "it-cohortes-dix" in row]
+    [manual] = [row for row in rows if "it-cohortes-pilotes" in row]
+    assert "retirée" in retired and "retirée" not in manual
+    assert "retirée" in _page(targets, f"/admin/cohorts/{targets.targets['percentage']}")
+    assert "retirée" not in _page(targets, f"/admin/cohorts/{targets.targets['manual']}")
+
+
+@pytest.mark.parametrize("path", ["/admin/campaigns/new", "/admin/deploy", "/admin/catalog/{plugin}",
+                                  "/admin/flags/{flag}", "/admin/communications/new"])
+def test_select_lists_do_not_offer_a_percentage_cohort(targets, path):
+    [(flag,)] = targets.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) "
+                            "RETURNING id", (_SLUG,))
+    html = _page(targets, path.format(plugin=targets.plugin_id, flag=flag))
+    assert "it-cohortes-pilotes" in html
+    assert "it-cohortes-dix" not in html
 
 
 class _Op:

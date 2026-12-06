@@ -1061,7 +1061,7 @@ async def flag_detail(request: Request, flag_id: int):
             if not flag:
                 raise HTTPException(404, "Feature flag non trouve")
             overrides = flags_svc.get_flag_overrides(cur, flag_id)
-            cohort_list = cohorts_svc.list_cohorts(cur)
+            cohort_list = cohorts_svc.list_targetable_cohorts(cur)
         return templates.TemplateResponse(request, "flag_detail.html", {
             "request": request, "flag": flag, "overrides": overrides,
             "cohorts": cohort_list,
@@ -1295,7 +1295,7 @@ async def campaign_new_form(request: Request):
     try:
         with conn.cursor() as cur:
             artifact_list = artifacts_svc.list_artifacts(cur)
-            cohort_list = cohorts_svc.list_cohorts(cur)
+            cohort_list = cohorts_svc.list_targetable_cohorts(cur)
         return templates.TemplateResponse(request, "campaign_new.html", {
             "request": request, "artifacts": artifact_list, "cohorts": cohort_list,
         })
@@ -1325,8 +1325,7 @@ async def campaign_create(request: Request,
             # de l'artefact et n'apparaissait pas dans les déploiements du plugin.
             plugin_id = campaigns_svc.plugin_id_for_artifact(
                 cur, int(artifact_id) if artifact_id else None)
-            if is_experiment:
-                cohorts_svc.validate_experiment_cohort(cur, target_cohort_id)
+            cohorts_svc.validate_campaign_cohort(cur, target_cohort_id, experiment=is_experiment)
             campaign_id = campaigns_svc.create_campaign(
                 cur,
                 name=name, description=description, type="plugin_update",
@@ -1486,7 +1485,7 @@ async def deploy_wizard(request: Request):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cohort_list = cohorts_svc.list_cohorts(cur)
+            cohort_list = cohorts_svc.list_targetable_cohorts(cur)
             artifact_list = artifacts_svc.list_artifacts(cur)
             cur.execute("SELECT id, slug, name, device_type FROM plugins "
                         "WHERE status = 'active' ORDER BY device_type, name")
@@ -2846,7 +2845,7 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
         deploy_environments = _get_deploy_environments()
         # Cohorts for targeting
         with conn.cursor() as cur2:
-            cohort_list = cohorts_svc.list_cohorts(cur2)
+            cohort_list = cohorts_svc.list_targetable_cohorts(cur2)
             # Deployments for this plugin
             cur2.execute("""
                 SELECT c.*, pv.version, co.name AS cohort_name, co.type AS cohort_type
@@ -4089,7 +4088,7 @@ async def communication_new(request: Request, type: str = "announcement"):
     try:
         with conn.cursor() as cur:
             plugin_list = catalog_svc.list_plugins(cur)
-            cohort_list = cohorts_svc.list_cohorts(cur)
+            cohort_list = cohorts_svc.list_targetable_cohorts(cur)
         return templates.TemplateResponse(request, "communication_new.html", {
             "request": request, "comm_type": type,
             "plugins": plugin_list, "cohorts": cohort_list,
