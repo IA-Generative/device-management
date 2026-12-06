@@ -258,7 +258,7 @@ Draft → Active → (Paused) → Completed | Rolled Back
 - Pourcentage (canary 5% → 25% → 100%)
 - Pattern email (regex)
 - Groupe Keycloak
-- Cohorte manuelle (liste d'UUIDs)
+- Cohorte manuelle (liste d'adresses)
 
 **Justification** :
 - Le deploiement progressif est critique pour des plugins bureautiques (1000+ postes)

@@ -60,7 +60,7 @@ sequenceDiagram
 
     Note over P,DM: ── Phase 3 : Config authentifiée (TTL refresh) ───
     P->>DM: GET /config/{device}/config.json<br/>X-Client-UUID: <uuid><br/>X-Plugin-Version: 1.2.0<br/>X-Platform-Type: libreoffice<br/>X-Platform-Version: 24.8.1<br/>X-Relay-Client: <id><br/>X-Relay-Key: <key>
-    DM->>DM: résoudre cohortes(uuid, email, groups)<br/>calculer features(cohortes, plugin_version)<br/>résoudre update(cohortes, version_actuelle)
+    DM->>DM: résoudre cohortes(email, uuid)<br/>calculer features(cohortes, plugin_version)<br/>résoudre update(cohortes, version_actuelle)
     DM-->>P: 200 EnrichedConfigResponse (voir §4)
 
     Note over P,DM: ── Phase 4 : Mise à jour déclenchée ──────────────
@@ -134,7 +134,7 @@ communications et de la liste d'attente. Sur `/config` :
 3. **`DM_REQUIRE_VERIFIED_EMAIL=true`** retire ce repli : un appelant sans paire relais n'a pas
    d'adresse, et n'entre dans aucune cohorte par adresse.
 
-Les adresses se comparent sans tenir compte de la casse.
+Les adresses se comparent sans tenir compte de la casse ni des espaces autour.
 
 ```mermaid
 flowchart LR
@@ -787,23 +787,17 @@ sequenceDiagram
     participant P  as Plugin
     participant API as DM /config endpoint
     participant DB  as PostgreSQL
-    participant KC  as Keycloak Admin API
 
     P->>API: GET /config/libreoffice/config.json<br/>+ tous les headers
 
     API->>API: 1. Parser headers<br/>(uuid, plugin_version, platform_version, manifest_version)
     API->>API: 2. Valider relay auth → email
 
-    API->>DB: 3. SELECT cohorts WHERE type IN (manual, percentage, email_pattern)
-    DB-->>API: liste cohortes candidates
-
-    opt cohort de type keycloak_group
-        API->>KC: GET /admin/groups/{id}/members (cache 5min)
-        KC-->>API: liste emails du groupe
-    end
+    API->>DB: 3. SELECT cohorts
+    DB-->>API: liste cohortes
 
     API->>API: 4. Filtrer : device_in_cohort() pour chaque cohorte
-    Note right of API: percentage → hash(uuid) % 100<br/>email_pattern → regex<br/>manual → lookup DB<br/>keycloak_group → cache KC
+    Note right of API: percentage → hash(uuid) % 100<br/>email_pattern → regex sur l'adresse<br/>manual → lookup DB sur l'adresse<br/>keycloak_group → aucun poste (non évalué)
 
     API->>DB: 5. SELECT feature_flags + overrides WHERE cohort_id IN (...)
     DB-->>API: flags bruts + overrides
