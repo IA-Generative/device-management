@@ -66,7 +66,8 @@ Une clé bornée à des plugins ne peut écrire que sur les routes qui nomment l
 est donc refusée sur `/api/artifacts` et sur les routes de campagne, qui n'en nomment aucun.
 
 `POST /api/campaigns` refuse une campagne d'expérimentation (`is_experiment: true`) qui ne vise
-pas une cohorte existante non `percentage`, quel que soit son statut : 400, avec
+pas une cohorte existante, quel que soit son statut, ainsi que toute campagne, d'expérimentation ou non,
+qui vise une cohorte `percentage` (type retiré) : 400, avec
 `{"ok": false, "error": "<message>"}`.
 
 L'API ne fait pas tout ce que fait l'interface : cohortes, communications, bascules de
