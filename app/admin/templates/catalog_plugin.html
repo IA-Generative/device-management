@@ -309,6 +309,8 @@
             <input type="text" id="nv-target" class="dm-input" list="nv-targets" oninput="nvSetVariant()"
                    value="{{ browser_targets[0] if browser_targets else '' }}" placeholder="int">
             <datalist id="nv-targets">{% for t in browser_targets %}<option value="{{ t }}">{% endfor %}</datalist>
+            <div id="nv-target-error" style="display:none;color:#CE0500;font-size:0.85rem;margin-top:0.25rem;">
+              La cible est requise : sans elle, le fichier remplacerait celui de la version.</div>
           </div>
         </div>
         <div class="dm-hint" style="margin-top:-0.5rem;margin-bottom:1rem;">Envoyez le .crx puis le .xpi sous le
@@ -970,6 +972,7 @@ function dmCopy(id, btn) {
 }
 
 function nvGoStep(n) {
+  if (n === 3 && !nvTargetOk()) n = 2;
   for (let i = 1; i <= 3; i++) {
     document.getElementById('nv-step-' + i).style.display = i === n ? 'block' : 'none';
     const si = document.getElementById('nv-si-' + i);
@@ -1120,13 +1123,27 @@ function nvSetVariant() {
   if (!field) return;
   const target = document.getElementById('nv-target').value.trim();
   field.value = target ? document.getElementById('nv-engine').value + '-' + target : '';
+  if (target) document.getElementById('nv-target-error').style.display = 'none';
 }
 // Le moteur se deduit de l'extension du fichier : .xpi pour Firefox, sinon Chrome et Edge.
+// La cible, si elle est vide, du suffixe du nom (« …-1.2.6-int.crx » → int).
 function nvPickEngine(file) {
   const engine = document.getElementById('nv-engine');
   if (!engine || !file) return;
   engine.value = /\.xpi$/i.test(file.name) ? 'gecko' : 'chromium';
+  const target = document.getElementById('nv-target');
+  const suffix = file.name.match(/\d-([a-z][a-z0-9]*)\.(crx|xpi)$/i);
+  if (!target.value.trim() && suffix) target.value = suffix[1].toLowerCase();
   nvSetVariant();
+}
+// Sans cible, on reste a l'etape 2, message sous le champ : il ne doit pas etre cache a l'etape 3.
+function nvTargetOk() {
+  const field = document.getElementById('nv-variant');
+  const ok = !field || !!field.value;
+  const msg = document.getElementById('nv-target-error');
+  if (msg) msg.style.display = ok ? 'none' : 'block';
+  if (!ok) document.getElementById('nv-target').focus();
+  return ok;
 }
 nvSetVariant();
 
@@ -1418,10 +1435,7 @@ async function nvSubmit(action) {
     nvGoStep(2);
     return;
   }
-  const variantField = document.getElementById('nv-variant');
-  if (variantField && !variantField.value) {
-    errBox.textContent = 'La cible est requise : sans elle, le fichier remplacerait celui de la version.';
-    errBox.style.display = 'block';
+  if (!nvTargetOk()) {
     nvGoStep(2);
     return;
   }
