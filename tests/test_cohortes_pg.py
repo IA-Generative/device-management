@@ -914,7 +914,10 @@ _MIGRATED = [
     ({"percentage": "25"}, 25),
     ({"percentage": " 30 "}, 30),
     ({"percentage": 40.0}, 40),
+    # Config enregistrée comme une chaîne JSON qui contient l'objet : l'application la décodait.
+    (json.dumps({"percentage": 15}), 15),
     # Illisible : la cohorte n'admettait personne.
+    ("pas du JSON", 0),
     ({"percentage": 12.5}, 0),
     ({"percentage": "abc"}, 0),
     ({"percentage": True}, 0),

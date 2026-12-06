@@ -13,7 +13,8 @@ statut, perd sa cohorte et reçoit un palier fixe au pourcentage de la cohorte.
 Ses paliers horaires sont abandonnés. À 100 % ou plus, elle n'a plus de palier.
 Un pourcentage absent ou illisible (ni entier, ni texte d'un entier), comme une
 config qui n'est pas un objet JSON, donne un palier fixe à 0 % : la cohorte
-n'admettait personne. Un pourcentage négatif aussi.
+n'admettait personne. Un pourcentage négatif aussi. Une config enregistrée comme
+une chaîne JSON qui contient l'objet est décodée, comme le faisait l'application.
 
 Une campagne d'expérimentation n'est pas touchée : sans cohorte, elle épinglerait
 sa version sur tout le parc. Elle reste sur sa cohorte et ne sert plus personne.
@@ -60,16 +61,21 @@ _RETIRE = """
       SELECT c.id AS campaign_id,
              LEAST(GREATEST(
                CASE
-                 WHEN jsonb_typeof(co.config -> 'percentage') = 'number'
-                      AND (co.config ->> 'percentage')::numeric = trunc((co.config ->> 'percentage')::numeric)
-                   THEN (co.config ->> 'percentage')::numeric
-                 WHEN jsonb_typeof(co.config -> 'percentage') = 'string'
-                      AND btrim(co.config ->> 'percentage') ~ '^[+-]?[0-9]+$'
-                   THEN btrim(co.config ->> 'percentage')::numeric
+                 WHEN jsonb_typeof(cfg.config -> 'percentage') = 'number'
+                      AND (cfg.config ->> 'percentage')::numeric = trunc((cfg.config ->> 'percentage')::numeric)
+                   THEN (cfg.config ->> 'percentage')::numeric
+                 WHEN jsonb_typeof(cfg.config -> 'percentage') = 'string'
+                      AND btrim(cfg.config ->> 'percentage') ~ '^[+-]?[0-9]+$'
+                   THEN btrim(cfg.config ->> 'percentage')::numeric
                  ELSE 0
                END, 0), 100)::int AS pct
         FROM campaigns c
         JOIN cohorts co ON co.id = c.target_cohort_id
+        CROSS JOIN LATERAL (SELECT CASE
+                 WHEN jsonb_typeof(co.config) = 'string' AND pg_input_is_valid(co.config #>> '{}', 'jsonb')
+                   THEN (co.config #>> '{}')::jsonb
+                 ELSE co.config
+               END AS config) cfg
        WHERE co.type = 'percentage'
          AND COALESCE(c.is_experiment, false) = false
          AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
