@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
-import re
 
-from ...services import host_bounds, update_rules
+from ...services import cohort_rules, host_bounds, update_rules
 from ...services.versions import unorderable_version_message
 
 
@@ -245,42 +244,37 @@ def _as_dict(value) -> dict:
     return {}
 
 
+def _matcher(admits, manual_members=frozenset()):
+    """Fonction (client_uuid, email) -> bool à partir d'une règle de cohort_rules.membership."""
+    def in_cohort(client_uuid, email):
+        return admits(address=email or "", client_uuid=client_uuid or "",
+                      manual_member=cohort_rules.normalize_address(email) in manual_members)
+    return in_cohort
+
+
 def _cohort_matcher(cur, cohort_id, cohort_type, cohort_config):
     """(fonction (client_uuid, email) -> bool, note) pour la cohorte visée.
 
-    Mêmes règles que app.main._resolve_device_cohorts. Le groupe Keycloak n'est
-    pas évalué ici (il faudrait interroger Keycloak) : tous les postes sont
-    alors comptés, et la note le dit.
+    La règle est celle de `/config` (app.services.cohort_rules). La note dit
+    pourquoi une cohorte ne contient personne quand sa config en est la cause.
     """
     if cohort_id is None:
         return (lambda _u, _e: True), None
-    config = _as_dict(cohort_config)
+    admits, reason = cohort_rules.membership(cohort_type, cohort_config)
+    manual_members = frozenset()
+    note = None
     if cohort_type == "manual":
-        cur.execute("SELECT identifier_type, identifier_value FROM cohort_members WHERE cohort_id = %s",
-                    (cohort_id,))
-        emails, uuids = set(), set()
-        for id_type, id_value in cur.fetchall():
-            (emails if id_type == "email" else uuids).add(str(id_value))
-        return (lambda u, e: (e or "") in emails or (u or "") in uuids), None
-    if cohort_type == "percentage":
-        pct = update_rules.cohort_percentage(config.get("percentage")) or 0
-        note = None
-        if pct <= 0:
+        manual_members = cohort_rules.manual_member_addresses(cur, cohort_id)
+    elif cohort_type == "percentage":
+        if reason or (update_rules.cohort_percentage(_as_dict(cohort_config).get("percentage")) or 0) <= 0:
             note = "La cohorte « pourcentage » visée n'a pas de pourcentage : elle ne contient personne."
-        return (lambda u, _e: update_rules.percentage_cohort_admits(u or "", pct)), note
-    if cohort_type == "email_pattern":
-        raw_pattern = config.get("pattern")
-        pattern = "" if raw_pattern is None else str(raw_pattern)
-        try:
-            rx = re.compile(pattern, re.IGNORECASE) if pattern else None
-        except re.error:
-            rx = None
-        if rx is None:
-            return (lambda _u, _e: False), "Le motif d'adresse de la cohorte visée est vide ou invalide."
-        return (lambda _u, e: bool(rx.match(e or ""))), None
-    return ((lambda _u, _e: True),
-            "Cohorte de type groupe Keycloak : l'appartenance n'est pas évaluée ici, "
-            "tous les postes du plugin sont comptés.")
+    elif cohort_type == "email_pattern":
+        if reason:
+            note = "Le motif d'adresse de la cohorte visée est vide ou invalide."
+    elif cohort_type == "keycloak_group":
+        note = ("Cohorte de type groupe Keycloak : l'appartenance n'est pas encore évaluée, "
+                "aucun poste n'est servi.")
+    return _matcher(admits, manual_members), note
 
 
 def _plugin_devices(cur, plugin_id, device_type=None) -> list:
@@ -436,11 +430,9 @@ def preview_deployment(cur, *, plugin_id: int, version: str, target: tuple,
         def in_cohort(u, _e):
             return update_rules.percentage_cohort_admits(u or "", pct)
     else:
-        wanted = set(target[1])
+        wanted = frozenset(cohort_rules.normalize_address(e) for e in target[1])
         label = f"{len(wanted)} adresse(s)"
-
-        def in_cohort(_u, e):
-            return (e or "") in wanted
+        in_cohort = _matcher(cohort_rules.membership("manual", None)[0], wanted)
 
     reach = _reach(
         _plugin_devices(cur, plugin_id), target_version=str(version or "").strip(),

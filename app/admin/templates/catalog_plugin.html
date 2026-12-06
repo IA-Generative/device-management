@@ -293,6 +293,32 @@
           <label class="dm-label">Notes de version (markdown)</label>
           <textarea name="release_notes" class="dm-input" rows="4" placeholder="- Correction de bugs..."></textarea>
         </div>
+        {% if is_browser %}
+        {# Extension de navigateur : le .crx et le .xpi d'un meme numero, envoyes l'un apres l'autre #}
+        <input type="hidden" name="platform_variant" id="nv-variant" value="">
+        <div class="dm-grid-2">
+          <div class="dm-form-row">
+            <label class="dm-label" for="nv-engine">Navigateurs servis par ce fichier</label>
+            <select id="nv-engine" class="dm-select" style="width:100%;" onchange="nvSetVariant()">
+              <option value="chromium">Chrome et Edge (.crx)</option>
+              <option value="gecko">Firefox (.xpi)</option>
+            </select>
+          </div>
+          <div class="dm-form-row">
+            <label class="dm-label" for="nv-target">Cible</label>
+            <input type="text" id="nv-target" class="dm-input" list="nv-targets" oninput="nvSetVariant()"
+                   value="{{ browser_targets[0] if browser_targets else '' }}" placeholder="int">
+            <datalist id="nv-targets">{% for t in browser_targets %}<option value="{{ t }}">{% endfor %}</datalist>
+            <div id="nv-target-error" style="display:none;color:#CE0500;font-size:0.85rem;margin-top:0.25rem;">
+              La cible est requise : sans elle, le fichier remplacerait celui de la version.</div>
+          </div>
+        </div>
+        <div class="dm-hint" style="margin-top:-0.5rem;margin-bottom:1rem;">Envoyez le .crx puis le .xpi sous le
+          meme numero : chacun est range sous sa variante, aucun ne remplace l'autre. La cible est celle des adresses
+          de mise a jour inscrites dans le paquet (<code>/updates/{{ plugin.slug }}/&lt;cible&gt;.xml</code> et
+          <code>.json</code>). Des qu'une <strong>version generale</strong> est posee, ces adresses ne servent
+          qu'elle : un fichier envoye sous un autre numero n'y apparait qu'une fois ce numero rendu general.</div>
+        {% endif %}
         <div class="dm-grid-2">
           <div class="dm-form-row">
             <label class="dm-label">Version hote min (incluse)</label>
@@ -664,6 +690,11 @@
             {% endfor %}
           </ul>
           {% endif %}
+          {# Extension de navigateur : un binaire manquant laisse ces navigateurs sans mise a jour #}
+          {% for m in v.browser_missing or [] %}
+          <div class="dm-badge {% if general_version and general_version.id == v.id %}dm-badge--error{% else %}dm-badge--warning{% endif %}" style="margin-top:0.25rem;"
+               title="Les navigateurs concernes ne recoivent pas cette version par leur adresse de mise a jour">manque : {{ m }}</div>
+          {% endfor %}
           {# Liste de DM que porte le paquet (issue #133) : les postes equipes interrogeront ces adresses #}
           <div class="dm-version-bootstrap" style="font-size:0.75rem;color:#666;margin-top:0.25rem;font-weight:normal;">
             {% if not v.bootstrap %}
@@ -941,6 +972,7 @@ function dmCopy(id, btn) {
 }
 
 function nvGoStep(n) {
+  if (n === 3 && !nvTargetOk()) n = 2;
   for (let i = 1; i <= 3; i++) {
     document.getElementById('nv-step-' + i).style.display = i === n ? 'block' : 'none';
     const si = document.getElementById('nv-si-' + i);
@@ -1081,8 +1113,39 @@ document.getElementById('nv-signature-input').addEventListener('change', functio
 // Un fichier choisi a la main remplace le paquet tire de GitHub.
 document.getElementById('nv-file-input').addEventListener('change', function() {
   if (this.files[0]) nvDropGithub();
+  nvPickEngine(this.files[0]);
   nvAnalyze();
 });
+
+// Extension de navigateur : variante « <moteur>-<cible> » (chromium-int, gecko-int).
+function nvSetVariant() {
+  const field = document.getElementById('nv-variant');
+  if (!field) return;
+  const target = document.getElementById('nv-target').value.trim().toLowerCase();
+  field.value = target ? document.getElementById('nv-engine').value + '-' + target : '';
+  if (target) document.getElementById('nv-target-error').style.display = 'none';
+}
+// Le moteur se deduit de l'extension du fichier : .xpi pour Firefox, sinon Chrome et Edge.
+// La cible, si elle est vide, du suffixe du nom (« …-1.2.6-int.crx » → int).
+function nvPickEngine(file) {
+  const engine = document.getElementById('nv-engine');
+  if (!engine || !file) return;
+  engine.value = /\.xpi$/i.test(file.name) ? 'gecko' : 'chromium';
+  const target = document.getElementById('nv-target');
+  const suffix = file.name.match(/\d-([a-z][a-z0-9]*)\.(crx|xpi)$/i);
+  if (!target.value.trim() && suffix) target.value = suffix[1].toLowerCase();
+  nvSetVariant();
+}
+// Sans cible, on reste a l'etape 2, message sous le champ : il ne doit pas etre cache a l'etape 3.
+function nvTargetOk() {
+  const field = document.getElementById('nv-variant');
+  const ok = !field || !!field.value;
+  const msg = document.getElementById('nv-target-error');
+  if (msg) msg.style.display = ok ? 'none' : 'block';
+  if (!ok) document.getElementById('nv-target').focus();
+  return ok;
+}
+nvSetVariant();
 
 // Analyse du paquet : le fichier choisi, ou le paquet tire de GitHub (deja sur le serveur).
 function nvAnalyze() {
@@ -1369,6 +1432,10 @@ async function nvSubmit(action) {
   if (!version) {
     errBox.textContent = 'La version est requise.';
     errBox.style.display = 'block';
+    nvGoStep(2);
+    return;
+  }
+  if (!nvTargetOk()) {
     nvGoStep(2);
     return;
   }
@@ -1748,6 +1815,14 @@ async function nvSubmit(action) {
       {% endif %}
       <input type="text" name="extension_id" class="dm-input" maxlength="64" pattern="[A-Za-z0-9._@\{\}\-]{1,64}" value="{{ plugin.extension_id or '' }}">
     </div>
+    {% if is_browser %}
+    <div class="dm-form-row">
+      <label class="dm-label">Identifiant Firefox (gecko id) — cle du manifeste de mise a jour .json</label>
+      <input type="text" name="gecko_id" class="dm-input" maxlength="64" pattern="[A-Za-z0-9._@\{\}\-]{1,64}" value="{{ plugin.gecko_id or '' }}">
+      <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0 0;">Les deux identifiants sont repris du paquet a l'envoi
+        s'ils sont vides : la cle publique du manifest.json pour Chrome et Edge, browser_specific_settings.gecko.id pour Firefox.</p>
+    </div>
+    {% endif %}
     <div class="dm-form-row">
       <label class="dm-label">Changelog (markdown)</label>
       <textarea name="changelog" class="dm-input" rows="10">{{ plugin.changelog or '' }}</textarea>

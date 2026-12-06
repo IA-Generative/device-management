@@ -824,3 +824,53 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_plugin ON artifacts (plugin_id);
 CREATE UNIQUE INDEX IF NOT EXISTS artifacts_plugin_number_key
     ON artifacts (plugin_id, device_type, platform_variant, version);
 ALTER TABLE artifacts DROP CONSTRAINT IF EXISTS artifacts_device_type_platform_variant_version_key;
+
+-- Une cohorte désigne des personnes, par leur adresse (issue #179) : un membre
+-- désigné par un UUID d'installation est remplacé par l'adresse connue de cette
+-- installation (paire relais en cours, sinon la plus récente, sinon la dernière
+-- vue par /config). Sans adresse connue, il reste, ignoré (alembic 016).
+-- Une seule fois par base : la ligne laissée au journal d'audit empêche de le
+-- refaire, pour qu'un membre resté sans adresse ne soit pas relu à un démarrage suivant.
+WITH known AS (
+  SELECT * FROM (
+    SELECT cm.cohort_id, cm.identifier_value AS installation, cm.added_at,
+           CASE WHEN position('@' in cm.identifier_value) > 0 THEN btrim(cm.identifier_value)
+           ELSE COALESCE(
+             (SELECT btrim(rc.email::text) FROM relay_clients rc
+               WHERE rc.client_uuid::text = lower(cm.identifier_value)
+                 AND btrim(rc.email::text) <> ''
+               ORDER BY (rc.revoked_at IS NULL) DESC, rc.created_at DESC LIMIT 1),
+             (SELECT btrim(pi.email) FROM plugin_installations pi
+               WHERE pi.client_uuid = cm.identifier_value
+                 AND btrim(COALESCE(pi.email, '')) <> ''
+               ORDER BY pi.last_seen_at DESC NULLS LAST LIMIT 1)
+           ) END AS address
+      FROM cohort_members cm
+     WHERE cm.identifier_type = 'client_uuid'
+       AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced')
+  ) candidates
+  WHERE address IS NOT NULL AND length(address) <= 255
+), added AS (
+  INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value, added_at)
+  SELECT DISTINCT ON (k.cohort_id, lower(k.address)) k.cohort_id, 'email', k.address, k.added_at
+    FROM known k
+   WHERE NOT EXISTS (
+           SELECT 1 FROM cohort_members m
+            WHERE m.cohort_id = k.cohort_id AND m.identifier_type = 'email'
+              AND lower(m.identifier_value) = lower(k.address))
+   ORDER BY k.cohort_id, lower(k.address), k.added_at, k.address
+  ON CONFLICT DO NOTHING
+), removed AS (
+  DELETE FROM cohort_members cm USING known k
+   WHERE cm.identifier_type = 'client_uuid'
+     AND cm.cohort_id = k.cohort_id AND cm.identifier_value = k.installation
+  RETURNING 1
+)
+INSERT INTO admin_audit_log (actor_email, actor_sub, action, resource_type, payload)
+SELECT 'migration', 'alembic-016', 'cohort.uuid_members_replaced', 'cohort',
+       jsonb_build_object(
+         'replaced', (SELECT count(*) FROM removed),
+         'left', (SELECT count(*) FROM cohort_members WHERE identifier_type = 'client_uuid')
+                 - (SELECT count(*) FROM removed))
+ WHERE NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced')
+RETURNING (payload->>'replaced')::int, (payload->>'left')::int;

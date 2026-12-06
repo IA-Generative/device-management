@@ -186,9 +186,12 @@ def test_e2e_trial_from_an_unlisted_branch_needs_a_recorded_confirmation(site, c
                          data={"emails": "autre@example.test, pas-une-adresse"},
                          headers={"x-admin-token": _TOKEN}, follow_redirects=False)
     assert res.status_code == 400
-    # Une cohorte qui n'est pas une liste de personnes : l'ajout n'aurait aucun effet, il est refusé.
+    assert "pas-une-adresse" in res.json()["detail"]
     cohort_id = site.sql("SELECT target_cohort_id FROM campaigns WHERE plugin_id = %s AND is_experiment",
                          (site.plugin_id,))[0][0]
+    assert site.sql("SELECT count(*) FROM cohort_members WHERE cohort_id = %s AND identifier_value = 'autre@example.test'",
+                    (cohort_id,)) == [(0,)]
+    # Une cohorte qui n'est pas une liste de personnes : l'ajout n'aurait aucun effet, il est refusé.
     site.sql("UPDATE cohorts SET type = 'email_pattern' WHERE id = %s", (cohort_id,))
     res = site.http.post(f"/admin/catalog/{site.plugin_id}/versions/{version_id}/invite",
                          data={"emails": "autre@example.test"},

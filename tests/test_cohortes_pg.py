@@ -4,22 +4,33 @@ Une cohorte mal configurée retirait la directive de mise à jour, les flags et
 les communications à tous les postes, sans journal : `/config` évalue toutes
 les cohortes pour chaque poste, et l'erreur de l'une emportait la réponse.
 
+Une cohorte désigne des personnes, par leur adresse : `/config` et
+l'administration décident de l'appartenance avec la même règle, et
+l'identifiant d'installation n'y entre que pour les cohortes « pourcentage ».
+
 Marqué `integration`. Même montage que tests/test_deploy_guidance_pg.py.
 """
 # ruff: noqa: F811 — les fixtures importées sont redéclarées en paramètres de test
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
+import os
 import re
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
+    _DEVICE_TYPE,
+    _REPO_ROOT,
+    _SCHEMA_PATH,
     _SLUG,
     _TOKEN,
     _db_url,
+    _Fixt,
     _page,
     fixt,
     mod,
@@ -131,6 +142,52 @@ def test_readable_config_is_evaluated_without_a_warning(fixt, mod, caplog, ctype
     assert _warnings_about(caplog, "it-cohortes-lisible") == []
 
 
+def test_two_installations_with_the_same_address_get_the_same_cohorts(fixt, mod):
+    manual = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("email", _ALICE)])
+    pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": r".*@example\.org"})
+
+    first, second = (mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=str(uuid.uuid4()))
+                     for _ in range(2))
+
+    assert {manual, pattern} <= set(first)
+    assert {manual, pattern} <= set(second)
+
+
+def test_uuid_member_admits_nobody(fixt, mod):
+    client_uuid = str(uuid.uuid4())
+    cohort = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {}, members=[("client_uuid", client_uuid)])
+
+    assert cohort not in mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=client_uuid)
+
+
+@pytest.mark.parametrize("address", ["", "   "])
+def test_device_without_address_is_outside_manual_pattern_and_keycloak_cohorts(fixt, mod, address):
+    client_uuid = str(uuid.uuid4())
+    manual = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {},
+                     members=[("client_uuid", client_uuid), ("email", "")])
+    pattern = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": ".*"})
+    keycloak = _cohort(fixt.cur, "it-cohortes-groupe", "keycloak_group", {"group_name": "pilotes"})
+    everyone = _cohort(fixt.cur, "it-cohortes-tous", "percentage", {"percentage": 100})
+
+    matched = mod._resolve_device_cohorts(fixt.cur, email=address, client_uuid=client_uuid)
+
+    assert manual not in matched
+    assert pattern not in matched
+    assert keycloak not in matched
+    assert everyone in matched
+
+
+def test_invalid_pattern_cohort_is_still_reported_for_a_device_without_address(fixt, mod, caplog):
+    broken = _cohort(fixt.cur, "it-cohortes-invalide", "email_pattern", {"pattern": "("})
+
+    with caplog.at_level(logging.WARNING, logger="device-management"):
+        matched = mod._resolve_device_cohorts(fixt.cur, email="", client_uuid=str(uuid.uuid4()))
+
+    assert matched == []
+    assert _warnings_about(caplog, "it-cohortes-invalide") == [
+        f"cohort {broken} (it-cohortes-invalide, type email_pattern) ignored: pattern does not compile"]
+
+
 def test_reach_count_agrees_with_config_on_a_percentage_that_is_not_an_integer(fixt, mod):
     from app.admin.services import campaigns
     _, artifact_id = fixt.version("1.0.0")
@@ -162,6 +219,104 @@ def test_reach_count_agrees_with_config_on_a_null_pattern(fixt, mod):
     assert not served
     assert reach["eligible"] == 0
     assert any("vide ou invalide" in note for note in reach["notes"])
+
+
+def test_config_reach_and_preview_agree_on_an_address_whatever_its_case(fixt, mod):
+    from app.admin.services import campaigns, cohorts
+    _, artifact_id = fixt.version("1.0.0")
+    device = fixt.device("0.9.0", email="ALICE@example.org")
+    fixt.device("0.9.0", email="bob@example.org")
+    cohort = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {})
+    cohorts.add_members(fixt.cur, cohort, cohorts.parse_member_lines("  Alice@Example.org \n"))
+    campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
+
+    def previewed(target) -> int:
+        return campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.1.0",
+                                            target=target)["eligible"]
+
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email=" alice@EXAMPLE.org ", client_uuid=device)
+    assert campaigns.campaign_reach(fixt.cur, campaign_id)["eligible"] == 1
+    assert previewed(("cohort", cohort)) == 1
+    assert previewed(("emails", ["Alice@Example.org"])) == 1
+
+
+@pytest.fixture
+def fixt_locale_c(_db_url):
+    """`fixt` sur une base de locale C, celle du déploiement compose : le lower() de
+    PostgreSQL n'y met en minuscules que l'ASCII, à la différence de str.lower()."""
+    import psycopg2
+    from psycopg2.extensions import make_dsn
+
+    from app.services.db import apply_schema
+    name = f"it_cohortes_c_{uuid.uuid4().hex[:12]}"
+    admin = psycopg2.connect(_db_url)
+    admin.autocommit = True
+    admin_cur = admin.cursor()
+    admin_cur.execute(f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'")
+    conn = None
+    try:
+        url = make_dsn(_db_url, dbname=name)
+        apply_schema(url, _SCHEMA_PATH)
+        conn = psycopg2.connect(url)
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO plugins (slug, name, device_type, status)
+            VALUES (%s, 'IT cohortes locale C', %s, 'active') RETURNING id
+        """, (_SLUG + "-c", _DEVICE_TYPE))
+        yield _Fixt(cur, cur.fetchone()[0])
+    finally:
+        if conn is not None:
+            conn.close()
+        admin_cur.execute(f"DROP DATABASE IF EXISTS {name}")
+        admin.close()
+
+
+def test_addresses_differing_by_an_accented_capital_are_one_person_everywhere(fixt_locale_c, mod):
+    from app.admin.services import campaigns
+    fixt = fixt_locale_c
+    _, artifact_id = fixt.version("1.0.0")
+    elodie = fixt.device("0.9.0", email="élodie.martin@example.org")
+    zoe = fixt.device("0.9.0", email="ZOÉ.Durand@example.org")
+    fixt.device("0.9.0", email="bob@example.org")
+    cohort = _cohort(fixt.cur, "it-cohortes-manuelle", "manual", {},
+                     members=[("email", "Élodie.Martin@Example.org"), ("email", "zoé.durand@example.org")])
+    campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
+
+    def previewed(target) -> int:
+        return campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.1.0",
+                                            target=target)["eligible"]
+
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email="élodie.martin@example.org", client_uuid=elodie)
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email="ZOÉ.Durand@example.org", client_uuid=zoe)
+    assert campaigns.campaign_reach(fixt.cur, campaign_id)["eligible"] == 2
+    assert previewed(("cohort", cohort)) == 2
+    assert previewed(("emails", ["ÉLODIE.MARTIN@example.org", "Zoé.Durand@Example.org"])) == 2
+
+
+def test_reach_counts_nobody_for_a_keycloak_group_and_says_why(fixt, mod):
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    devices = {email: fixt.device("0.9.0", email=email) for email in (_ALICE, "bob@example.org")}
+    cohort = _cohort(fixt.cur, "it-cohortes-groupe", "keycloak_group", {"group_name": "pilotes"})
+
+    reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(artifact_id, target_cohort_id=cohort))
+
+    assert reach["eligible"] == 0
+    assert any("pas encore évaluée" in note for note in reach["notes"])
+    for email, client_uuid in devices.items():
+        assert cohort not in mod._resolve_device_cohorts(fixt.cur, email=email, client_uuid=client_uuid)
+
+
+def test_reach_counts_nobody_for_a_device_without_address_in_a_pattern_cohort(fixt, mod):
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    device = fixt.device("0.9.0")
+    cohort = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": ".*"})
+
+    reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(artifact_id, target_cohort_id=cohort))
+
+    assert reach["eligible"] == 0
+    assert cohort not in mod._resolve_device_cohorts(fixt.cur, email="", client_uuid=device)
 
 
 @pytest.fixture
@@ -209,13 +364,28 @@ def test_config_still_serves_a_device_when_another_cohort_is_invalid(base):
     assert "it-cohortes-annonce" in [c["title"] for c in body["communications"]]
 
 
+def test_config_serves_an_untargeted_campaign_to_a_device_without_address(base):
+    [(pattern,)] = base.sql("INSERT INTO cohorts (name, description, type, config) "
+                            "VALUES ('it-cohortes-motif', '', 'email_pattern', %s) RETURNING id",
+                            (json.dumps({"pattern": ".*"}),))
+    [(flag,)] = base.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) RETURNING id",
+                         (_SLUG,))
+    base.sql("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, true)", (flag, pattern))
+    assert base.upload("1.0.0").status_code == 303
+
+    body = _config(base)
+
+    assert body["update"]["target_version"] == "1.0.0"
+    assert body["features"].get("it_cohortes_pilote") is not True
+    assert _config(base, email=_ALICE)["features"]["it_cohortes_pilote"] is True
+
+
 # Plus de 30 caractères et des tirets : rangée comme UUID d'installation avant.
 _LONG_ADDRESS = "jean-pierre.dupont-martin@interieur.gouv.fr"
 _UUID = "3f2b8c1e-9d4a-4e6f-8a1b-2c3d4e5f6a7b"
-_MEMBER_LINES = f"{_LONG_ADDRESS}\n{_UUID}\n  alice@example.org  \n\npilote\nposte-de-recette-sans-arobase-0001\n"
-_MEMBERS = {("email", _LONG_ADDRESS), ("client_uuid", _UUID), ("email", "alice@example.org"),
-            # Sans arobase, le classement d'avant reste : tiret et plus de 30 caractères = UUID.
-            ("email", "pilote"), ("client_uuid", "poste-de-recette-sans-arobase-0001")}
+_MEMBER_LINES = f"{_LONG_ADDRESS}\n  alice@example.org  \n\n"
+_MEMBERS = {("email", _LONG_ADDRESS), ("email", "alice@example.org")}
+_REFUSED_LINES = f"bob@example.org\npilote\n{_UUID}\n"
 
 
 def _create_cohort(site, name: str, **fields):
@@ -233,7 +403,20 @@ def _members_shown(site, cohort_id: int) -> set:
     return set(re.findall(r"<td>(email|client_uuid)</td>\s*<td><code>([^<]+)</code></td>", html))
 
 
-def test_member_line_with_an_at_sign_is_an_address_when_the_cohort_is_created(base):
+def _add_members(site, cohort_id: int, members: str):
+    return site.http.post(f"/admin/cohorts/{cohort_id}/members", data={"members": members},
+                          follow_redirects=False)
+
+
+def _refusal(res) -> str:
+    assert res.status_code == 400, res.text
+    detail = res.json()["detail"]
+    assert "pilote" in detail and _UUID in detail and "bob@example.org" not in detail
+    assert not detail.startswith("400")
+    return detail
+
+
+def test_member_lines_are_stored_as_addresses_when_the_cohort_is_created(base):
     assert _create_cohort(base, "it-cohortes-saisie", type="manual", members=_MEMBER_LINES).status_code == 303
     cohort_id = _cohort_id(base, "it-cohortes-saisie")
     assert _members_shown(base, cohort_id) == _MEMBERS
@@ -243,13 +426,85 @@ def test_member_line_with_an_at_sign_is_an_address_when_the_cohort_is_created(ba
     assert _config(base, email="bob@example.org")["update"] is None
 
 
-def test_member_line_with_an_at_sign_is_an_address_when_members_are_added(base):
+def test_member_lines_are_stored_as_addresses_when_members_are_added(base):
     assert _create_cohort(base, "it-cohortes-saisie", type="manual").status_code == 303
     cohort_id = _cohort_id(base, "it-cohortes-saisie")
-    res = base.http.post(f"/admin/cohorts/{cohort_id}/members", data={"members": _MEMBER_LINES},
-                         follow_redirects=False)
-    assert res.status_code == 303
+    assert _add_members(base, cohort_id, _MEMBER_LINES).status_code == 303
     assert _members_shown(base, cohort_id) == _MEMBERS
+
+
+def test_cohort_creation_refuses_a_line_without_an_at_sign_and_creates_nothing(base):
+    _refusal(_create_cohort(base, "it-cohortes-saisie", members=_REFUSED_LINES))
+    assert base.sql("SELECT count(*) FROM cohorts WHERE name = 'it-cohortes-saisie'") == [(0,)]
+
+
+def test_member_addition_refuses_a_line_without_an_at_sign_and_adds_nobody(base):
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    _refusal(_add_members(base, cohort_id, _REFUSED_LINES))
+    assert _members_shown(base, cohort_id) == {("email", _ALICE)}
+
+
+def test_deploy_refuses_an_address_list_with_a_line_without_an_at_sign(base):
+    before = base.sql("SELECT count(*) FROM cohorts")
+
+    _refusal(base.upload("1.0.0", target_mode="emails", emails=_REFUSED_LINES))
+    preview = base.http.post(f"/admin/catalog/{base.plugin_id}/deploy-preview", headers={"x-admin-token": _TOKEN},
+                             json={"version": "1.0.0", "target_mode": "emails", "emails": _REFUSED_LINES}).json()
+
+    assert preview["ok"] is False and "pilote" in preview["error"] and _UUID in preview["error"]
+    assert (base.versions(), base.active_campaigns(), base.stored_files()) == ({}, [], [])
+    assert base.sql("SELECT count(*) FROM cohorts") == before
+
+
+def test_refusal_names_five_lines_at_most_and_cuts_a_long_one():
+    from app.admin.services import cohorts
+    lines = ["x" * 500] + [f"ligne-{n}" for n in range(6)]
+    with pytest.raises(cohorts.MemberError) as refused:
+        cohorts.parse_member_lines("\n".join(lines))
+    message = str(refused.value)
+    assert "x" * 40 + "…" in message and "x" * 41 not in message
+    assert "ligne-3" in message and "ligne-4" not in message
+
+
+def test_cohort_page_marks_a_uuid_member_as_ignored(base):
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    base.sql("INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value) VALUES (%s, 'client_uuid', %s)",
+             (cohort_id, _UUID))
+
+    rows = re.findall(r"<tr>.*?</tr>", _page(base, f"/admin/cohorts/{cohort_id}"), flags=re.S)
+
+    [uuid_row] = [row for row in rows if _UUID in row]
+    [address_row] = [row for row in rows if _ALICE in row]
+    assert "ignoré" in uuid_row and "ignoré" not in address_row
+
+
+def test_cohort_page_shows_an_ignored_member_older_than_the_members_it_lists(base):
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    base.sql("""INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value, added_at)
+                VALUES (%s, 'client_uuid', %s, now() - interval '1 year')""", (cohort_id, _UUID))
+    base.sql("""INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value)
+                SELECT %s, 'email', 'membre' || n || '@example.org' FROM generate_series(1, 150) n""", (cohort_id,))
+
+    rows = re.findall(r"<tr>.*?</tr>", _page(base, f"/admin/cohorts/{cohort_id}"), flags=re.S)
+
+    [uuid_row] = [row for row in rows if _UUID in row]
+    assert "ignoré" in uuid_row
+
+
+def test_cohort_page_shows_every_ignored_member_and_still_the_latest_addresses(base):
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    base.sql("""INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value)
+                SELECT %s, 'client_uuid', 'installation-' || n FROM generate_series(1, 120) n""", (cohort_id,))
+    assert _add_members(base, cohort_id, "bob@example.org").status_code == 303
+
+    rows = re.findall(r"<tr>.*?</tr>", _page(base, f"/admin/cohorts/{cohort_id}"), flags=re.S)
+
+    assert sum("ignoré" in row for row in rows) == 120
+    assert [row for row in rows if "bob@example.org" in row] and [row for row in rows if _ALICE in row]
 
 
 def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
@@ -349,3 +604,188 @@ def test_campaign_api_creates_an_experiment_on_a_manual_cohort_and_ordinary_camp
         assert _campaign_api(targets, target).status_code == 201
     assert sorted(_campaigns_created(targets), key=str) == sorted(
         [("draft", False, None), ("draft", False, targets.targets["percentage"])], key=str)
+
+
+class _Op:
+    """Tient lieu d'alembic.op : les ordres de la migration partent sur le curseur du test."""
+    as_sql = False
+
+    def __init__(self, cur):
+        self.cur = cur
+
+    def get_context(self):
+        return self
+
+    def get_bind(self):
+        return self
+
+    def exec_driver_sql(self, sql):
+        self.cur.execute(sql)
+        return self
+
+    def first(self):
+        return self.cur.fetchone()
+
+
+@pytest.fixture
+def migration(fixt):
+    """La migration 016, branchée sur la transaction du test, sur une base qui ne l'a pas reçue
+    et ne tient aucun autre membre UUID."""
+    path = os.path.join(_REPO_ROOT, "alembic", "versions", "016_cohort_members_addresses.py")
+    spec = importlib.util.spec_from_file_location("it_migration_016", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.op = _Op(fixt.cur)
+    fixt.cur.execute("DELETE FROM cohort_members WHERE identifier_type = 'client_uuid'")
+    fixt.cur.execute("DELETE FROM admin_audit_log WHERE action = 'cohort.uuid_members_replaced'")
+    return module
+
+
+def _relay_pair(cur, client_uuid: str, email: str, *, age_days: int, revoked: bool = False) -> None:
+    cur.execute("""
+        INSERT INTO relay_clients (client_uuid, email, relay_client_id, relay_key_hash, created_at, revoked_at)
+        VALUES (%s, %s, %s, 'x', now() - make_interval(days => %s), CASE WHEN %s THEN now() END)
+    """, (client_uuid, email, f"it-cohortes-{uuid.uuid4()}", age_days, revoked))
+
+
+def _members(cur, cohort_id: int) -> set:
+    cur.execute("SELECT identifier_type, identifier_value FROM cohort_members WHERE cohort_id = %s", (cohort_id,))
+    return set(cur.fetchall())
+
+
+def _installation(cur, plugin_id: int, client_uuid: str, email: str, last_seen_at) -> None:
+    cur.execute("""
+        INSERT INTO plugin_installations (plugin_id, client_uuid, email, installed_version, status, last_seen_at)
+        VALUES (%s, %s, %s, '0.9.0', 'active', %s)
+    """, (plugin_id, client_uuid, email, last_seen_at))
+
+
+def _migration_log(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "alembic.runtime.migration"]
+
+
+def test_migration_replaces_uuid_members_by_the_known_address(fixt, migration, caplog):
+    enrolled, revoked, seen, known_member, unknown, upper, no_address, twin_a, twin_b = (
+        str(uuid.uuid4()) for _ in range(9))
+    not_a_uuid = "poste-de-recette-sans-arobase-0001"
+    # La paire en cours l'emporte sur une paire révoquée plus récente et sur l'adresse vue par /config.
+    _relay_pair(fixt.cur, enrolled, "Enrolled@Example.org", age_days=10)
+    _relay_pair(fixt.cur, enrolled, "old@example.org", age_days=1, revoked=True)
+    fixt.device("0.9.0", email="other@example.org", client_uuid=enrolled)
+    _relay_pair(fixt.cur, revoked, "older@example.org", age_days=5, revoked=True)
+    _relay_pair(fixt.cur, revoked, "latest@example.org", age_days=1, revoked=True)
+    fixt.device("0.9.0", email="seen@example.org", client_uuid=seen)
+    _relay_pair(fixt.cur, known_member, "alice@example.org", age_days=1)
+    _relay_pair(fixt.cur, upper, "upper@example.org", age_days=1)
+    fixt.device("0.9.0", email="", client_uuid=no_address)
+    _relay_pair(fixt.cur, twin_a, "twin@example.org", age_days=1)
+    _relay_pair(fixt.cur, twin_b, "Twin@example.org", age_days=2)
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[
+        ("email", "ALICE@example.org"), ("client_uuid", enrolled), ("client_uuid", revoked), ("client_uuid", seen),
+        ("client_uuid", known_member), ("client_uuid", unknown), ("client_uuid", upper.upper()),
+        ("client_uuid", no_address), ("client_uuid", twin_a), ("client_uuid", twin_b), ("client_uuid", not_a_uuid)])
+    other_cohort = _cohort(fixt.cur, "it-cohortes-migration-bis", "manual", {}, members=[("client_uuid", seen)])
+    left = {("client_uuid", unknown), ("client_uuid", no_address), ("client_uuid", not_a_uuid)}
+
+    with caplog.at_level(logging.INFO, logger="alembic.runtime.migration"):
+        migration.upgrade()
+
+        members = _members(fixt.cur, cohort)
+        assert {m for m in members if m[0] == "client_uuid"} == left
+        addresses = {value for kind, value in members if kind == "email"}
+        assert sorted(a.lower() for a in addresses) == [
+            "alice@example.org", "enrolled@example.org", "latest@example.org",
+            "seen@example.org", "twin@example.org", "upper@example.org"]
+        assert {"ALICE@example.org", "Enrolled@Example.org"} <= addresses
+        assert _members(fixt.cur, other_cohort) == {("email", "seen@example.org")}
+        assert _migration_log(caplog) == [
+            "cohort_members: 8 UUID member(s) replaced by an address, 3 left without a known address"]
+
+        fixt.cur.execute("SELECT actor_email, resource_type, payload FROM admin_audit_log "
+                         "WHERE action = 'cohort.uuid_members_replaced'")
+        assert fixt.cur.fetchall() == [("migration", "cohort", {"replaced": 8, "left": 3})]
+
+        # Rejouée, elle ne lit plus les membres UUID restés : une adresse apprise depuis n'y change rien.
+        fixt.device("0.9.0", email="later@example.org", client_uuid=unknown)
+        migration.upgrade()
+
+        assert _members(fixt.cur, cohort) == members
+        assert _migration_log(caplog)[1:] == [
+            "cohort_members: UUID members were already replaced on this base, nothing changed"]
+
+    migration.downgrade()
+    assert _members(fixt.cur, cohort) == members
+
+
+def test_migrated_member_is_served_and_the_one_left_is_not(fixt, mod, migration):
+    enrolled, unknown = str(uuid.uuid4()), str(uuid.uuid4())
+    _relay_pair(fixt.cur, enrolled, _ALICE, age_days=1)
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {},
+                     members=[("client_uuid", enrolled), ("client_uuid", unknown)])
+
+    migration.upgrade()
+
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email=_ALICE, client_uuid=enrolled)
+    assert cohort not in mod._resolve_device_cohorts(fixt.cur, email="bob@example.org", client_uuid=unknown)
+
+
+def test_migration_turns_an_address_filed_as_a_uuid_into_an_address_member(fixt, mod, migration):
+    # Une adresse longue à tiret a longtemps été rangée comme UUID d'installation.
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[
+        ("client_uuid", _LONG_ADDRESS), ("email", _ALICE), ("client_uuid", "ALICE@example.org")])
+
+    migration.upgrade()
+
+    assert _members(fixt.cur, cohort) == {("email", _LONG_ADDRESS), ("email", _ALICE)}
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email=_LONG_ADDRESS, client_uuid=str(uuid.uuid4()))
+
+
+def test_migration_keeps_the_date_the_member_was_added(fixt, migration):
+    # La page de la cohorte liste les adresses de la plus récente à la plus ancienne : l'adresse
+    # de remplacement garde la date à laquelle la personne a été ajoutée.
+    installation = fixt.device("0.9.0", email=_ALICE)
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[("client_uuid", installation)])
+    fixt.cur.execute("UPDATE cohort_members SET added_at = '2026-01-15T10:00:00+00' WHERE cohort_id = %s", (cohort,))
+
+    migration.upgrade()
+
+    fixt.cur.execute("SELECT identifier_type, identifier_value, added_at::date::text FROM cohort_members "
+                     "WHERE cohort_id = %s", (cohort,))
+    assert fixt.cur.fetchall() == [("email", _ALICE, "2026-01-15")]
+
+
+def test_migration_changes_nothing_without_uuid_members(fixt, migration, caplog):
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[("email", _ALICE)])
+
+    with caplog.at_level(logging.INFO, logger="alembic.runtime.migration"):
+        migration.upgrade()
+
+    assert _members(fixt.cur, cohort) == {("email", _ALICE)}
+    assert _migration_log(caplog) == [
+        "cohort_members: 0 UUID member(s) replaced by an address, 0 left without a known address"]
+
+
+def test_migration_takes_the_address_seen_last_among_the_plugins_of_an_installation(fixt, migration):
+    installation = str(uuid.uuid4())
+    other_plugins = []
+    for slug in ("it-cohortes-plugin-a", "it-cohortes-plugin-b"):
+        fixt.cur.execute("INSERT INTO plugins (slug, name, device_type, status) VALUES (%s, %s, %s, 'active') "
+                         "RETURNING id", (slug, slug, _DEVICE_TYPE))
+        other_plugins.append(fixt.cur.fetchone()[0])
+    plugin_a, plugin_b = other_plugins
+    now = datetime.now(UTC)
+    # Ni la première ni la dernière insérée : la plus récente est au milieu.
+    _installation(fixt.cur, plugin_a, installation, "old@example.org", now - timedelta(days=10))
+    _installation(fixt.cur, fixt.plugin_id, installation, "new@example.org", now - timedelta(days=1))
+    _installation(fixt.cur, plugin_b, installation, "never@example.org", None)
+    cohort = _cohort(fixt.cur, "it-cohortes-migration", "manual", {}, members=[("client_uuid", installation)])
+
+    migration.upgrade()
+
+    assert _members(fixt.cur, cohort) == {("email", "new@example.org")}
+
+
+def test_schema_sql_carries_the_statement_of_migration_016(migration):
+    with open(os.path.join(_REPO_ROOT, "db", "schema.sql"), encoding="utf-8") as f:
+        schema = " ".join(f.read().split())
+    assert " ".join(migration._REPLACE.split()) + ";" in schema
