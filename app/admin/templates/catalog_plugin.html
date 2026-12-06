@@ -1211,6 +1211,7 @@ function nvUpdateEnvUI() {
   if (strategy === 'patch_all') {
     panel.style.display = 'none';
     document.querySelector('input[name=deploy_strategy][value=patch_all]').checked = true;
+    nvProgressiveSetAside = false;
   } else if (strategy === 'progressive') {
     panel.style.display = 'block';
     document.querySelector('input[name=deploy_strategy][value=progressive]').checked = true;
