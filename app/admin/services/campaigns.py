@@ -306,7 +306,7 @@ def _reach(devices, *, target_version: str, is_experiment: bool, has_rollback: b
                 plugin_version=installed_version or "", target_version=target_version,
                 is_experiment=is_experiment, has_rollback=has_rollback)
             if action is not None:
-                if update_rules.rollout_admits(client_uuid or "", percent):
+                if update_rules.rollout_admits(email, percent):
                     eligible += 1
                     rollbacks += action == update_rules.ROLLBACK
                     continue

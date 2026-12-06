@@ -305,9 +305,8 @@ def test_reach_matches_what_config_serves_device_by_device(fixt, mod):
     camp = mod._resolve_active_campaign(fixt.cur, device_cohort_ids=[], device_type=_DEVICE_TYPE,
                                         platform_version="", plugin_id=fixt.plugin_id)
     assert camp["campaign_id"] == cid
-    served = [v for u, v in devices.items()
-              if mod._build_update_directive(plugin_version=v, campaign=camp, client_uuid=u,
-                                             device_name=_SLUG)]
+    served = [v for v in devices.values()
+              if mod._build_update_directive(plugin_version=v, campaign=camp, device_name=_SLUG)]
     assert sorted(served) == ["0.23.0", "0.24.0-rc.100"]
     assert reach["eligible"] == len(served)
     assert reach["reasons"] == {"up_to_date": 1, "ahead": 3}
@@ -365,13 +364,18 @@ def test_reach_counts_the_current_rollout_stage(fixt):
     campaigns, _, _ = _svc()
     from app.services import update_rules
     _, aid = fixt.version("1.0.0")
-    uuids = [fixt.device("0.9.0") for _ in range(200)]
+    addresses = [f"agent-{i}@example.org" for i in range(200)]
+    for address in addresses:
+        fixt.device("0.9.0", email=address)
+    for _ in range(10):
+        fixt.device("0.9.0")                # sans adresse : hors de tout palier en dessous de 100 %
     stages = {"stages": [{"percent": 25, "duration_hours": 24}, {"percent": 100, "duration_hours": 0}]}
     reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(aid, rollout_config=stages))
-    expected = sum(update_rules.rollout_admits(u, 25) for u in uuids)
+    expected = sum(update_rules.rollout_admits(address, 25) for address in addresses)
     assert reach["rollout_percent"] == 25
+    assert 30 < expected < 70
     assert reach["eligible"] == expected
-    assert reach["reasons"] == {"rollout_waiting": 200 - expected}
+    assert reach["reasons"] == {"rollout_waiting": 210 - expected}
 
 
 def test_reach_of_an_inactive_campaign_says_nothing_is_served(fixt):
@@ -778,6 +782,38 @@ def test_e2e_percent_target_creates_an_ordinary_campaign_at_a_fixed_stage(site):
     assert served() == first, "un palier fixe ne s'élargit pas avec le temps"
 
 
+def test_e2e_two_installations_of_one_person_get_the_same_stage_decision(site):
+    import psycopg2
+
+    from app.admin.services import campaigns as campaigns_svc
+    assert site.upload("1.0.0", target_mode="percent", percent="50").status_code == 303
+    served = 0
+    for i in range(40):
+        first = site.config_update("0.9.0", client_uuid=str(uuid.uuid4()), email=f"agent-{i}@example.org")
+        second = site.config_update("0.9.0", client_uuid=str(uuid.uuid4()), email=f"Agent-{i}@Example.ORG")
+        assert (first is None) == (second is None), "une personne, deux installations : même palier"
+        served += 2 * (first is not None)
+    assert 0 < served < 80
+
+    [(campaign_id,)] = site.sql("SELECT id FROM campaigns WHERE plugin_id = %s", (site.plugin_id,))
+    conn = psycopg2.connect(site.db_url)
+    with conn.cursor() as cur:
+        assert campaigns_svc.campaign_reach(cur, campaign_id)["eligible"] == served
+    conn.close()
+
+
+def test_e2e_device_without_address_is_served_at_100_only(site):
+    device = str(uuid.uuid4())
+    assert site.upload("1.0.0", deploy_strategy="progressive").status_code == 303
+    assert site.config_update("0.9.0", client_uuid=device) is None, "premier palier : pas sans adresse"
+    site.sql("UPDATE campaigns SET created_at = now() - interval '400 days' WHERE plugin_id = %s",
+             (site.plugin_id,))
+    assert site.config_update("0.9.0", client_uuid=device)["target_version"] == "1.0.0"
+
+    assert site.upload("1.1.0").status_code == 303
+    assert site.config_update("0.9.0", client_uuid=device)["target_version"] == "1.1.0", "sans palier : servi"
+
+
 def _wizard(site, *, marker="a", **fields):
     data = {"device_type": _DEVICE_TYPE, "version": "3.0.0", "target_mode": "all", "name": _SLUG}
     data.update(fields)
@@ -1055,14 +1091,16 @@ def test_preview_of_an_experiment_pins_and_supersedes_nothing(fixt):
 def test_preview_first_stage_and_percent_target(fixt):
     campaigns, _, _ = _svc()
     from app.services import update_rules
-    uuids = [fixt.device("0.9.0") for _ in range(200)]
+    addresses = [f"agent-{i}@example.org" for i in range(200)]
+    for address in addresses:
+        fixt.device("0.9.0", email=address)
     staged = campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.0.0",
                                           target=("all",), first_stage_percent=5)
-    assert staged["eligible"] == sum(update_rules.rollout_admits(u, 5) for u in uuids)
+    assert staged["eligible"] == sum(update_rules.rollout_admits(a, 5) for a in addresses)
     assert "Premier palier : 5 %" in staged["summary"] or staged["eligible"] == 0
     share = campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.0.0",
                                          target=("percent", 30))
-    assert share["eligible"] == sum(update_rules.rollout_admits(u, 30) for u in uuids)
+    assert share["eligible"] == sum(update_rules.rollout_admits(a, 30) for a in addresses)
     assert share["rollout_percent"] == 30 and share["cohort"] is None
     assert "Palier fixe : 30 %" in share["summary"] or share["eligible"] == 0
     assert "élargi ensuite" not in share["summary"]

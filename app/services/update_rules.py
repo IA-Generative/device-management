@@ -14,6 +14,7 @@ import datetime
 import hashlib
 import time
 
+from .cohort_rules import normalize_address
 from .versions import update_sort_key
 
 # Raisons renvoyées par decide_update (stables : affichées et testées).
@@ -119,9 +120,17 @@ def campaign_rollout_percent(rollout_config, started_at) -> int:
     return current_rollout_percent(started_at, stages)
 
 
-def rollout_admits(client_uuid: str, percent: int) -> bool:
-    """Le poste est-il dans le palier `percent` ? Sans UUID, pas de tirage : admis."""
-    if percent >= 100 or not client_uuid:
+def rollout_admits(address: str, percent: int) -> bool:
+    """La personne est-elle dans le palier `percent` ?
+
+    Le tirage porte sur l'adresse : deux installations d'une même personne
+    reçoivent la même réponse. Sans adresse, pas de tirage : le poste n'est
+    servi qu'à 100 %.
+    """
+    if percent >= 100:
         return True
-    bucket = int(hashlib.md5(client_uuid.encode(), usedforsecurity=False).hexdigest()[:8], 16) % 100
+    address = normalize_address(address)
+    if not address:
+        return False
+    bucket = int(hashlib.md5(address.encode(), usedforsecurity=False).hexdigest()[:8], 16) % 100
     return bucket < percent

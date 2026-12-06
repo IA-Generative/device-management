@@ -1497,10 +1497,13 @@ def _build_update_directive(
     *,
     plugin_version: str,
     campaign: dict | None,
-    client_uuid: str = "",
+    address: str = "",
     device_name: str = "",
 ) -> dict | None:
-    """Build the update directive dict, or return None if no action needed."""
+    """Build the update directive dict, or return None if no action needed.
+
+    `address` : l'adresse du poste, sur laquelle le palier est tiré.
+    """
     if not campaign:
         return None
 
@@ -1518,7 +1521,7 @@ def _build_update_directive(
     # Check rollout percentage gating
     current_percent = _update_rules.campaign_rollout_percent(
         campaign.get("rollout_config"), campaign.get("campaign_created_at"))
-    if not _update_rules.rollout_admits(client_uuid, current_percent):
+    if not _update_rules.rollout_admits(address, current_percent):
         return None  # Not yet eligible for this rollout stage
 
     def _pinned_artifact_url(s3_path, version, variant=""):
@@ -3187,7 +3190,7 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                     update_directive = _build_update_directive(
                         plugin_version=plugin_version,
                         campaign=campaign,
-                        client_uuid=client_uuid,
+                        address=email,
                         device_name=device_name or "",
                     )
                     if update_directive is not None and campaign and client_uuid:
@@ -3251,7 +3254,7 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                         update_directive = _build_update_directive(
                             plugin_version=plugin_version,
                             campaign=campaign,
-                            client_uuid=client_uuid,
+                            address=email,
                             device_name=device_name or "",
                         )
                         if update_directive is not None and campaign and client_uuid:

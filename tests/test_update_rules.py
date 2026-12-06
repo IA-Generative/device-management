@@ -153,14 +153,38 @@ def test_decide_update_experiment_pins_whatever_the_order():
 
 # ── Paliers ──────────────────────────────────────────────────────────────────
 
-def test_rollout_admits_is_stable_and_proportional():
-    uuids = [f"00000000-0000-0000-0000-{i:012d}" for i in range(2000)]
-    assert all(rules.rollout_admits(u, 100) for u in uuids)
-    assert not any(rules.rollout_admits(u, 0) for u in uuids)
-    admitted = [u for u in uuids if rules.rollout_admits(u, 25)]
-    assert 0.18 < len(admitted) / len(uuids) < 0.32
-    assert admitted == [u for u in uuids if rules.rollout_admits(u, 25)], "tirage stable"
-    assert rules.rollout_admits("", 5) is True, "sans UUID, /config ne peut pas tirer : admis"
+def test_rollout_admits_draws_on_the_address():
+    addresses = [f"agent-{i}@example.org" for i in range(2000)]
+    assert all(rules.rollout_admits(a, 100) for a in addresses)
+    assert not any(rules.rollout_admits(a, 0) for a in addresses)
+    admitted = [a for a in addresses if rules.rollout_admits(a, 25)]
+    assert 0.18 < len(admitted) / len(addresses) < 0.32
+    assert admitted == [a for a in addresses if rules.rollout_admits(a, 25)], "tirage stable"
+
+
+def test_rollout_rank_of_a_known_address_does_not_move():
+    """Changer le calcul du rang désignerait d'autres personnes dans les campagnes en cours."""
+    assert rules.rollout_admits("alice@example.org", 70) is False
+    assert rules.rollout_admits("alice@example.org", 71) is True
+    assert rules.rollout_admits("bob@example.org", 45) is False
+    assert rules.rollout_admits("bob@example.org", 46) is True
+
+
+def test_rollout_draw_is_the_same_however_the_address_is_written():
+    assert rules.rollout_admits("  Alice@Example.ORG ", 70) is False
+    assert rules.rollout_admits("  Alice@Example.ORG ", 71) is True
+
+
+def test_widening_a_stage_keeps_those_already_admitted():
+    for i in range(200):
+        by_percent = [rules.rollout_admits(f"agent-{i}@example.org", percent) for percent in range(101)]
+        assert by_percent == sorted(by_percent), "admis à un palier, admis aux suivants"
+
+
+@pytest.mark.parametrize("address", ["", "   ", None])
+def test_device_without_address_is_admitted_at_100_only(address):
+    assert rules.rollout_admits(address, 99) is False
+    assert rules.rollout_admits(address, 100) is True
 
 
 def test_campaign_rollout_percent_follows_the_stages():
@@ -260,7 +284,7 @@ def _campaign(version: str, **over) -> dict:
 def test_ordinary_campaign_now_serves_a_release_candidate(mod, installed):
     d = mod._build_update_directive(plugin_version=installed,
                                     campaign=_campaign("0.24.0-rc.179"),
-                                    client_uuid="u1", device_name="mirai-thunderbird")
+                                    device_name="mirai-thunderbird")
     assert d is not None, "une campagne ordinaire sur une rc ne servait jamais personne"
     assert d["action"] == "update"
     assert d["target_version"] == "0.24.0-rc.179"
@@ -271,31 +295,39 @@ def test_ordinary_campaign_now_serves_a_release_candidate(mod, installed):
 def test_client_already_on_the_release_candidate_gets_nothing(mod):
     assert mod._build_update_directive(plugin_version="0.24.0-rc.179",
                                        campaign=_campaign("0.24.0-rc.179"),
-                                       client_uuid="u1", device_name="x") is None
+                                       device_name="x") is None
 
 
 def test_final_release_replaces_the_candidate_and_is_never_downgraded(mod):
     up = mod._build_update_directive(plugin_version="0.24.0-rc.179", campaign=_campaign("0.24.0"),
-                                     client_uuid="u1", device_name="x")
+                                     device_name="x")
     assert up is not None and up["target_version"] == "0.24.0"
     assert mod._build_update_directive(plugin_version="0.24.0", campaign=_campaign("0.24.0-rc.179"),
-                                       client_uuid="u1", device_name="x") is None
+                                       device_name="x") is None
 
 
-def test_rollout_stage_still_gates_the_directive(mod):
+def test_rollout_stage_gates_the_directive_on_the_address(mod):
     stages = {"stages": [{"percent": 5, "duration_hours": 24}, {"percent": 100, "duration_hours": 0}]}
     camp = _campaign("2.0.0", rollout_config=stages, campaign_created_at=datetime.now(UTC))
-    uuids = [f"dev-{i}" for i in range(400)]
-    served = [u for u in uuids
+    addresses = [f"agent-{i}@example.org" for i in range(400)]
+    served = [a for a in addresses
               if mod._build_update_directive(plugin_version="1.0.0", campaign=camp,
-                                             client_uuid=u, device_name="x")]
+                                             address=a, device_name="x")]
     assert 0 < len(served) < 60, "palier 5 % : une petite part du parc seulement"
-    assert served == [u for u in uuids if rules.rollout_admits(u, 5)]
+    assert served == [a for a in addresses if rules.rollout_admits(a, 5)]
+
+
+def test_device_without_address_gets_the_directive_of_a_campaign_without_stage_only(mod):
+    stages = {"stages": [{"percent": 5, "duration_hours": 24}, {"percent": 100, "duration_hours": 0}]}
+    staged = _campaign("2.0.0", rollout_config=stages, campaign_created_at=datetime.now(UTC))
+    assert mod._build_update_directive(plugin_version="1.0.0", campaign=staged, device_name="x") is None
+    assert mod._build_update_directive(plugin_version="1.0.0", campaign=_campaign("2.0.0"),
+                                       device_name="x") is not None
 
 
 def test_rollback_directive_unchanged(mod):
     camp = _campaign("1.6.0", rollback_s3_path="thunderbird/plugin-1.5.0.xpi",
                      rollback_version="1.5.0", rollback_checksum="sha256:" + "b" * 64)
     d = mod._build_update_directive(plugin_version="2.0.0", campaign=camp,
-                                    client_uuid="u1", device_name="x")
+                                    device_name="x")
     assert d["action"] == "rollback" and d["target_version"] == "1.5.0"
