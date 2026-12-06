@@ -5835,7 +5835,7 @@ def _latest_variant_release(cur, plugin_id: int, variant: str):
             JOIN plugin_version_artifacts pva ON pva.plugin_version_id = pv.id
             JOIN artifacts a ON a.id = pva.artifact_id
             WHERE pv.id = %s AND pv.plugin_id = %s AND pv.status = ANY(%s)
-              AND pva.platform_variant = %s
+              AND lower(pva.platform_variant) = lower(%s)
               AND a.s3_path IS NOT NULL AND a.s3_path <> ''
             LIMIT 1
         """, (gid, plugin_id, list(_PINNABLE_STATUSES), variant))
@@ -5845,7 +5845,7 @@ def _latest_variant_release(cur, plugin_id: int, variant: str):
             FROM plugin_versions pv
             JOIN plugin_version_artifacts pva ON pva.plugin_version_id = pv.id
             JOIN artifacts a ON a.id = pva.artifact_id
-            WHERE pv.plugin_id = %s AND pv.status = 'published' AND pva.platform_variant = %s
+            WHERE pv.plugin_id = %s AND pv.status = 'published' AND lower(pva.platform_variant) = lower(%s)
               AND a.s3_path IS NOT NULL AND a.s3_path <> ''
             ORDER BY pv.published_at DESC NULLS LAST
             LIMIT 1
