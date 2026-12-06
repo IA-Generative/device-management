@@ -480,6 +480,20 @@ def test_cohort_page_marks_a_uuid_member_as_ignored(base):
     assert "ignoré" in uuid_row and "ignoré" not in address_row
 
 
+def test_cohort_page_shows_an_ignored_member_older_than_the_members_it_lists(base):
+    assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
+    cohort_id = _cohort_id(base, "it-cohortes-saisie")
+    base.sql("""INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value, added_at)
+                VALUES (%s, 'client_uuid', %s, now() - interval '1 year')""", (cohort_id, _UUID))
+    base.sql("""INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value)
+                SELECT %s, 'email', 'membre' || n || '@example.org' FROM generate_series(1, 150) n""", (cohort_id,))
+
+    rows = re.findall(r"<tr>.*?</tr>", _page(base, f"/admin/cohorts/{cohort_id}"), flags=re.S)
+
+    [uuid_row] = [row for row in rows if _UUID in row]
+    assert "ignoré" in uuid_row
+
+
 def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
     form = _page(base, "/admin/cohorts").split('hx-post="/admin/cohorts"')[1].split("</form>")[0]
     assert 'name="type"' not in form

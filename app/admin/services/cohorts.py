@@ -37,7 +37,8 @@ def get_cohort_members(cur, cohort_id: int, limit: int = 100,
         SELECT identifier_type, identifier_value, added_at
         FROM cohort_members
         WHERE cohort_id = %s
-        ORDER BY added_at DESC
+        -- Les membres ignorés d'abord : la fenêtre ne doit pas cacher ceux qu'il reste à corriger.
+        ORDER BY (identifier_type = 'client_uuid') DESC, added_at DESC
         LIMIT %s OFFSET %s
     """, (cohort_id, limit, offset))
     cols = [d[0] for d in cur.description]
