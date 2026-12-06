@@ -14,6 +14,7 @@ Marqué `integration`. Même montage que tests/test_deploy_guidance_pg.py.
 from __future__ import annotations
 
 import io
+import json
 import os
 import time
 import urllib.parse
@@ -180,6 +181,48 @@ def test_un_envoi_sans_action_connue_est_refuse(site, action):
     assert "action" in res.json()["detail"]
     assert site.sql("SELECT count(*) FROM plugin_versions WHERE plugin_id = %s", (site.plugin_id,)) == [(0,)]
     assert site.sql("SELECT count(*) FROM campaigns WHERE plugin_id = %s", (site.plugin_id,)) == [(0,)]
+
+
+_CLE = ("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwavhrodOcZjHJMjXs+0AB9SQfQjScQE8U5co4tZMBRWuYU3+a4dDtK2LY"
+        "RgYIOQjfCy3rJNazhgRS4ur0Se+LvtwlEZO69vrY+68BnFrb3Y6erac8HafIRcafA9Frlg3U2wz0wp4D2HKMxSzLuY6R6crc2HnH1Unm"
+        "A/kej7DbVlcNheRPI0VxsxsUlu0GcZT166Db5ia2vouyRj0SlF2JeFPSk/Zq9wNhCVLbvHVvOv0i++2Z+kx93WSq41BStStbJp0NP91HY"
+        "Gkpv+NFSMbsAZUjIR+v03CMo1VzjtMqyhUrEklZ1Qu7bQJOyufG9ruUqfZ77s1M11gvCgnKH6AQwIDAQAB")
+
+
+def _paquet_avec_ids() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({
+            "name": "it", "manifest_version": 3, "key": _CLE,
+            "browser_specific_settings": {"gecko": {"id": "assistant@exemple.test"}}}))
+    return buf.getvalue()
+
+
+def test_les_identifiants_viennent_du_paquet(site, monkeypatch):
+    """Sans eux, /updates nommait l'extension par le slug : aucun navigateur ne s'y reconnaissait."""
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://dm.exemple.test")
+    for fichier, variante in (("it.crx", "chromium-it"), ("it.xpi", "gecko-it")):
+        res = site.http.post(f"/admin/catalog/{site.plugin_id}/versions/upload",
+                             data={"version": "1.2.6", "action": "publish_only", "platform_variant": variante},
+                             files={"binary": (fichier, _paquet_avec_ids(), "application/octet-stream")},
+                             headers=_HDR, follow_redirects=False)
+        assert res.status_code == 303, res.text
+    assert site.sql("SELECT extension_id, gecko_id FROM plugins WHERE id = %s", (site.plugin_id,)) == [
+        ("cjaokgcdmdeakhkplbifninjcdklhokf", "assistant@exemple.test")]
+    site.rendre_generale("1.2.6")
+    assert "appid='cjaokgcdmdeakhkplbifninjcdklhokf'" in site.http.get(f"/updates/{_SLUG}/it.xml").text
+    assert "assistant@exemple.test" in site.http.get(f"/updates/{_SLUG}/it.json").json()["addons"]
+
+
+def test_un_identifiant_saisi_n_est_pas_remplace(site):
+    site.sql("UPDATE plugins SET extension_id = 'saisi', gecko_id = 'saisi@exemple.test' WHERE id = %s",
+             (site.plugin_id,))
+    site.http.post(f"/admin/catalog/{site.plugin_id}/versions/upload",
+                   data={"version": "1.2.6", "action": "publish_only", "platform_variant": "gecko-it"},
+                   files={"binary": ("it.xpi", _paquet_avec_ids(), "application/octet-stream")},
+                   headers=_HDR, follow_redirects=False)
+    assert site.sql("SELECT extension_id, gecko_id FROM plugins WHERE id = %s", (site.plugin_id,)) == [
+        ("saisi", "saisi@exemple.test")]
 
 
 def test_la_cible_ne_depend_pas_de_la_casse(site, monkeypatch):
