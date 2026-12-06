@@ -1102,8 +1102,13 @@ def test_preview_first_stage_and_percent_target(fixt):
                                          target=("percent", 30))
     assert share["eligible"] == sum(update_rules.rollout_admits(a, 30) for a in addresses)
     assert share["rollout_percent"] == 30 and share["cohort"] is None
-    assert "Palier fixe : 30 %" in share["summary"] or share["eligible"] == 0
+    assert "Palier fixe : 30 %" in share["summary"]
     assert "élargi ensuite" not in share["summary"]
+    # À 100 %, la campagne est créée sans palier : l'aperçu n'en annonce pas.
+    whole = campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.0.0",
+                                         target=("percent", 100))
+    assert whole["eligible"] == len(addresses)
+    assert "palier" not in whole["summary"].lower()
 
 
 # ── Rattachement au plugin des campagnes créées par « Nouvelle campagne » ────

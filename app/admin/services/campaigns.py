@@ -455,10 +455,11 @@ def preview_deployment(cur, *, plugin_id: int, version: str, target: tuple,
     if reach["eligible"]:
         summary = (f"Proposée aujourd'hui à {reach['eligible']} poste(s) sur "
                    f"{reach['installed']} installation(s) active(s).")
-        if target[0] == "percent":
-            summary += f" Palier fixe : {first_stage_percent} %."
-        elif first_stage_percent < 100:
-            summary += f" Premier palier : {first_stage_percent} %, élargi ensuite."
+        if first_stage_percent < 100:
+            if target[0] == "percent":
+                summary += f" Palier fixe : {first_stage_percent} %."
+            else:
+                summary += f" Premier palier : {first_stage_percent} %, élargi ensuite."
     else:
         summary = "Proposée à aucun poste. " + (reach["zero_reason"] or "")
     reach["summary"] = summary.strip()
