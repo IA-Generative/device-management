@@ -1,0 +1,182 @@
+"""Intégration (vrai Postgres) — une extension de navigateur livrée en deux fichiers.
+
+IAssistant-Direct se livre sous un même numéro en un .crx (Chrome, Edge) et un .xpi
+(Firefox). Chacun est rangé sous sa variante « <moteur>-<cible> » : le second envoi
+ne remplace pas le premier, /updates/{slug}/{cible}.xml et .json servent chacun le
+sien pour la version générale, la page du catalogue propose les deux, et la fiche
+dit ce qui manque.
+
+Un envoi sans champ « action » est refusé : il créait une campagne vers tous les postes.
+
+Marqué `integration`. Même montage que tests/test_deploy_guidance_pg.py.
+"""
+# ruff: noqa: F811 — les fixtures importées sont redéclarées en paramètres de test
+from __future__ import annotations
+
+import io
+import os
+import time
+import urllib.parse
+import zipfile
+
+import pytest
+
+from tests.test_deploy_guidance_pg import _TOKEN, _db_url, mod  # noqa: F401 — fixtures pytest
+
+pytestmark = pytest.mark.integration
+
+_SLUG = "it-navigateur"
+_DEVICE_TYPE = "chrome"
+_HDR = {"x-admin-token": _TOKEN}
+
+
+def _paquet(marker: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("manifest.json", '{"name": "it", "manifest_version": 3}')
+        zf.writestr("marker.txt", marker)
+    return buf.getvalue()
+
+
+class _Site:
+    def __init__(self, mod, db_url):
+        from fastapi.testclient import TestClient
+        self.db_url = db_url
+        self.http = TestClient(mod.app, client=("127.0.0.1", 50133))
+        self.plugin_id = self.sql("""
+            INSERT INTO plugins (slug, name, device_type, status)
+            VALUES (%s, 'IT navigateur', %s, 'active') RETURNING id
+        """, (_SLUG, _DEVICE_TYPE))[0][0]
+
+    def sql(self, query, params=()):
+        import psycopg2
+        conn = psycopg2.connect(self.db_url)
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute(query, params)
+                return cur.fetchall() if cur.description else None
+        finally:
+            conn.close()
+
+    def envoyer(self, version, fichier, **champs):
+        data = {"version": version, "action": "publish_only", "environment": "it"}
+        data.update(champs)
+        return self.http.post(f"/admin/catalog/{self.plugin_id}/versions/upload", data=data,
+                              files={"binary": (fichier, _paquet(fichier), "application/octet-stream")},
+                              headers=_HDR, follow_redirects=False)
+
+    def rendre_generale(self, version):
+        self.sql("""UPDATE plugins SET general_version_id =
+                      (SELECT id FROM plugin_versions WHERE plugin_id = %s AND version = %s)
+                    WHERE id = %s""", (self.plugin_id, version, self.plugin_id))
+
+    def purger(self):
+        self.sql("UPDATE plugins SET general_version_id = NULL WHERE slug = %s", (_SLUG,))
+        self.sql("DELETE FROM campaigns WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = %s)", (_SLUG,))
+        self.sql("DELETE FROM plugin_versions WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = %s)",
+                 (_SLUG,))
+        self.sql("DELETE FROM artifacts WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = %s)", (_SLUG,))
+        self.sql("DELETE FROM plugins WHERE slug = %s", (_SLUG,))
+
+
+@pytest.fixture
+def site(mod, _db_url):
+    s = _Site(mod, _db_url)
+    try:
+        yield s
+    finally:
+        s.purger()
+
+
+@pytest.fixture
+def admin(site):
+    from app.admin.auth import _sign_session
+    site.http.cookies.set("dm_admin_session", _sign_session({
+        "sub": "it-admin", "email": "admin@exemple.test", "name": "IT", "exp": int(time.time()) + 3600}))
+    return site
+
+
+def test_le_crx_et_le_xpi_coexistent_sous_le_meme_numero(site, monkeypatch):
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://dm.exemple.test")
+    assert site.envoyer("1.2.6", "it-1.2.6.crx", platform_variant="chromium-it").status_code == 303
+    assert site.envoyer("1.2.6", "it-1.2.6.xpi", platform_variant="gecko-it").status_code == 303
+    rows = site.sql("""
+        SELECT pva.platform_variant, a.s3_path FROM plugin_version_artifacts pva
+        JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
+        JOIN artifacts a ON a.id = pva.artifact_id
+        WHERE pv.plugin_id = %s ORDER BY 1""", (site.plugin_id,))
+    assert [(v, os.path.basename(p)) for v, p in rows] == [
+        ("chromium-it", f"{_SLUG}-1.2.6-chromium-it.crx"),
+        ("gecko-it", f"{_SLUG}-1.2.6-gecko-it.xpi")]
+
+    site.rendre_generale("1.2.6")
+    xml = site.http.get(f"/updates/{_SLUG}/it.xml")
+    assert xml.status_code == 200
+    assert f"/catalog/{_SLUG}/download/{_SLUG}-1.2.6-chromium-it.crx" in xml.text
+    manifeste = site.http.get(f"/updates/{_SLUG}/it.json")
+    assert manifeste.status_code == 200
+    update = manifeste.json()["addons"][_SLUG]["updates"][0]
+    assert update["update_link"].endswith(f"/catalog/{_SLUG}/download/{_SLUG}-1.2.6-gecko-it.xpi")
+    assert update["update_link"].startswith("https://dm.exemple.test/")
+    assert site.http.get(urllib.parse.urlparse(update["update_link"]).path).status_code == 200
+
+
+def test_la_page_du_catalogue_propose_les_deux_fichiers(site):
+    site.envoyer("1.2.6", "it-1.2.6.crx", platform_variant="chromium-it")
+    site.envoyer("1.2.6", "it-1.2.6.xpi", platform_variant="gecko-it")
+    site.rendre_generale("1.2.6")
+    page = site.http.get(f"/catalog/{_SLUG}")
+    assert page.status_code == 200
+    assert f'href="/catalog/{_SLUG}/download/{_SLUG}-1.2.6-chromium-it.crx"' in page.text
+    assert "pour Chrome et Edge (.crx)" in page.text
+    assert f'href="/catalog/{_SLUG}/download/{_SLUG}-1.2.6-gecko-it.xpi"' in page.text
+    assert "pour Firefox (.xpi)" in page.text
+    crx = site.http.get(f"/catalog/{_SLUG}/download/{_SLUG}-1.2.6-chromium-it.crx")
+    assert crx.status_code == 200
+
+
+def test_la_page_nomme_la_cible_quand_il_y_en_a_plusieurs(site):
+    for cible in ("int", "prod"):
+        site.envoyer("1.2.6", "it-1.2.6.crx", platform_variant=f"chromium-{cible}")
+    site.rendre_generale("1.2.6")
+    page = site.http.get(f"/catalog/{_SLUG}")
+    assert "pour Chrome et Edge, cible int (.crx)" in page.text
+    assert "pour Chrome et Edge, cible prod (.crx)" in page.text
+
+
+def test_la_fiche_liste_les_variantes_et_ce_qui_manque(admin):
+    admin.envoyer("1.2.6", "it-1.2.6.crx", platform_variant="chromium-it")
+    admin.rendre_generale("1.2.6")
+    page = admin.http.get(f"/admin/catalog/{admin.plugin_id}")
+    assert page.status_code == 200
+    assert "Chrome et Edge, cible it" in page.text
+    assert "manque : Firefox, cible it" in page.text
+    # Le formulaire d'envoi propose la variante, cible déjà employée préremplie.
+    assert 'id="nv-engine"' in page.text
+    assert 'name="platform_variant" id="nv-variant"' in page.text
+    assert 'value="it" placeholder="int"' in page.text
+
+    admin.envoyer("1.2.6", "it-1.2.6.xpi", platform_variant="gecko-it")
+    page = admin.http.get(f"/admin/catalog/{admin.plugin_id}")
+    assert "manque :" not in page.text
+
+
+def test_la_variante_ne_s_affiche_pas_pour_un_autre_type(admin):
+    admin.sql("UPDATE plugins SET device_type = 'it-autre' WHERE id = %s", (admin.plugin_id,))
+    page = admin.http.get(f"/admin/catalog/{admin.plugin_id}")
+    assert page.status_code == 200
+    assert 'id="nv-engine"' not in page.text
+
+
+@pytest.mark.parametrize("action", [None, "", "deploiement"])
+def test_un_envoi_sans_action_connue_est_refuse(site, action):
+    champs = {} if action is None else {"action": action}
+    data = {"version": "1.2.7", "environment": "it", **champs}
+    res = site.http.post(f"/admin/catalog/{site.plugin_id}/versions/upload", data=data,
+                         files={"binary": ("it.crx", _paquet("x"), "application/octet-stream")},
+                         headers=_HDR, follow_redirects=False)
+    assert res.status_code == 400
+    assert "action" in res.json()["detail"]
+    assert site.sql("SELECT count(*) FROM plugin_versions WHERE plugin_id = %s", (site.plugin_id,)) == [(0,)]
+    assert site.sql("SELECT count(*) FROM campaigns WHERE plugin_id = %s", (site.plugin_id,)) == [(0,)]
