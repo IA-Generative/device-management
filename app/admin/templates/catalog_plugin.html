@@ -1121,7 +1121,7 @@ document.getElementById('nv-file-input').addEventListener('change', function() {
 function nvSetVariant() {
   const field = document.getElementById('nv-variant');
   if (!field) return;
-  const target = document.getElementById('nv-target').value.trim();
+  const target = document.getElementById('nv-target').value.trim().toLowerCase();
   field.value = target ? document.getElementById('nv-engine').value + '-' + target : '';
   if (target) document.getElementById('nv-target-error').style.display = 'none';
 }

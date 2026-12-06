@@ -223,3 +223,18 @@ def test_un_identifiant_saisi_n_est_pas_remplace(site):
                    headers=_HDR, follow_redirects=False)
     assert site.sql("SELECT extension_id, gecko_id FROM plugins WHERE id = %s", (site.plugin_id,)) == [
         ("saisi", "saisi@exemple.test")]
+
+
+def test_la_cible_ne_depend_pas_de_la_casse(site, monkeypatch):
+    """Une cible saisie « INT » était rangée telle quelle : /updates/<slug>/int.* répondait 404."""
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://dm.exemple.test")
+    assert site.envoyer("1.2.6", "it-1.2.6.crx", platform_variant="chromium-INT").status_code == 303
+    assert site.sql("""SELECT pva.platform_variant FROM plugin_version_artifacts pva
+                       JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
+                       WHERE pv.plugin_id = %s""", (site.plugin_id,)) == [("chromium-int",)]
+    # Variante déjà rangée en majuscules avant ce correctif : servie quand même.
+    site.sql("UPDATE plugin_version_artifacts SET platform_variant = 'chromium-INT' "
+             "WHERE platform_variant = 'chromium-int'")
+    site.rendre_generale("1.2.6")
+    for cible in ("int", "INT"):
+        assert site.http.get(f"/updates/{_SLUG}/{cible}.xml").status_code == 200
