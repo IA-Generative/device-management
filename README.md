@@ -241,8 +241,9 @@ régulièrement** le serveur, qui lui répond *s'il doit se mettre à jour ou no
 il crée une **campagne** de déploiement. Pour chaque poste qui interroge le serveur, celui-ci
 vérifie, dans l'ordre :
 
-- **À qui s'adresse la campagne ?** (les *cohortes*) : tout le monde, un groupe Keycloak, une
-  liste de postes, un motif d'e-mail, ou **un pourcentage** des postes.
+- **À qui s'adresse la campagne ?** (les *cohortes*) : tout le monde, une liste d'adresses, un
+  motif d'e-mail, **un pourcentage** des postes, ou un groupe Keycloak (pas encore évalué :
+  aucun poste n'est servi).
 - **Le logiciel hôte est-il compatible ?** (versions min/max de LibreOffice, Thunderbird…).
 - **Où en est le déploiement progressif ?** En mode *canary*, la campagne monte par paliers
   (ex. 5 % → 25 % → 100 % au fil des heures). Chaque poste est rangé de façon **stable** dans

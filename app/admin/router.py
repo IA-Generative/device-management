@@ -896,13 +896,17 @@ async def cohorts_create(request: Request, name: str = Form(...),
     # créés ici, ils n'admettaient personne.
     if type != "manual":
         raise HTTPException(400, "Cet écran ne crée que des cohortes manuelles.")
+    try:
+        parsed_members = cohorts_svc.parse_member_lines(members)
+    except cohorts_svc.MemberError as e:
+        raise HTTPException(400, str(e)) from e
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             cohort_id = cohorts_svc.create_cohort(
                 cur, name=name, description=description, type=type,
             )
-            cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
+            cohorts_svc.add_members(cur, cohort_id, parsed_members)
 
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.create",
@@ -928,7 +932,8 @@ async def cohort_detail(request: Request, cohort_id: int):
             cohort = cohorts_svc.get_cohort(cur, cohort_id)
             if not cohort:
                 raise HTTPException(404, "Cohorte non trouvee")
-            members = cohorts_svc.get_cohort_members(cur, cohort_id)
+            members = (cohorts_svc.get_ignored_members(cur, cohort_id)
+                       + cohorts_svc.get_cohort_members(cur, cohort_id))
         return templates.TemplateResponse(request, "cohort_edit.html", {
             "request": request, "cohort": cohort, "members": members,
         })
@@ -940,10 +945,14 @@ async def cohort_detail(request: Request, cohort_id: int):
 @require_admin
 async def cohort_add_members(request: Request, cohort_id: int,
                              members: str = Form("")):
+    try:
+        parsed_members = cohorts_svc.parse_member_lines(members)
+    except cohorts_svc.MemberError as e:
+        raise HTTPException(400, str(e)) from e
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            count = cohorts_svc.add_members(cur, cohort_id, cohorts_svc.parse_member_lines(members))
+            count = cohorts_svc.add_members(cur, cohort_id, parsed_members)
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.add_members",
                       resource_type="cohort", resource_id=str(cohort_id),

@@ -323,7 +323,7 @@ def test_reach_zero_when_the_cohort_holds_no_device_of_this_plugin(fixt):
     assert "IT 132 ailleurs" in reach["zero_reason"]
 
 
-def test_reach_manual_cohort_matches_email_or_uuid(fixt):
+def test_reach_manual_cohort_matches_addresses_only(fixt):
     campaigns, cohorts, _ = _svc()
     _, aid = fixt.version("1.0.0")
     fixt.device("0.9.0", email="alice@example.org")
@@ -332,7 +332,7 @@ def test_reach_manual_cohort_matches_email_or_uuid(fixt):
     cohort = cohorts.create_cohort(fixt.cur, name="IT 132 manuel", description="", type="manual")
     cohorts.add_members(fixt.cur, cohort, [("email", "alice@example.org"), ("client_uuid", by_uuid)])
     reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(aid, target_cohort_id=cohort))
-    assert (reach["eligible"], reach["reasons"]) == (2, {"outside_cohort": 1})
+    assert (reach["eligible"], reach["reasons"]) == (1, {"outside_cohort": 2})
 
 
 def test_reach_flags_a_percentage_cohort_without_percentage(fixt):
