@@ -31,7 +31,8 @@
     </div>
     <div class="dm-form-row" data-for-type="email_pattern" hidden>
       <label class="dm-label" for="pattern">Motif d'adresse</label>
-      <input class="dm-input" id="pattern" name="pattern" maxlength="255" placeholder="ex: .*@interieur\.gouv\.fr">
+      <input class="dm-input" id="pattern" name="pattern" maxlength="255" placeholder="ex: .*@interieur\.gouv\.fr"
+             disabled>
       <p class="dm-help" style="font-size: 0.85rem; color: #666; margin-top: 0.35rem;">
         Expression régulière qui doit couvrir l'adresse entière, sans tenir compte de la casse.
       </p>
@@ -45,12 +46,21 @@
 <!-- Cohort list -->
 {% include "_cohort_list.html" %}
 <script>
+function syncCohortType(select) {
+  select.form.querySelectorAll('[data-for-type]').forEach(function (row) {
+    var shown = row.getAttribute('data-for-type') === select.value;
+    row.hidden = !shown;
+    // Désactivé, un champ masqué n'est pas envoyé : le serveur refuserait une saisie que l'admin ne voit plus.
+    row.querySelectorAll('input, textarea').forEach(function (field) { field.disabled = !shown; });
+  });
+}
 document.addEventListener('change', function (e) {
   var select = e.target.closest('[data-cohort-type]');
-  if (!select) return;
-  select.form.querySelectorAll('[data-for-type]').forEach(function (row) {
-    row.hidden = row.getAttribute('data-for-type') !== select.value;
-  });
+  if (select) syncCohortType(select);
+});
+// Un retour arrière peut restaurer un autre type que celui que le balisage affiche.
+window.addEventListener('pageshow', function () {
+  document.querySelectorAll('[data-cohort-type]').forEach(syncCohortType);
 });
 </script>
 {% endblock %}
