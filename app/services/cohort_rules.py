@@ -2,8 +2,11 @@
 
 `/config` (app.main._resolve_device_cohorts) et l'administration (postes
 éligibles d'une campagne, aperçu d'un déploiement :
-app.admin.services.campaigns) décident avec les mêmes fonctions, pour que le
-compte affiché à l'admin ne dérive pas de ce que `/config` sert.
+app.admin.services.campaigns ; écran Cohortes ; fiche d'un poste) décident
+avec les mêmes fonctions, pour que ce qu'affiche l'admin ne dérive pas de ce
+que `/config` sert.
+
+Un motif d'adresse couvre l'adresse entière, sans tenir compte de la casse.
 
 Une cohorte désigne des personnes, connues par leur adresse : un poste sans
 adresse n'appartient à aucune. Le pourcentage n'est plus une cohorte mais un
@@ -21,6 +24,18 @@ from collections.abc import Callable
 # Type retiré : une cohorte « pourcentage » restée en base (un flag, une
 # communication ou une expérimentation la vise encore) n'admet plus personne.
 RETIRED_TYPE = "percentage"
+
+# Une adresse membre tient en 255 caractères (cohort_members.identifier_value).
+PATTERN_MAX_LENGTH = 255
+
+# Les motifs (stables, journalisés) pour lesquels une config n'est pas lisible,
+# tels que l'écran Cohortes les affiche.
+_INCOMPLETE_LABELS = {
+    "pattern is missing": "motif manquant",
+    "pattern does not compile": "motif invalide",
+    "group_name is missing": "groupe manquant",
+    "config is not a JSON object": "configuration illisible",
+}
 
 
 def normalize_address(address) -> str:
@@ -62,20 +77,12 @@ def membership(ctype: str, config) -> tuple[Callable[..., bool], str | None]:
         return _nobody, "config is not a JSON object"
 
     if ctype == "email_pattern":
-        raw_pattern = config.get("pattern")
-        pattern = "" if raw_pattern is None else str(raw_pattern)
-        if not pattern:
-            return _nobody, "pattern is missing"
-        try:
-            compiled = re.compile(pattern, re.IGNORECASE)
-        except Exception:
-            # Pas seulement re.error : un compteur de répétition énorme lève
-            # OverflowError, une imbrication profonde RecursionError.
-            return _nobody, "pattern does not compile"
+        matcher, reason = compile_pattern(config.get("pattern"))
+        if reason:
+            return _nobody, reason
 
         def matches_pattern(*, address, client_uuid, manual_member) -> bool:
-            address = str(address or "").strip()
-            return bool(address) and compiled.match(address) is not None
+            return matcher(address)
         return matches_pattern, None
 
     if ctype == "keycloak_group":
@@ -86,6 +93,50 @@ def membership(ctype: str, config) -> tuple[Callable[..., bool], str | None]:
         return _nobody, None
 
     return _nobody, None
+
+
+def compile_pattern(pattern) -> tuple[Callable[[str], bool] | None, str | None]:
+    """(matcher, motif) pour un motif d'adresse.
+
+    `matcher(adresse)` dit si le motif couvre l'adresse entière, sans espaces
+    autour et sans tenir compte de la casse ; une adresse vide n'est couverte
+    par rien. `motif` est None, ou la raison stable pour laquelle le motif est
+    inutilisable (matcher est alors None). Un motif qui n'est pas du texte est
+    lu comme son écriture.
+    """
+    pattern = "" if pattern is None else str(pattern)
+    if not pattern:
+        return None, "pattern is missing"
+    try:
+        compiled = re.compile(pattern, re.IGNORECASE)
+    except Exception:
+        # Pas seulement re.error : un compteur de répétition énorme lève
+        # OverflowError, une imbrication profonde RecursionError.
+        return None, "pattern does not compile"
+
+    def matcher(address) -> bool:
+        address = str(address or "").strip()
+        return bool(address) and compiled.fullmatch(address) is not None
+    return matcher, None
+
+
+def pattern_refusal(pattern) -> str | None:
+    """Pourquoi un formulaire refuse ce motif d'adresse, en français ; None s'il convient."""
+    pattern = "" if pattern is None else str(pattern).strip()
+    if not pattern:
+        return "Motif d'adresse : saisissez une expression."
+    if len(pattern) > PATTERN_MAX_LENGTH:
+        return f"Motif d'adresse : {PATTERN_MAX_LENGTH} caractères au plus."
+    _, reason = compile_pattern(pattern)
+    if reason:
+        return "Motif d'adresse : l'expression ne compile pas."
+    return None
+
+
+def incomplete_reason(ctype: str, config) -> str | None:
+    """Pourquoi une cohorte n'admet personne faute de config lisible, tel que l'écran l'affiche."""
+    _, reason = membership(ctype, config)
+    return _INCOMPLETE_LABELS.get(reason) if reason else None
 
 
 def manual_cohorts_admitting(cur, cohort_ids: list[int], address: str) -> set[int]:
