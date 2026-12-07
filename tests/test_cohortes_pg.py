@@ -977,15 +977,31 @@ def test_migration_moves_campaigns_of_percentage_cohorts_to_a_fixed_stage(fixt, 
         assert cur.fetchall() == [("migration", "cohort", {
             "moved": moved, "deleted": deleted, "kept": 3, "experiments": 1})]
 
-        # Rejouée, elle ne touche plus à rien : ni ce qui reste, ni ce qui a été écrit depuis.
-        late = _cohort(cur, "it-cohortes-pourcentage-tardive", "percentage", {"percentage": 10})
-        expected[fixt.campaign(artifact_id, target_cohort_id=late, status="draft")] = (late, None)
+        # Rejouée sur une base inchangée, elle ne touche à rien et n'écrit rien au journal d'audit.
         retirement.upgrade()
 
         assert _campaign_targets(cur, expected) == expected
-        assert _percentage_cohorts(cur) == {flagged, announced, trial, late}
+        assert _percentage_cohorts(cur) == {flagged, announced, trial}
         assert _migration_log(caplog)[1:] == [
             "cohorts: percentage cohorts were already retired on this base, nothing changed"]
+
+        # Une campagne qu'un pod de la version précédente a écrite depuis (montée de version,
+        # retour arrière) passe en palier fixe au passage suivant.
+        late = _cohort(cur, "it-cohortes-pourcentage-tardive", "percentage", {"percentage": 10})
+        expected[fixt.campaign(artifact_id, target_cohort_id=late, status="active")] = (
+            None, update_rules.fixed_stage_config(10))
+        retirement.upgrade()
+
+        assert _campaign_targets(cur, expected) == expected
+        assert _percentage_cohorts(cur) == {flagged, announced, trial}
+        assert _migration_log(caplog)[2:] == [
+            "cohorts: 1 campaign(s) moved from a percentage cohort to a fixed stage, "
+            "1 percentage cohort(s) deleted, 3 kept as retired, 1 experiment(s) left on a retired cohort"]
+        cur.execute("SELECT payload FROM admin_audit_log "
+                    "WHERE action = 'cohort.percentage_retired' ORDER BY id")
+        assert [row[0] for row in cur.fetchall()] == [
+            {"moved": moved, "deleted": deleted, "kept": 3, "experiments": 1},
+            {"moved": 1, "deleted": 1, "kept": 3, "experiments": 1}]
 
     retirement.downgrade()
     assert _campaign_targets(cur, expected) == expected

@@ -171,14 +171,24 @@ type restée en base n'admet personne, sans WARNING dans les journaux. L'écran 
 « retirée », et les dérogations de flag et les communications qui la visent ne s'appliquent plus. Toute
 campagne qui la vise est refusée (400), ordinaire ou d'expérimentation.
 
-La migration 017 (ou `db/schema.sql`, rejoué à chaque démarrage hors chart) a retiré, une seule fois, le
+La migration 017 (ou `db/schema.sql`, rejoué à chaque démarrage hors chart) a retiré le
 type `percentage` : chaque campagne ordinaire qui visait une cohorte de ce type perd la cohorte et reçoit
 un palier fixe au même pourcentage (ses paliers horaires sont abandonnés ; à 100 %, elle n'a plus de
 palier). Une cohorte `percentage` que plus rien ne vise est supprimée ; celle qu'une expérimentation, une
 dérogation de flag ou une communication vise encore reste, affichée « retirée ». Le journal d'audit en
 garde la ligne `cohort.percentage_retired`, avec les comptes des campagnes déplacées, des cohortes
-supprimées, des cohortes gardées et des expérimentations restées sur une cohorte retirée ; cette ligne
-empêche de rejouer la migration.
+supprimées, des cohortes gardées et des expérimentations restées sur une cohorte retirée.
+
+Rejouée, la migration ne change rien sur une base inchangée ; chaque passage qui convertit quelque chose
+ajoute une ligne au journal d'audit. Dans la version précédente, la cible « n % » crée encore une cohorte
+en pourcentage : une campagne créée ainsi pendant la montée de version, ou après un retour arrière, ne sert
+personne dans cette version, et sa page le signale (« La cohorte en pourcentage visée est retirée »). Hors
+chart, le démarrage suivant de cette version la convertit. Avec le chart, la base est déjà en 017 et le Job
+de migration ne la rejoue pas : la rejouer à la main, avec les mêmes accès à la base que ce Job.
+
+```bash
+alembic stamp 016 && alembic upgrade head
+```
 
 Depuis cette version, le palier d'une campagne se tire sur l'adresse de la personne, et non plus sur
 l'identifiant de l'installation. Sur une campagne en cours au moment de la montée de version, les postes

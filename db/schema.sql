@@ -880,7 +880,8 @@ RETURNING (payload->>'replaced')::int, (payload->>'left')::int;
 -- ce pourcentage, écrit aussi comme un palier de cent ans pour la version précédente.
 -- La cohorte que plus rien ne vise est supprimée ; les autres restent, et n'admettent
 -- plus personne (alembic 017).
--- Une seule fois par base : la ligne laissée au journal d'audit empêche de le refaire.
+-- Rejoué, il ne convertit que ce qu'un pod de la version précédente a écrit depuis ; il
+-- n'écrit au journal d'audit qu'au premier passage et quand il change quelque chose.
 WITH todo AS (
   SELECT c.id AS campaign_id,
          LEAST(GREATEST(
@@ -902,7 +903,6 @@ WITH todo AS (
            END AS config) cfg
    WHERE co.type = 'percentage'
      AND COALESCE(c.is_experiment, false) = false
-     AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
 ), moved AS (
   UPDATE campaigns c
      SET target_cohort_id = NULL,
@@ -917,7 +917,6 @@ WITH todo AS (
 ), deleted AS (
   DELETE FROM cohorts co
    WHERE co.type = 'percentage'
-     AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
      AND NOT EXISTS (SELECT 1 FROM campaigns c
                       WHERE c.target_cohort_id = co.id
                         AND c.id NOT IN (SELECT campaign_id FROM todo))
@@ -936,5 +935,6 @@ SELECT 'migration', 'alembic-017', 'cohort.percentage_retired', 'cohort',
                            JOIN cohorts co ON co.id = c.target_cohort_id
                           WHERE co.type = 'percentage' AND COALESCE(c.is_experiment, false) = true))
  WHERE NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
+    OR EXISTS (SELECT 1 FROM moved) OR EXISTS (SELECT 1 FROM deleted)
 RETURNING (payload->>'moved')::int, (payload->>'deleted')::int,
           (payload->>'kept')::int, (payload->>'experiments')::int;

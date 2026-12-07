@@ -29,11 +29,14 @@ précédente lit comme le même pourcentage. Ses pods lisent les campagnes migr�
 pendant la montée de version, et après un retour arrière : sans ce palier, une
 campagne à 10 % partirait chez eux à tout le parc.
 
-Le passage se fait une seule fois par base. Il laisse une ligne au journal
-d'audit (`cohort.percentage_retired`, avec les quatre comptes), et cette ligne
-l'empêche de se refaire : db/schema.sql porte le même ordre et le rejoue à
-chaque démarrage hors chart. Sur une base vide, la migration 001 joue
-db/schema.sql : la ligne y est déjà écrite et cette migration ne change rien.
+Rejouée sur une base inchangée, elle ne change rien. Elle convertit ce qu'un pod
+de la version précédente a écrit depuis, pendant la montée de version ou après
+un retour arrière : sans cela, une telle campagne ne servirait personne.
+db/schema.sql porte le même ordre et le rejoue à chaque démarrage hors chart.
+Le premier passage laisse une ligne au journal d'audit
+(`cohort.percentage_retired`, avec les quatre comptes), puis chaque passage qui
+change quelque chose. Sur une base vide, la migration 001 joue db/schema.sql :
+la ligne y est déjà écrite et cette migration ne change rien.
 
 Aucun changement de schéma : la contrainte sur `cohorts.type` garde `percentage`,
 pour les cohortes restées. Idempotente, rejouable sur une base qui a déjà reçu
@@ -78,7 +81,6 @@ _RETIRE = """
                END AS config) cfg
        WHERE co.type = 'percentage'
          AND COALESCE(c.is_experiment, false) = false
-         AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
     ), moved AS (
       UPDATE campaigns c
          SET target_cohort_id = NULL,
@@ -93,7 +95,6 @@ _RETIRE = """
     ), deleted AS (
       DELETE FROM cohorts co
        WHERE co.type = 'percentage'
-         AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
          AND NOT EXISTS (SELECT 1 FROM campaigns c
                           WHERE c.target_cohort_id = co.id
                             AND c.id NOT IN (SELECT campaign_id FROM todo))
@@ -112,6 +113,7 @@ _RETIRE = """
                                JOIN cohorts co ON co.id = c.target_cohort_id
                               WHERE co.type = 'percentage' AND COALESCE(c.is_experiment, false) = true))
      WHERE NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action = 'cohort.percentage_retired')
+        OR EXISTS (SELECT 1 FROM moved) OR EXISTS (SELECT 1 FROM deleted)
     RETURNING (payload->>'moved')::int, (payload->>'deleted')::int,
               (payload->>'kept')::int, (payload->>'experiments')::int
 """
