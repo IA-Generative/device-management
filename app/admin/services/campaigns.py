@@ -244,7 +244,8 @@ def stage_to_widen(campaign: dict) -> int | None:
     """Palier fixe que la page d'une campagne propose d'élargir, ou None."""
     if campaign.get("status") in FINISHED or campaign.get("is_experiment"):
         return None
-    return update_rules.fixed_stage_percent(_as_dict(campaign.get("rollout_config")))
+    current = update_rules.fixed_stage_percent(_as_dict(campaign.get("rollout_config")))
+    return current if current is not None and current < 100 else None
 
 
 def widen_fixed_stage(cur, campaign_id: int, percent) -> tuple[int, int, int | None] | None:

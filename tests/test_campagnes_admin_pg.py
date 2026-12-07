@@ -272,5 +272,10 @@ def test_campaign_page_offers_widening_only_while_possible(site):
     assert "Élargir le palier fixe (actuellement 10 %)" in html
     assert 'name="percent"' in html and 'min="11"' in html
 
-    site.sql("UPDATE campaigns SET status = 'completed' WHERE id = %s", (campaign_id,))
+    site.sql("UPDATE campaigns SET rollout_config = %s WHERE id = %s",
+             (json.dumps({"fixed_percent": 100, "stages": [{"percent": 100, "duration_hours": 1}]}), campaign_id))
+    assert "Élargir le palier fixe" not in _page(site, f"/admin/campaigns/{campaign_id}"), "rien à élargir à 100 %"
+
+    site.sql("UPDATE campaigns SET rollout_config = %s, status = 'completed' WHERE id = %s",
+             (json.dumps(update_rules.fixed_stage_config(10)), campaign_id))
     assert "Élargir le palier fixe" not in _page(site, f"/admin/campaigns/{campaign_id}")
