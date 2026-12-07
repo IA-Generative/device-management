@@ -1616,6 +1616,9 @@ def _campaign_action(campaign_id: int, new_status: str, action_name: str,
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse(f"/admin/{redirect_prefix}/{campaign_id}", status_code=303)
+    except campaigns_svc.FinishedStatusError as e:
+        conn.rollback()
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
         conn.rollback()
         raise HTTPException(400, str(e)) from e
@@ -4264,6 +4267,9 @@ def _catalog_deploy_action(plugin_id: int, campaign_id: int, new_status: str,
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=deployments", status_code=303)
+    except campaigns_svc.FinishedStatusError as e:
+        conn.rollback()
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
         conn.rollback()
         raise HTTPException(400, str(e)) from e
@@ -4408,6 +4414,9 @@ async def communication_status(request: Request, comm_id: int,
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse(f"/admin/communications/{comm_id}", status_code=303)
+    except comms_svc.FinishedStatusError as e:
+        conn.rollback()
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
         conn.rollback()
         raise HTTPException(400, str(e)) from e

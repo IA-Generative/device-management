@@ -4429,7 +4429,11 @@ def _api_campaign_action(campaign_id: int, new_status: str):
             # par create_campaign — sans elle, activer un rollout général laisserait
             # deux gagnants généraux non déterministes).
             from app.admin.services import campaigns as _campaigns_svc
-            updated = _campaigns_svc.update_campaign_status(cur, campaign_id, new_status)
+            try:
+                updated = _campaigns_svc.update_campaign_status(cur, campaign_id, new_status)
+            except _campaigns_svc.FinishedStatusError as e:
+                conn.close()
+                return JSONResponse({"ok": False, "error": str(e), "code": "campaign_finished"}, status_code=409)
         conn.close()
         if not updated:
             return JSONResponse({"ok": False, "error": "Campaign not found"}, status_code=404)

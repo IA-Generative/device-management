@@ -131,7 +131,19 @@ def create_communication(cur, *, type: str, title: str, body: str,
     return cur.fetchone()[0]
 
 
+FINISHED = ("completed", "expired")
+
+
+class FinishedStatusError(ValueError):
+    """Transition refusée : une communication terminée ou expirée ne revient pas en vie."""
+
+
 def update_communication_status(cur, comm_id: int, new_status: str) -> bool:
+    cur.execute("SELECT status FROM communications WHERE id = %s FOR UPDATE", (comm_id,))
+    current = cur.fetchone()
+    if current and current[0] in FINISHED and new_status not in FINISHED:
+        raise FinishedStatusError("Cette communication est terminée : elle ne peut plus être réactivée, "
+                                  "mise en pause ni remise en brouillon. Créez une nouvelle communication.")
     cur.execute("""
         UPDATE communications SET status = %s, updated_at = NOW()
         WHERE id = %s RETURNING id

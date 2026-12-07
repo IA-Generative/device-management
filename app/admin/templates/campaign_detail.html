@@ -30,25 +30,25 @@
   </div>
   <div style="display: flex; gap: 0.5rem;">
     {% if campaign.status == 'draft' %}
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/activate">
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/activate" data-refusal-alert>
       <button type="submit" class="dm-btn dm-btn--primary">Activer</button>
     </form>
     {% elif campaign.status == 'active' %}
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/pause">
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/pause" data-refusal-alert>
       <button type="submit" class="dm-btn dm-btn--warning">Pause</button>
     </form>
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/complete">
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/complete" data-refusal-alert>
       <button type="submit" class="dm-btn dm-btn--secondary">Terminer</button>
     </form>
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/rollback"
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/rollback" data-refusal-alert
           hx-confirm="Confirmer le rollback de cette campagne ?">
       <button type="submit" class="dm-btn dm-btn--danger">Rollback</button>
     </form>
     {% elif campaign.status == 'paused' %}
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/resume">
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/resume" data-refusal-alert>
       <button type="submit" class="dm-btn dm-btn--primary">Reprendre</button>
     </form>
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/rollback"
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/rollback" data-refusal-alert
           hx-confirm="Confirmer le rollback de cette campagne ?">
       <button type="submit" class="dm-btn dm-btn--danger">Rollback</button>
     </form>

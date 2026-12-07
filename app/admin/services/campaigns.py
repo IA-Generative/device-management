@@ -195,13 +195,29 @@ def create_campaign(cur, *, name: str, description: str = "", type: str = "plugi
     return cur.fetchone()[0]
 
 
+FINISHED = ("completed", "rolled_back")
+
+
+class FinishedStatusError(ValueError):
+    """Transition refusée : une campagne terminée ou annulée ne revient pas en vie."""
+
+
 def update_campaign_status(cur, campaign_id: int, new_status: str) -> bool:
     """Update campaign status. Returns True if updated.
+
+    Une campagne terminée ou annulée ne passe plus qu'à l'autre statut terminé
+    (FinishedStatusError) : réactivée, elle auto-compléterait celles qui l'ont
+    remplacée.
 
     À l'activation, applique l'auto-complétion scopée (les transitions manuelles
     activate/resume ne passent pas par create_campaign) : sinon activer un rollout
     général via draft→active laisserait 2 gagnants généraux non déterministes.
     """
+    cur.execute("SELECT status FROM campaigns WHERE id = %s FOR UPDATE", (campaign_id,))
+    current = cur.fetchone()
+    if current and current[0] in FINISHED and new_status not in FINISHED:
+        raise FinishedStatusError("Cette campagne est terminée : elle ne peut plus être réactivée ni mise en "
+                                  "pause. Créez une nouvelle campagne.")
     if new_status == "active":
         cur.execute("""
             SELECT plugin_id, COALESCE(is_experiment, false), target_cohort_id, artifact_id
