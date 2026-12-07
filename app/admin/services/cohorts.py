@@ -381,9 +381,70 @@ def resolve_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
     return cid, None
 
 
-def delete_cohort(cur, cohort_id: int) -> bool:
-    cur.execute("DELETE FROM cohorts WHERE id = %s RETURNING id", (cohort_id,))
-    return cur.fetchone() is not None
+LIVE_STATUSES = ("draft", "active", "paused")
+STATUS_LABELS = {"draft": "brouillon", "active": "active", "paused": "en pause", "completed": "terminée",
+                 "rolled_back": "annulée", "expired": "expirée"}
+
+
+class CohortInUse(ValueError):
+    """Suppression refusée : une campagne ou une communication en cours vise encore la cohorte."""
+
+
+def _rows(cur, keys: tuple[str, ...]) -> list[dict]:
+    return [dict(zip(keys, row, strict=True)) for row in cur.fetchall()]
+
+
+def cohort_usage(cur, cohort_id: int) -> dict:
+    """Ce qui vise la cohorte : campagnes et communications, avec leur statut, et surcharges de flag."""
+    cur.execute("SELECT id, name, status, is_experiment FROM campaigns WHERE target_cohort_id = %s ORDER BY id",
+                (cohort_id,))
+    campaigns = _rows(cur, ("id", "name", "status", "is_experiment"))
+    cur.execute("SELECT id, title, status FROM communications WHERE target_cohort_id = %s ORDER BY id",
+                (cohort_id,))
+    communications = _rows(cur, ("id", "title", "status"))
+    cur.execute("""
+        SELECT f.id, f.name, f.plugin_slug, o.value
+        FROM feature_flag_overrides o JOIN feature_flags f ON f.id = o.feature_id
+        WHERE o.cohort_id = %s
+        ORDER BY f.plugin_slug, f.name
+    """, (cohort_id,))
+    overrides = _rows(cur, ("flag_id", "flag", "plugin_slug", "value"))
+    return {"campaigns": campaigns, "communications": communications, "overrides": overrides}
+
+
+def delete_cohort(cur, cohort_id: int) -> dict | None:
+    """Supprime une cohorte que plus rien d'en cours ne vise.
+
+    CohortInUse tant qu'une campagne ou une communication en brouillon, active
+    ou en pause la vise. Sinon les campagnes et communications terminées qui la
+    visaient n'en visent plus aucune, ses surcharges de flag partent avec elle
+    (cascade), et ce qui a été détaché ou supprimé est renvoyé pour l'audit.
+    None si la cohorte n'existe pas.
+    """
+    # Le verrou bloque aussi toute campagne ou communication qui viendrait la
+    # viser d'ici la fin de la transaction (clé étrangère).
+    cur.execute("SELECT name FROM cohorts WHERE id = %s FOR UPDATE", (cohort_id,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    usage = cohort_usage(cur, cohort_id)
+    live = ([f"la campagne « {c['name']} » ({STATUS_LABELS[c['status']]})"
+             for c in usage["campaigns"] if c["status"] in LIVE_STATUSES]
+            + [f"la communication « {c['title']} » ({STATUS_LABELS[c['status']]})"
+               for c in usage["communications"] if c["status"] in LIVE_STATUSES])
+    if live:
+        raise CohortInUse(f"La cohorte est encore visée par {', '.join(live)}. "
+                          "Terminez-les ou changez leur cible avant de la supprimer.")
+    cur.execute("UPDATE campaigns SET target_cohort_id = NULL, updated_at = NOW() "
+                "WHERE target_cohort_id = %s RETURNING id", (cohort_id,))
+    detached_campaigns = sorted(r[0] for r in cur.fetchall())
+    cur.execute("UPDATE communications SET target_cohort_id = NULL, updated_at = NOW() "
+                "WHERE target_cohort_id = %s RETURNING id", (cohort_id,))
+    detached_communications = sorted(r[0] for r in cur.fetchall())
+    cur.execute("DELETE FROM cohorts WHERE id = %s", (cohort_id,))
+    return {"name": row[0], "detached_campaigns": detached_campaigns,
+            "detached_communications": detached_communications,
+            "deleted_overrides": usage["overrides"]}
 
 
 def estimate_device_count(cur, cohort_type: str, value: str) -> int:

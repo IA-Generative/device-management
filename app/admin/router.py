@@ -959,7 +959,10 @@ async def cohort_detail(request: Request, cohort_id: int):
             if not cohort:
                 raise HTTPException(404, "Cohorte non trouvee")
             context = _members_context(cur, cohort)
-        return templates.TemplateResponse(request, "cohort_edit.html", {"request": request, **context})
+            usage = cohorts_svc.cohort_usage(cur, cohort_id)
+        return templates.TemplateResponse(request, "cohort_edit.html", {
+            "request": request, **context, "usage": usage, "status_labels": cohorts_svc.STATUS_LABELS,
+        })
     finally:
         conn.close()
 
@@ -1145,15 +1148,29 @@ async def cohort_delete(request: Request, cohort_id: int):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            deleted = cohorts_svc.delete_cohort(cur, cohort_id)
+            if deleted is None:
+                raise HTTPException(404, "Cohorte non trouvée")
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.delete",
                       resource_type="cohort", resource_id=str(cohort_id),
+                      payload=deleted,
                       ip=request.client.host if request.client else None)
-            cohorts_svc.delete_cohort(cur, cohort_id)
             conn.commit()
+        # htmx suivrait la redirection et placerait la liste dans le formulaire :
+        # il fait changer de page au navigateur.
+        if _is_htmx(request):
+            return HTMLResponse("", headers={"HX-Redirect": "/admin/cohorts"})
         return RedirectResponse("/admin/cohorts", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except cohorts_svc.CohortInUse as e:
+        conn.rollback()
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
         conn.rollback()
+        logger.error("cohort delete failed: %s", e)
         raise HTTPException(400, str(e)) from e
     finally:
         conn.close()

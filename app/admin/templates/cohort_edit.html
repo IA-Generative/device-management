@@ -55,10 +55,43 @@
 </details>
 {% endif %}
 
+<h2 style="font-size: 1.125rem; margin-top: 2rem;">Utilisée par</h2>
+{% if usage.campaigns or usage.communications or usage.overrides %}
+<table class="dm-table-compact">
+  <thead>
+    <tr><th>Objet</th><th>Nom</th><th>Statut ou valeur</th></tr>
+  </thead>
+  <tbody>
+    {% for c in usage.campaigns %}
+    <tr><td>Campagne{% if c.is_experiment %} d'expérimentation{% endif %}</td>
+      <td><a href="/admin/campaigns/{{ c.id }}">{{ c.name }}</a></td>
+      <td>{{ status_labels.get(c.status, c.status) }}</td></tr>
+    {% endfor %}
+    {% for c in usage.communications %}
+    <tr><td>Communication</td>
+      <td><a href="/admin/communications/{{ c.id }}">{{ c.title }}</a></td>
+      <td>{{ status_labels.get(c.status, c.status) }}</td></tr>
+    {% endfor %}
+    {% for o in usage.overrides %}
+    <tr><td>Surcharge de flag</td>
+      <td><a href="/admin/flags/{{ o.flag_id }}">{{ o.plugin_slug }} / {{ o.flag }}</a></td>
+      <td>{{ 'activé' if o.value else 'désactivé' }}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+<p style="font-size: 0.85rem; color: #666;">Une campagne ou une communication en brouillon, active ou en pause
+  empêche la suppression. Les autres ne visent plus aucune cohorte après la suppression ; les surcharges de flag
+  sont supprimées avec la cohorte.</p>
+{% else %}
+<p style="color: #666;">Aucune campagne, communication ni surcharge de flag ne vise cette cohorte.</p>
+{% endif %}
+
 {% include "_cohort_members.html" %}
 
+{% set n_overrides = usage.overrides | length %}
 <div style="margin-top: 2rem;">
-  <form hx-delete="/admin/cohorts/{{ cohort.id }}" hx-confirm="Supprimer cette cohorte ?"
+  <form hx-delete="/admin/cohorts/{{ cohort.id }}" data-refusal-alert
+        hx-confirm="Supprimer cette cohorte ?{% if n_overrides == 1 %} 1 surcharge de flag sera supprimée avec elle.{% elif n_overrides > 1 %} {{ n_overrides }} surcharges de flag seront supprimées avec elle.{% endif %}"
         style="display: inline;">
     <button type="submit" class="dm-btn dm-btn--danger dm-btn--sm">Supprimer la cohorte</button>
   </form>

@@ -23,6 +23,7 @@ from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     base,
 )
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
+    _SLUG,
     _db_url,
     _page,
     mod,
@@ -355,3 +356,116 @@ def test_members_page_offers_the_selection_and_the_removal_zone(base):
     html = _page(base, f"/admin/cohorts/{cohort_id}")
     assert f'value="email:{_ALICE}"' in html and f'value="client_uuid:{_UUID}"' in html
     assert 'name="addresses"' in html and 'name="pattern"' in html
+
+
+@pytest.fixture
+def owned(base):
+    """`base`, qui efface aussi les campagnes qu'une suppression a détachées de leur cohorte."""
+    def clean():
+        base.sql("DELETE FROM campaigns WHERE name LIKE %s", ("it-cohortes-%",))
+    clean()
+    try:
+        yield base
+    finally:
+        clean()
+
+
+def _campaign(site, name: str, status: str, cohort_id: int) -> int:
+    [(campaign_id,)] = site.sql("INSERT INTO campaigns (name, status, target_cohort_id) "
+                                "VALUES (%s, %s, %s) RETURNING id", (name, status, cohort_id))
+    return campaign_id
+
+
+def _communication(site, title: str, status: str, cohort_id: int) -> int:
+    [(comm_id,)] = site.sql("INSERT INTO communications (type, title, body, target_cohort_id, status) "
+                            "VALUES ('announcement', %s, 'corps', %s, %s) RETURNING id", (title, cohort_id, status))
+    return comm_id
+
+
+def _override(site, cohort_id: int, value: bool = True) -> int:
+    [(flag,)] = site.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) "
+                         "RETURNING id", (_SLUG,))
+    site.sql("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, %s)",
+             (flag, cohort_id, value))
+    return flag
+
+
+def _delete(site, cohort_id: int, *, htmx: bool = False):
+    _page(site, "/admin/cohorts")     # pose la session d'administration
+    return site.http.delete(f"/admin/cohorts/{cohort_id}", follow_redirects=False,
+                            headers={"HX-Request": "true"} if htmx else {})
+
+
+def test_usage_block_lists_what_targets_the_cohort(owned):
+    cohort_id = _insert(owned, "it-cohortes-manuelle", "manual", {})
+    _campaign(owned, "it-cohortes-campagne", "active", cohort_id)
+    _communication(owned, "it-cohortes-annonce", "draft", cohort_id)
+    _override(owned, cohort_id)
+
+    html = _page(owned, f"/admin/cohorts/{cohort_id}")
+    usage = html[html.index("Utilisée par"):]
+    assert "it-cohortes-campagne" in usage and "active" in usage
+    assert "it-cohortes-annonce" in usage and "brouillon" in usage
+    assert "it_cohortes_pilote" in usage and "activé" in usage
+    assert re.search(r'hx-delete="/admin/cohorts/\d+"[^>]*data-refusal-alert', html)
+    assert 'hx-confirm="Supprimer cette cohorte ? 1 surcharge de flag sera supprimée avec elle."' in html
+
+
+def test_unused_cohort_says_nothing_targets_it(owned):
+    cohort_id = _insert(owned, "it-cohortes-manuelle", "manual", {})
+    html = _page(owned, f"/admin/cohorts/{cohort_id}")
+    assert "Aucune campagne, communication ni surcharge de flag ne vise cette cohorte." in html
+    assert 'hx-confirm="Supprimer cette cohorte ?"' in html
+
+
+@pytest.mark.parametrize("status", ["draft", "active", "paused"])
+@pytest.mark.parametrize("kind", ["campaign", "communication"])
+def test_delete_is_refused_while_a_live_object_targets_it(owned, kind, status):
+    cohort_id = _insert(owned, "it-cohortes-manuelle", "manual", {})
+    (_campaign if kind == "campaign" else _communication)(owned, "it-cohortes-cible", status, cohort_id)
+
+    detail = _detail(_delete(owned, cohort_id), 409)
+
+    assert "« it-cohortes-cible »" in detail
+    assert _count(owned, "it-cohortes-manuelle") == 1
+    assert _audit(owned, "cohort.delete", cohort_id) == []
+
+
+def test_delete_detaches_finished_objects_and_drops_overrides(owned):
+    cohort_id = _insert(owned, "it-cohortes-manuelle", "manual", {})
+    done = _campaign(owned, "it-cohortes-terminee", "completed", cohort_id)
+    undone = _campaign(owned, "it-cohortes-annulee", "rolled_back", cohort_id)
+    sent = _communication(owned, "it-cohortes-envoyee", "completed", cohort_id)
+    old = _communication(owned, "it-cohortes-expiree", "expired", cohort_id)
+    flag = _override(owned, cohort_id, value=False)
+
+    assert _delete(owned, cohort_id).status_code == 303
+
+    assert _count(owned, "it-cohortes-manuelle") == 0
+    assert owned.sql("SELECT target_cohort_id FROM campaigns WHERE id IN (%s, %s)", (done, undone)) \
+        == [(None,), (None,)]
+    assert owned.sql("SELECT target_cohort_id FROM communications WHERE id IN (%s, %s)", (sent, old)) \
+        == [(None,), (None,)]
+    assert owned.sql("SELECT count(*) FROM feature_flag_overrides WHERE feature_id = %s", (flag,)) == [(0,)]
+    assert _audit(owned, "cohort.delete", cohort_id) == [{
+        "name": "it-cohortes-manuelle",
+        "detached_campaigns": sorted([done, undone]),
+        "detached_communications": sorted([sent, old]),
+        "deleted_overrides": [{"flag_id": flag, "flag": "it_cohortes_pilote", "plugin_slug": _SLUG,
+                               "value": False}],
+    }]
+
+
+def test_delete_of_a_missing_cohort_is_404_without_audit(owned):
+    missing = _missing_id(owned)
+    before = _audit(owned, "cohort.delete", missing)
+    assert _delete(owned, missing).status_code == 404
+    assert _audit(owned, "cohort.delete", missing) == before
+
+
+def test_htmx_delete_redirects_the_browser(owned):
+    cohort_id = _insert(owned, "it-cohortes-manuelle", "manual", {})
+    res = _delete(owned, cohort_id, htmx=True)
+    assert res.status_code == 200
+    assert res.headers["HX-Redirect"] == "/admin/cohorts"
+    assert _count(owned, "it-cohortes-manuelle") == 0
