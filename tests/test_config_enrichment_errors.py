@@ -70,7 +70,7 @@ def test_resolver_logs_when_the_members_cannot_be_read_and_evaluates_the_other_c
     mod = _load_module()
     cur = MagicMock()
     cur.execute.side_effect = [None, RuntimeError("relation cohort_members does not exist")]
-    cur.fetchall.return_value = [(7, "manual", {}, "pilotes"), (8, "percentage", {"percentage": 100}, "tous")]
+    cur.fetchall.return_value = [(7, "manual", {}, "pilotes"), (8, "email_pattern", {"pattern": ".*"}, "tous")]
     with caplog.at_level(logging.WARNING, logger="device-management"):
         assert mod._resolve_device_cohorts(cur, email="alice@example.org", client_uuid="u") == [8]
     [record] = _logged_errors(caplog, "cohort members could not be read")

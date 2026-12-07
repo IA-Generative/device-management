@@ -19,7 +19,7 @@
 | TC-DM-07 | update=null quand plugin à jour | U/I | DM | À valider |
 | TC-DM-08 | action=rollback quand plugin trop récent | U/I | DM | À valider |
 | TC-DM-09 | campaign_device_status créé après fetch | U/I | DM | À valider |
-| TC-DM-10 | Cohorte pourcentage stable | U/I | DM | À valider |
+| TC-DM-10 | Palier de campagne stable (tirage sur l'adresse) | U/I | DM | À valider |
 | TC-DM-11 | Variant TB60/TB128 déduit | U/I | DM | À valider |
 | TC-DM-12 | Variant MV3 déduit | U/I | DM | À valider |
 | TC-DM-13 | Campagne draft n'envoie pas d'update | U/I | DM | À valider |
@@ -206,7 +206,7 @@ plugin._perform_update({
 │ □ Artifact uploadé en S3 / local avec checksum vérifié                │
 │ □ Campagne créée en statut "draft" et vérifiée en DB                  │
 │ □ Test manuel TC-M-01 validé sur un poste pilote                       │
-│ □ Campagne activée sur cohorte 5% en premier                          │
+│ □ Campagne activée au palier fixe 5% en premier                       │
 │ □ Monitoring campaign_device_status pendant 30 min                    │
 │ □ Taux d'erreur < 2% → élargir à 25%, puis 100%                       │
 └─────────────────────────────────────────────────────────────┘

@@ -21,6 +21,7 @@ Exécution : `DATABASE_URL=postgresql://dev:dev@localhost:5433/bootstrap \\
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import types
@@ -198,6 +199,19 @@ def test_cohort_only_campaign_is_partial_coverage(fixt):
     assert campaigns.general_version_coverage(fixt.cur, fixt.plugin_id)["coverage"] == "partial"
 
 
+def test_general_coverage_is_partial_under_a_fixed_stage(fixt):
+    """Sans cohorte, mais à 10 % pour de bon : la version générale n'est pas diffusée à tout le parc."""
+    from app.services import update_rules
+    campaigns, _, _ = _svc()
+    vid, aid = fixt.version("1.0.0")
+    fixt.general(vid)
+    campaign_id = fixt.campaign(aid, rollout_config=update_rules.fixed_stage_config(10))
+    assert campaigns.general_version_coverage(fixt.cur, fixt.plugin_id)["coverage"] == "partial"
+    fixt.cur.execute("UPDATE campaigns SET rollout_config = %s WHERE id = %s", (json.dumps({"stages": [
+        {"percent": 5, "duration_hours": 24}, {"percent": 100, "duration_hours": 0}]}), campaign_id))
+    assert campaigns.general_version_coverage(fixt.cur, fixt.plugin_id)["coverage"] == "full"
+
+
 def test_default_campaign_carries_the_general_to_the_whole_fleet(fixt):
     campaigns, _, _ = _svc()
     vid, aid = fixt.version("1.0.0")
@@ -291,9 +305,8 @@ def test_reach_matches_what_config_serves_device_by_device(fixt, mod):
     camp = mod._resolve_active_campaign(fixt.cur, device_cohort_ids=[], device_type=_DEVICE_TYPE,
                                         platform_version="", plugin_id=fixt.plugin_id)
     assert camp["campaign_id"] == cid
-    served = [v for u, v in devices.items()
-              if mod._build_update_directive(plugin_version=v, campaign=camp, client_uuid=u,
-                                             device_name=_SLUG)]
+    served = [v for v in devices.values()
+              if mod._build_update_directive(plugin_version=v, campaign=camp, device_name=_SLUG)]
     assert sorted(served) == ["0.23.0", "0.24.0-rc.100"]
     assert reach["eligible"] == len(served)
     assert reach["reasons"] == {"up_to_date": 1, "ahead": 3}
@@ -344,20 +357,25 @@ def test_reach_flags_a_percentage_cohort_without_percentage(fixt):
     broken = cohorts.create_cohort(fixt.cur, name="IT 132 cassée", description="", type="percentage")
     reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(aid, target_cohort_id=broken))
     assert reach["eligible"] == 0
-    assert any("n'a pas de pourcentage" in n for n in reach["notes"])
+    assert any("retirée" in n for n in reach["notes"])
 
 
 def test_reach_counts_the_current_rollout_stage(fixt):
     campaigns, _, _ = _svc()
     from app.services import update_rules
     _, aid = fixt.version("1.0.0")
-    uuids = [fixt.device("0.9.0") for _ in range(200)]
+    addresses = [f"agent-{i}@example.org" for i in range(200)]
+    for address in addresses:
+        fixt.device("0.9.0", email=address)
+    for _ in range(10):
+        fixt.device("0.9.0")                # sans adresse : hors de tout palier en dessous de 100 %
     stages = {"stages": [{"percent": 25, "duration_hours": 24}, {"percent": 100, "duration_hours": 0}]}
     reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(aid, rollout_config=stages))
-    expected = sum(update_rules.rollout_admits(u, 25) for u in uuids)
+    expected = sum(update_rules.rollout_admits(address, 25) for address in addresses)
     assert reach["rollout_percent"] == 25
+    assert 30 < expected < 70
     assert reach["eligible"] == expected
-    assert reach["reasons"] == {"rollout_waiting": 200 - expected}
+    assert reach["reasons"] == {"rollout_waiting": 210 - expected}
 
 
 def test_reach_of_an_inactive_campaign_says_nothing_is_served(fixt):
@@ -385,7 +403,8 @@ def _target(fixt, **kw):
     base = {"target_mode": "all", "cohort_id": "", "percent": "10", "emails": "",
             "auto_name": f"auto-{_DEVICE_TYPE}-1.0.0-it"}
     base.update(kw)
-    return cohorts.resolve_deploy_target(fixt.cur, **base)
+    cohort_id, _fixed_percent = cohorts.resolve_deploy_target(fixt.cur, **base)
+    return cohort_id
 
 
 def test_target_all_is_the_whole_fleet(fixt):
@@ -426,15 +445,16 @@ def test_target_emails_creates_a_manual_cohort_with_its_members(fixt):
     assert fixt.cur.fetchall() == [("email", "alice@example.org"), ("email", "bob@example.org")]
 
 
-def test_target_percent_cohort_carries_its_percentage_and_matches_devices(fixt, mod):
-    """Le défaut : config vide → 0 % → la campagne ne servait jamais personne."""
-    cid = _target(fixt, target_mode="percent", percent="40")
-    fixt.cur.execute("SELECT type, config FROM cohorts WHERE id = %s", (cid,))
-    assert fixt.cur.fetchone() == ("percentage", {"percentage": 40})
-    uuids = [str(uuid.uuid4()) for _ in range(300)]
-    inside = [u for u in uuids
-              if cid in mod._resolve_device_cohorts(fixt.cur, email="", client_uuid=u)]
-    assert 0.28 < len(inside) / len(uuids) < 0.52, "≈ 40 % du parc doit appartenir à la cohorte"
+def test_target_percent_is_a_fixed_stage_and_creates_no_cohort(fixt):
+    """La cible « n % » ne désigne plus une cohorte : elle rend le pourcentage du palier fixe."""
+    _, cohorts, _ = _svc()
+    fixt.cur.execute("SELECT count(*) FROM cohorts")
+    before = fixt.cur.fetchone()[0]
+    args = {"cohort_id": "", "emails": "", "auto_name": f"auto-{_DEVICE_TYPE}-1.0.0-it"}
+    assert cohorts.resolve_deploy_target(fixt.cur, target_mode="percent", percent="40", **args) == (None, 40)
+    assert cohorts.resolve_deploy_target(fixt.cur, target_mode="all", percent="40", **args) == (None, None)
+    fixt.cur.execute("SELECT count(*) FROM cohorts")
+    assert fixt.cur.fetchone()[0] == before
 
 
 @pytest.mark.parametrize("percent", ["0", "101", "-5", "abc", ""])
@@ -735,13 +755,87 @@ def test_e2e_four_number_fleet_receives_the_release_candidate(site):
     assert site.config_update("0.24.0.195") is None, "X.Y.Z.N est postérieure à la rc de X.Y.Z"
 
 
-def test_e2e_percent_target_serves_about_that_share(site):
+def _auto_cohorts(site) -> int:
+    return site.sql("SELECT count(*) FROM cohorts WHERE name LIKE %s", (f"auto-{_DEVICE_TYPE}-%",))[0][0]
+
+
+def _rollout_configs(site) -> list:
+    return [row[0] for row in site.sql("SELECT rollout_config FROM campaigns WHERE plugin_id = %s ORDER BY id",
+                                       (site.plugin_id,))]
+
+
+def test_e2e_percent_target_creates_an_ordinary_campaign_at_a_fixed_stage(site):
+    from app.services import update_rules
     assert site.upload("1.0.0", target_mode="percent", percent="50").status_code == 303
-    [(version, cohort_id, _)] = site.active_campaigns()
-    assert version == "1.0.0" and cohort_id is not None
-    assert site.sql("SELECT config FROM cohorts WHERE id = %s", (cohort_id,)) == [({"percentage": 50},)]
-    served = sum(site.config_update("0.9.0") is not None for _ in range(120))
-    assert 35 < served < 85, f"≈ 50 % attendu, {served}/120 servis (avant le correctif : 0)"
+    assert site.active_campaigns() == [("1.0.0", None, False)]
+    assert _rollout_configs(site) == [update_rules.fixed_stage_config(50)]
+    assert _auto_cohorts(site) == 0, "plus de cohorte créée d'office pour un pourcentage"
+    people = [(str(uuid.uuid4()), f"agent-{i}@example.org") for i in range(120)]
+
+    def served() -> list:
+        return [u for u, email in people if site.config_update("0.9.0", client_uuid=u, email=email) is not None]
+
+    first = served()
+    assert 35 < len(first) < 85, f"≈ 50 % attendu, {len(first)}/120 servis"
+    site.sql("UPDATE campaigns SET created_at = now() - interval '400 days' WHERE plugin_id = %s",
+             (site.plugin_id,))
+    assert served() == first, "un palier fixe ne s'élargit pas avec le temps"
+
+
+def test_e2e_two_installations_of_one_person_get_the_same_stage_decision(site):
+    import psycopg2
+
+    from app.admin.services import campaigns as campaigns_svc
+    assert site.upload("1.0.0", target_mode="percent", percent="50").status_code == 303
+    served = 0
+    for i in range(40):
+        first = site.config_update("0.9.0", client_uuid=str(uuid.uuid4()), email=f"agent-{i}@example.org")
+        second = site.config_update("0.9.0", client_uuid=str(uuid.uuid4()), email=f"Agent-{i}@Example.ORG")
+        assert (first is None) == (second is None), "une personne, deux installations : même palier"
+        served += 2 * (first is not None)
+    assert 0 < served < 80
+
+    [(campaign_id,)] = site.sql("SELECT id FROM campaigns WHERE plugin_id = %s", (site.plugin_id,))
+    conn = psycopg2.connect(site.db_url)
+    with conn.cursor() as cur:
+        assert campaigns_svc.campaign_reach(cur, campaign_id)["eligible"] == served
+    conn.close()
+
+
+def test_e2e_device_without_address_is_served_at_100_only(site):
+    device = str(uuid.uuid4())
+    assert site.upload("1.0.0", deploy_strategy="progressive").status_code == 303
+    assert site.config_update("0.9.0", client_uuid=device) is None, "premier palier : pas sans adresse"
+    site.sql("UPDATE campaigns SET created_at = now() - interval '400 days' WHERE plugin_id = %s",
+             (site.plugin_id,))
+    assert site.config_update("0.9.0", client_uuid=device)["target_version"] == "1.0.0"
+
+    assert site.upload("1.1.0").status_code == 303
+    assert site.config_update("0.9.0", client_uuid=device)["target_version"] == "1.1.0", "sans palier : servi"
+
+
+def _wizard(site, *, marker="a", **fields):
+    data = {"device_type": _DEVICE_TYPE, "version": "3.0.0", "target_mode": "all", "name": _SLUG}
+    data.update(fields)
+    return site.http.post("/admin/deploy/create", data=data, follow_redirects=False,
+                          files={"binary": (f"{_SLUG}-3.0.0.xpi", _xpi(marker), "application/octet-stream")})
+
+
+def test_e2e_percent_target_with_progressive_deployment_is_refused_and_leaves_nothing_behind(site):
+    _page(site, "/admin/campaigns")     # pose la session d'administration
+    refusals = [
+        site.upload("1.0.0", target_mode="percent", percent="10", deploy_strategy="progressive"),
+        _wizard(site, target_mode="percent", percent="10", deploy_type="progressive"),
+        # Sans le champ, l'assistant déploie en progressif.
+        _wizard(site, target_mode="percent", percent="10"),
+    ]
+    for res in refusals:
+        assert res.status_code == 400
+        assert "progressif" in res.json()["detail"]
+    assert site.versions() == {}
+    assert site.sql("SELECT count(*) FROM campaigns WHERE plugin_id = %s", (site.plugin_id,)) == [(0,)]
+    assert site.stored_files() == []
+    assert _auto_cohorts(site) == 0
 
 
 def test_e2e_emails_target_serves_only_those_addresses(site):
@@ -863,8 +957,25 @@ def test_e2e_admin_shows_a_campaign_that_serves_nobody(site):
     assert "Cette campagne ne sert personne." not in detail
 
 
+def test_e2e_campaign_page_names_a_fixed_stage(site):
+    assert site.upload("1.0.0", target_mode="percent", percent="10").status_code == 303
+    [(fixed,)] = site.sql("SELECT id FROM campaigns WHERE plugin_id = %s", (site.plugin_id,))
+    assert "Palier fixe : 10 %" in _page(site, f"/admin/campaigns/{fixed}")
+    assert "palier fixe : 10 %" in _page(site, f"/admin/catalog/{site.plugin_id}")
+    # Le graphique de suivi trace chaque palier sur sa durée : celle d'un palier fixe s'arrête à aujourd'hui.
+    stages = site.http.get(f"/admin/api/deploy/{fixed}/progress").json()["stages"]
+    assert [(s["percent"], s["duration_hours"] < 24) for s in stages] == [(10, True)]
+
+    assert site.upload("1.1.0", deploy_strategy="progressive").status_code == 303
+    [(staged,)] = site.sql("SELECT id FROM campaigns WHERE plugin_id = %s AND status = 'active'",
+                           (site.plugin_id,))
+    page = _page(site, f"/admin/campaigns/{staged}")
+    assert "Palier en cours : 5 %" in page and "Palier fixe" not in page
+
+
 def test_e2e_legacy_deploy_form_applies_the_same_guards(site):
     """/admin/deploy/create (assistant de déploiement) : mêmes cibles, même garde de double envoi."""
+    from app.services import update_rules
     _page(site, "/admin/campaigns")     # pose la session d'administration
 
     def create(marker="a", **fields):
@@ -880,9 +991,9 @@ def test_e2e_legacy_deploy_form_applies_the_same_guards(site):
     assert site.stored_files() == [] and site.active_campaigns() == []
 
     assert create(target_mode="percent", percent="30").status_code == 303
-    [(version, cohort_id, _)] = site.active_campaigns()
-    assert version == "3.0.0"
-    assert site.sql("SELECT config FROM cohorts WHERE id = %s", (cohort_id,)) == [({"percentage": 30},)]
+    assert site.active_campaigns() == [("3.0.0", None, False)]
+    assert _rollout_configs(site) == [update_rules.fixed_stage_config(30)]
+    assert _auto_cohorts(site) == 0
 
     assert create(marker="b").status_code == 409
     assert create(marker="b", confirm_overwrite="1").status_code == 303
@@ -980,14 +1091,24 @@ def test_preview_of_an_experiment_pins_and_supersedes_nothing(fixt):
 def test_preview_first_stage_and_percent_target(fixt):
     campaigns, _, _ = _svc()
     from app.services import update_rules
-    uuids = [fixt.device("0.9.0") for _ in range(200)]
+    addresses = [f"agent-{i}@example.org" for i in range(200)]
+    for address in addresses:
+        fixt.device("0.9.0", email=address)
     staged = campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.0.0",
                                           target=("all",), first_stage_percent=5)
-    assert staged["eligible"] == sum(update_rules.rollout_admits(u, 5) for u in uuids)
+    assert staged["eligible"] == sum(update_rules.rollout_admits(a, 5) for a in addresses)
     assert "Premier palier : 5 %" in staged["summary"] or staged["eligible"] == 0
     share = campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.0.0",
                                          target=("percent", 30))
-    assert share["eligible"] == sum(update_rules.percentage_cohort_admits(u, 30) for u in uuids)
+    assert share["eligible"] == sum(update_rules.rollout_admits(a, 30) for a in addresses)
+    assert share["rollout_percent"] == 30 and share["cohort"] is None
+    assert "Palier fixe : 30 %" in share["summary"]
+    assert "élargi ensuite" not in share["summary"]
+    # À 100 %, la campagne est créée sans palier : l'aperçu n'en annonce pas.
+    whole = campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.0.0",
+                                         target=("percent", 100))
+    assert whole["eligible"] == len(addresses)
+    assert "palier" not in whole["summary"].lower()
 
 
 # ── Rattachement au plugin des campagnes créées par « Nouvelle campagne » ────
@@ -1096,6 +1217,12 @@ def test_e2e_preview_announces_before_anything_is_created(site):
         "l'aperçu ne crée rien"
     assert site.http.post("/admin/catalog/2147483000/deploy-preview", json={"version": "1"},
                           headers={"x-admin-token": _TOKEN}).status_code == 404
+
+
+def test_e2e_preview_refuses_a_percent_target_with_progressive_deployment(site):
+    out = _preview(site, target_mode="percent", percent="10", deploy_strategy="progressive")
+    assert out["ok"] is False and "progressif" in out["error"]
+    assert _preview(site, target_mode="all", deploy_strategy="progressive")["ok"] is True
 
 
 def test_e2e_campaign_form_attaches_the_campaign_to_its_plugin(site):

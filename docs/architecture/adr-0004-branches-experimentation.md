@@ -90,6 +90,8 @@ cache à `artifacts.checksum`, évince et re-pull en cas de divergence.
   tant qu'`is_experiment`/`experimental`/`?exp=` ne sont pas utilisés.
 - **À surveiller** : le client d'une expé doit renvoyer la version cible **exacte** (sinon
   re-update en boucle) ; ne pas utiliser de cohorte `percentage` pour un bras.
+  *Mise à jour (2026-12, issue #188)* : le type `percentage` a depuis été retiré. Toute campagne qui le
+  vise est refusée, d'expérimentation comme ordinaire ; la mise en garde ci-dessus n'a plus d'objet.
 - **Le fail-safe est désormais gardé par des tests** (0.9.15). Il reposait sur une
   discipline — `status = 'published'` dans toutes les requêtes « dernière version » — que
   rien n'attestait : un `status IN (…)` ajouté par distraction serait passé inaperçu.

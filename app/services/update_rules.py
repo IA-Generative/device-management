@@ -14,6 +14,7 @@ import datetime
 import hashlib
 import time
 
+from .cohort_rules import normalize_address
 from .versions import update_sort_key
 
 # Raisons renvoyées par decide_update (stables : affichées et testées).
@@ -77,39 +78,59 @@ def current_rollout_percent(started_at, stages: list) -> int:
     return 100
 
 
+# Durée du palier écrit à côté de `fixed_percent` : cent ans. La version
+# précédente ne connaît que `stages` et repasse à 100 % une fois les durées
+# écoulées ; elle lit des campagnes à palier fixe pendant une montée de version
+# et après un retour arrière.
+FIXED_STAGE_HOURS = 876000
+
+
+def fixed_stage_config(percent: int) -> dict | None:
+    """`rollout_config` d'un palier fixe à `percent` %, qui ne s'élargit pas avec le temps.
+
+    None à 100 % : une campagne sans palier.
+    """
+    if percent >= 100:
+        return None
+    percent = max(0, percent)
+    return {"fixed_percent": percent,
+            "stages": [{"percent": percent, "duration_hours": FIXED_STAGE_HOURS, "label": "Palier fixe"}]}
+
+
+def fixed_stage_percent(rollout_config) -> int | None:
+    """Pourcentage du palier fixe d'une campagne, ou None si elle n'en a pas."""
+    if not isinstance(rollout_config, dict):
+        return None
+    fixed = rollout_config.get("fixed_percent")
+    if isinstance(fixed, bool) or not isinstance(fixed, int):
+        return None
+    return max(0, min(100, fixed))
+
+
 def campaign_rollout_percent(rollout_config, started_at) -> int:
     """Palier courant d'une campagne ; 100 sans déploiement progressif."""
     if not isinstance(rollout_config, dict):
         return 100
+    fixed = fixed_stage_percent(rollout_config)
+    if fixed is not None:
+        return fixed
     stages = rollout_config.get("stages") or []
     if not stages:
         return 100
     return current_rollout_percent(started_at, stages)
 
 
-def rollout_admits(client_uuid: str, percent: int) -> bool:
-    """Le poste est-il dans le palier `percent` ? Sans UUID, pas de tirage : admis."""
-    if percent >= 100 or not client_uuid:
-        return True
-    bucket = int(hashlib.md5(client_uuid.encode(), usedforsecurity=False).hexdigest()[:8], 16) % 100
-    return bucket < percent
+def rollout_admits(address: str, percent: int) -> bool:
+    """La personne est-elle dans le palier `percent` ?
 
-
-def cohort_percentage(raw) -> int | None:
-    """Pourcentage lu dans la config d'une cohorte `percentage`, ou None s'il n'est pas entier.
-
-    int() seul tronquerait 12.5 en 12 et lirait true comme 1.
+    Le tirage porte sur l'adresse : deux installations d'une même personne
+    reçoivent la même réponse. Sans adresse, pas de tirage : le poste n'est
+    servi qu'à 100 %.
     """
-    if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
-        return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
-
-
-def percentage_cohort_admits(client_uuid: str, percentage: int) -> bool:
-    """Appartenance à une cohorte de type `percentage` (tirage stable par UUID)."""
-    if percentage <= 0 or not client_uuid:
+    if percent >= 100:
+        return True
+    address = normalize_address(address)
+    if not address:
         return False
-    return int(hashlib.sha256(client_uuid.encode()).hexdigest(), 16) % 100 < percentage
+    bucket = int(hashlib.md5(address.encode(), usedforsecurity=False).hexdigest()[:8], 16) % 100
+    return bucket < percent

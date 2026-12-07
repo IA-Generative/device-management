@@ -1498,10 +1498,13 @@ def _build_update_directive(
     *,
     plugin_version: str,
     campaign: dict | None,
-    client_uuid: str = "",
+    address: str = "",
     device_name: str = "",
 ) -> dict | None:
-    """Build the update directive dict, or return None if no action needed."""
+    """Build the update directive dict, or return None if no action needed.
+
+    `address` : l'adresse du poste, sur laquelle le palier est tiré.
+    """
     if not campaign:
         return None
 
@@ -1519,7 +1522,7 @@ def _build_update_directive(
     # Check rollout percentage gating
     current_percent = _update_rules.campaign_rollout_percent(
         campaign.get("rollout_config"), campaign.get("campaign_created_at"))
-    if not _update_rules.rollout_admits(client_uuid, current_percent):
+    if not _update_rules.rollout_admits(address, current_percent):
         return None  # Not yet eligible for this rollout stage
 
     def _pinned_artifact_url(s3_path, version, variant=""):
@@ -3188,7 +3191,7 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                     update_directive = _build_update_directive(
                         plugin_version=plugin_version,
                         campaign=campaign,
-                        client_uuid=client_uuid,
+                        address=email,
                         device_name=device_name or "",
                     )
                     if update_directive is not None and campaign and client_uuid:
@@ -3252,7 +3255,7 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                         update_directive = _build_update_directive(
                             plugin_version=plugin_version,
                             campaign=campaign,
-                            client_uuid=client_uuid,
+                            address=email,
                             device_name=device_name or "",
                         )
                         if update_directive is not None and campaign and client_uuid:
@@ -4114,10 +4117,16 @@ def _deploy_plugin_db_work(
                 return JSONResponse({"ok": False, "error": str(e), "code": "version_exists"},
                                     status_code=409)
             if cohort_id not in (None, ""):
-                cur.execute("SELECT 1 FROM cohorts WHERE id = %s", (int(cohort_id),))
-                if not cur.fetchone():
+                cur.execute("SELECT type FROM cohorts WHERE id = %s", (int(cohort_id),))
+                cohort = cur.fetchone()
+                if not cohort:
                     return JSONResponse({"ok": False, "error": f"cohort {cohort_id} not found"},
                                         status_code=400)
+                if cohort[0] == _cohort_rules.RETIRED_TYPE:
+                    return JSONResponse(
+                        {"ok": False, "error": f"cohort {cohort_id} : une campagne ne peut pas viser une "
+                                               "cohorte en pourcentage, ce type est retiré"},
+                        status_code=400)
 
             # Persist (local PVC cache + admin forward, or straight to S3 — see
             # settings.binaries_mode) and use the returned reference as canonical.
@@ -4296,8 +4305,7 @@ def _create_campaign_db_work(body: dict, db_url: str):
             is_experiment = bool(body.get("is_experiment", False))
             priority = int(body.get("priority", 0) or 0)
             target_cohort_id = body.get("target_cohort_id")
-            if is_experiment:
-                _cohorts_svc.validate_experiment_cohort(cur, target_cohort_id)
+            _cohorts_svc.validate_campaign_cohort(cur, target_cohort_id, experiment=is_experiment)
 
             # Auto-complétion scopée (voir campaigns_svc.autocomplete_superseded) :
             # une release générale supersede les non-expé du plugin ; une expé ne
