@@ -63,4 +63,32 @@
     <button type="submit" class="dm-btn dm-btn--danger dm-btn--sm">Supprimer la cohorte</button>
   </form>
 </div>
+<script>
+// Écouté sur document : htmx remplace la région des membres après chaque geste.
+document.addEventListener('change', function (e) {
+  var region = document.getElementById('cohort-members');
+  if (!region || !region.contains(e.target)) return;
+  if (e.target.matches('[data-removal-mode]')) {
+    region.querySelectorAll('[data-for-mode]').forEach(function (form) {
+      form.hidden = form.getAttribute('data-for-mode') !== e.target.value;
+    });
+    return;
+  }
+  var checks = region.querySelectorAll('[data-member-check]');
+  if (e.target.matches('[data-check-all]')) {
+    checks.forEach(function (c) { c.checked = e.target.checked; });
+  } else if (!e.target.matches('[data-member-check]')) {
+    return;
+  }
+  var checked = region.querySelectorAll('[data-member-check]:checked').length;
+  region.querySelectorAll('[data-selection-count]').forEach(function (s) { s.textContent = checked; });
+  var all = region.querySelector('[data-check-all]');
+  if (all) {
+    all.checked = checked > 0 && checked === checks.length;
+    all.indeterminate = checked > 0 && checked < checks.length;
+  }
+  var button = region.querySelector('[data-remove-selection]');
+  if (button) button.disabled = checked === 0;
+});
+</script>
 {% endblock %}

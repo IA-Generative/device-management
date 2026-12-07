@@ -3,9 +3,14 @@
 {% if flash %}<div class="dm-flash dm-flash--success" style="margin-top: 2rem;">{{ flash }}</div>{% endif %}
 <h2 style="font-size: 1.125rem; margin-top: 2rem;">Membres ({{ members | length }})</h2>
 {% if members %}
+<form hx-post="/admin/cohorts/{{ cohort.id }}/members/remove-selected"
+      hx-target="#cohort-members" hx-swap="outerHTML"
+      hx-confirm="Retirer les membres sélectionnés ?"
+      data-refusal-alert>
 <table class="dm-table-compact">
   <thead>
-    <tr><th>Type</th><th>Identifiant</th><th>Ajoute le</th></tr>
+    <tr><th>Type</th><th>Identifiant</th><th>Ajoute le</th>
+      <th><input type="checkbox" data-check-all aria-label="Tout cocher" title="Tout cocher"></th></tr>
   </thead>
   <tbody>
     {% for m in members %}
@@ -15,10 +20,15 @@
               title="Un identifiant d'installation ne désigne personne : ajoutez l'adresse de la personne.">ignoré</span>{% endif %}</td>
       <td><code>{{ m.identifier_value }}</code></td>
       <td>{{ m.added_at.strftime('%d/%m/%Y %H:%M') if m.added_at else '-' }}</td>
+      <td><input type="checkbox" name="selected" value="{{ m.identifier_type }}:{{ m.identifier_value }}"
+                 data-member-check aria-label="Cocher {{ m.identifier_value }}"></td>
     </tr>
     {% endfor %}
   </tbody>
 </table>
+<button type="submit" class="dm-btn dm-btn--danger dm-btn--sm" style="margin-top: 0.5rem;"
+        data-remove-selection disabled>Retirer la sélection (<span data-selection-count>0</span>)</button>
+</form>
 {% else %}
 <p style="color: #666;">Aucun membre.</p>
 {% endif %}
@@ -38,6 +48,44 @@
     </div>
     <button type="submit" class="dm-btn dm-btn--primary dm-btn--sm">Ajouter</button>
   </form>
+</details>
+{% endif %}
+
+{% if members %}
+<details style="margin-top: 1rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;"
+         {% if open_form in ('addresses', 'pattern') %}open{% endif %}>
+  <summary style="cursor: pointer; font-weight: 600;">− Retirer des membres</summary>
+  <div class="dm-form-row" style="margin-top: 0.5rem;">
+    <label><input type="radio" name="removal-mode" value="addresses" data-removal-mode
+                  {% if open_form != 'pattern' %}checked{% endif %}> Adresses</label>
+    <label style="margin-left: 1rem;"><input type="radio" name="removal-mode" value="pattern" data-removal-mode
+                  {% if open_form == 'pattern' %}checked{% endif %}> Motif</label>
+  </div>
+  <form hx-post="/admin/cohorts/{{ cohort.id }}/members/remove"
+        hx-target="#cohort-members" hx-swap="outerHTML"
+        data-refusal-alert data-for-mode="addresses"
+        {% if open_form == 'pattern' %}hidden{% endif %}>
+    <input type="hidden" name="mode" value="addresses">
+    <div class="dm-form-row">
+      <textarea class="dm-input" name="addresses" rows="3"
+                placeholder="Une adresse par ligne, sans tenir compte de la casse"></textarea>
+    </div>
+    <button type="submit" class="dm-btn dm-btn--danger dm-btn--sm">Retirer</button>
+  </form>
+  <form hx-post="/admin/cohorts/{{ cohort.id }}/members/preview"
+        hx-target="#removal-preview" hx-swap="innerHTML"
+        data-refusal-alert data-for-mode="pattern"
+        {% if open_form != 'pattern' %}hidden{% endif %}>
+    <div class="dm-form-row">
+      <input class="dm-input" name="pattern" maxlength="255" placeholder=".*@exemple\.fr">
+      <p class="dm-help" style="font-size: 0.85rem; color: #666; margin-top: 0.35rem;">
+        Expression régulière qui doit couvrir l'adresse entière, sans tenir compte de la casse.
+        Les identifiants d'installation ne sont jamais concernés.
+      </p>
+    </div>
+    <button type="submit" class="dm-btn dm-btn--secondary dm-btn--sm">Aperçu</button>
+  </form>
+  <div id="removal-preview"></div>
 </details>
 {% endif %}
 </div>

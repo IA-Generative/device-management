@@ -16,6 +16,7 @@ import pytest
 
 from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     _ALICE,
+    _UUID,
     _add_members,
     _cohort_id,
     _create_cohort,
@@ -73,6 +74,19 @@ def _htmx(site, path: str, data) -> object:
 def _members_of(site, cohort_id: int) -> set:
     return set(site.sql("SELECT identifier_type, identifier_value FROM cohort_members WHERE cohort_id = %s",
                         (cohort_id,)))
+
+
+def _with_members(site, name: str, members, type: str = "manual", config=None) -> int:
+    cohort_id = _insert(site, name, type, config or {})
+    for id_type, value in members:
+        site.sql("INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value) VALUES (%s, %s, %s)",
+                 (cohort_id, id_type, value))
+    return cohort_id
+
+
+def _post(site, path: str, data):
+    _page(site, "/admin/cohorts")     # pose la session d'administration
+    return site.http.post(path, data=data, follow_redirects=False)
 
 
 def _detail(res, status: int) -> str:
@@ -231,3 +245,113 @@ def test_htmx_add_answers_the_refreshed_members_region(base):
     textarea = re.search(r'<textarea[^>]*name="members"[^>]*>(.*?)</textarea>', res.text, re.S)
     assert textarea is not None and textarea.group(1).strip() == ""
     assert _add_members(base, cohort_id, "bob@example.org").status_code == 303
+
+
+_BOB = ("email", "bob@example.org")
+_IGNORED = ("client_uuid", _UUID)
+
+
+def test_remove_by_address_ignores_case_and_spaces(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle",
+                              [("email", "Alice@Example.org"), ("email", _ALICE), _BOB, _IGNORED])
+    res = _post(base, f"/admin/cohorts/{cohort_id}/members/remove",
+                {"mode": "addresses", "addresses": "  ALICE@example.org \nnobody@example.org\n"})
+    assert res.status_code == 303
+    assert _members_of(base, cohort_id) == {_BOB, _IGNORED}
+    assert _audit(base, "cohort.remove_members", cohort_id) == [{"removed": 2, "mode": "addresses"}]
+
+
+def test_htmx_removal_answers_the_refreshed_region(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [("email", _ALICE), _BOB])
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}/members/remove",
+                {"mode": "addresses", "addresses": f"{_ALICE}\nnobody@example.org"})
+    assert res.status_code == 200
+    assert 'id="cohort-members"' in res.text and "<html" not in res.text
+    assert "1 membre retiré." in res.text and "nobody@example.org" in res.text
+    assert f"<code>{_ALICE}</code>" not in res.text and "<code>bob@example.org</code>" in res.text
+
+
+def test_empty_address_list_is_refused(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [_BOB])
+    assert "adresse" in _detail(_post(base, f"/admin/cohorts/{cohort_id}/members/remove",
+                                      {"mode": "addresses", "addresses": " \n "}), 400)
+    assert _members_of(base, cohort_id) == {_BOB}
+
+
+def test_pattern_preview_lists_without_removing(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle",
+                              [("email", _ALICE), ("email", "anne@example.org"), _BOB, _IGNORED])
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}/members/preview", {"pattern": "a.*"})
+    assert res.status_code == 200
+    assert "2 membres" in res.text and "Retirer ces 2 membres" in res.text
+    assert _ALICE in res.text and "anne@example.org" in res.text and "bob@example.org" not in res.text
+    assert len(_members_of(base, cohort_id)) == 4
+
+
+def test_pattern_removal_removes_what_matches_at_confirmation(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [("email", _ALICE), _BOB, _IGNORED])
+    assert _htmx(base, f"/admin/cohorts/{cohort_id}/members/preview", {"pattern": "a.*"}).status_code == 200
+    base.sql("INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value) "
+             "VALUES (%s, 'email', 'adele@example.org')", (cohort_id,))
+    res = _post(base, f"/admin/cohorts/{cohort_id}/members/remove", {"mode": "pattern", "pattern": "A.*"})
+    assert res.status_code == 303
+    assert _members_of(base, cohort_id) == {_BOB, _IGNORED}
+    assert _audit(base, "cohort.remove_members", cohort_id) == [{"removed": 2, "mode": "pattern"}]
+
+    assert _post(base, f"/admin/cohorts/{cohort_id}/members/remove",
+                 {"mode": "pattern", "pattern": ".*"}).status_code == 303
+    assert _members_of(base, cohort_id) == {_IGNORED}
+
+
+def test_preview_escapes_what_it_echoes(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [("email", "<b>x</b>@y.fr")])
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}/members/preview", {"pattern": ".*<b>.*"})
+    assert res.status_code == 200
+    assert "&lt;b&gt;x&lt;/b&gt;@y.fr" in res.text and "<b>x</b>" not in res.text
+    assert "<b>.*" not in res.text
+
+
+@pytest.mark.parametrize("path", ["preview", "remove"])
+@pytest.mark.parametrize("pattern, refusal", [("(", "ne compile pas"), ("", "saisissez")])
+def test_invalid_pattern_is_refused_in_preview_and_removal(base, path, pattern, refusal):
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [_BOB])
+    res = _post(base, f"/admin/cohorts/{cohort_id}/members/{path}", {"mode": "pattern", "pattern": pattern})
+    assert refusal in _detail(res, 400)
+    assert _members_of(base, cohort_id) == {_BOB}
+
+
+def test_remove_selected_removes_exactly_the_checked_rows(base):
+    other = ("client_uuid", "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d")
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [("email", _ALICE), _BOB, _IGNORED, other])
+    res = _post(base, f"/admin/cohorts/{cohort_id}/members/remove-selected",
+                {"selected": [f"email:{_ALICE}", f"client_uuid:{_UUID}"]})
+    assert res.status_code == 303
+    assert _members_of(base, cohort_id) == {_BOB, other}
+    assert _audit(base, "cohort.remove_members", cohort_id) == [{"removed": 2, "mode": "selection"}]
+
+
+def test_empty_selection_is_refused(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [_BOB])
+    assert "Cochez" in _detail(_post(base, f"/admin/cohorts/{cohort_id}/members/remove-selected", {}), 400)
+
+
+def test_removal_works_on_a_non_manual_cohort(base):
+    cohort_id = _with_members(base, "it-cohortes-motif", [("email", _ALICE)], type="email_pattern",
+                              config={"pattern": _PATTERN})
+    assert _post(base, f"/admin/cohorts/{cohort_id}/members/remove",
+                 {"mode": "addresses", "addresses": _ALICE}).status_code == 303
+    assert _members_of(base, cohort_id) == set()
+
+
+@pytest.mark.parametrize("path, data", [("remove", {"mode": "addresses", "addresses": _ALICE}),
+                                        ("preview", {"pattern": ".*"}),
+                                        ("remove-selected", {"selected": [f"email:{_ALICE}"]})])
+def test_removal_from_a_missing_cohort_is_404(base, path, data):
+    assert _post(base, f"/admin/cohorts/{_missing_id(base)}/members/{path}", data).status_code == 404
+
+
+def test_members_page_offers_the_selection_and_the_removal_zone(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [("email", _ALICE), _IGNORED])
+    html = _page(base, f"/admin/cohorts/{cohort_id}")
+    assert f'value="email:{_ALICE}"' in html and f'value="client_uuid:{_UUID}"' in html
+    assert 'name="addresses"' in html and 'name="pattern"' in html

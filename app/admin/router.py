@@ -1054,6 +1054,91 @@ async def cohort_add_members(request: Request, cohort_id: int,
         conn.close()
 
 
+def _removed(count: int) -> str:
+    return _plural(count, "membre retiré.", "membres retirés.")
+
+
+def _remove_members(request: Request, cohort_id: int, mode: str, remove):
+    """Retrait commun aux trois gestes : `remove(cur)` renvoie (lignes retirées, message)."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            if cohorts_svc.get_cohort(cur, cohort_id) is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            removed, flash = remove(cur)
+            actor = getattr(request.state, "admin_session", {})
+            audit_log(cur, actor=actor, action="cohort.remove_members",
+                      resource_type="cohort", resource_id=str(cohort_id),
+                      payload={"removed": removed, "mode": mode},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+            if _is_htmx(request):
+                return _members_region(request, cur, cohort_id, flash=flash, open_form=mode)
+        return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except cohorts_svc.CohortError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        conn.rollback()
+        logger.error("cohort member removal failed: %s", e)
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
+
+
+@router.post("/cohorts/{cohort_id}/members/remove")
+@require_admin
+async def cohort_remove_members(request: Request, cohort_id: int, mode: str = Form(""),
+                                addresses: str = Form(""), pattern: str = Form("")):
+    if mode == "addresses":
+        def remove(cur):
+            removed, missing = cohorts_svc.remove_addresses(cur, cohort_id, addresses)
+            flash = _removed(removed)
+            if missing:
+                flash += " Introuvable(s) : " + ", ".join(missing[:10]) + (", …" if len(missing) > 10 else ".")
+            return removed, flash
+    elif mode == "pattern":
+        def remove(cur):
+            removed = cohorts_svc.remove_matching(cur, cohort_id, pattern)
+            return removed, _removed(removed)
+    else:
+        raise HTTPException(400, "Retrait : choisissez « Adresses » ou « Motif ».")
+    return _remove_members(request, cohort_id, mode, remove)
+
+
+@router.post("/cohorts/{cohort_id}/members/preview", response_class=HTMLResponse)
+@require_admin
+async def cohort_removal_preview(request: Request, cohort_id: int, pattern: str = Form("")):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cohort = cohorts_svc.get_cohort(cur, cohort_id)
+            if cohort is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            try:
+                matches = cohorts_svc.members_matching(cur, cohort_id, pattern)
+            except cohorts_svc.CohortError as e:
+                raise HTTPException(400, str(e)) from e
+        return templates.TemplateResponse(request, "_cohort_removal_preview.html", {
+            "request": request, "cohort": cohort, "pattern": pattern, "matches": matches,
+        })
+    finally:
+        conn.close()
+
+
+@router.post("/cohorts/{cohort_id}/members/remove-selected")
+@require_admin
+async def cohort_remove_selected(request: Request, cohort_id: int,
+                                 selected: list[str] | None = Form(None)):
+    def remove(cur):
+        removed = cohorts_svc.remove_selected(cur, cohort_id, selected)
+        return removed, _removed(removed)
+    return _remove_members(request, cohort_id, "selection", remove)
+
+
 @router.delete("/cohorts/{cohort_id}")
 @require_admin
 async def cohort_delete(request: Request, cohort_id: int):

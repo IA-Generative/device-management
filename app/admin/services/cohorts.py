@@ -200,6 +200,71 @@ def add_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
     return count
 
 
+def _email_members(cur, cohort_id: int) -> list[str]:
+    cur.execute("""
+        SELECT identifier_value FROM cohort_members
+        WHERE cohort_id = %s AND identifier_type = 'email'
+        ORDER BY identifier_value
+    """, (cohort_id,))
+    return [row[0] for row in cur.fetchall()]
+
+
+def _delete_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
+    count = 0
+    for id_type, id_value in members:
+        cur.execute("""
+            DELETE FROM cohort_members
+            WHERE cohort_id = %s AND identifier_type = %s AND identifier_value = %s
+        """, (cohort_id, id_type, id_value))
+        count += cur.rowcount
+    return count
+
+
+def remove_addresses(cur, cohort_id: int, text: str) -> tuple[int, list[str]]:
+    """Retire les membres désignés par les adresses saisies, une par ligne.
+
+    Comparées comme `/config` les compare (normalize_address) : toutes les
+    variantes de casse d'une adresse saisie partent. Renvoie (lignes retirées,
+    adresses saisies qui ne désignaient aucun membre, telles que saisies).
+    """
+    lines = list(dict.fromkeys(line.strip() for line in str(text or "").splitlines() if line.strip()))
+    if not lines:
+        raise CohortError("Retrait par adresse : saisissez au moins une adresse.")
+    wanted = {cohort_rules.normalize_address(line) for line in lines}
+    doomed = [value for value in _email_members(cur, cohort_id)
+              if cohort_rules.normalize_address(value) in wanted]
+    found = {cohort_rules.normalize_address(value) for value in doomed}
+    missing = [line for line in lines if cohort_rules.normalize_address(line) not in found]
+    return _delete_members(cur, cohort_id, [("email", value) for value in doomed]), missing
+
+
+def members_matching(cur, cohort_id: int, pattern: str) -> list[str]:
+    """Les adresses membres que le motif couvre ; jamais les lignes ignorées."""
+    refusal = cohort_rules.pattern_refusal(pattern)
+    if refusal:
+        raise CohortError(refusal)
+    matcher, _ = cohort_rules.compile_pattern(str(pattern).strip())
+    return [value for value in _email_members(cur, cohort_id) if matcher(value)]
+
+
+def remove_matching(cur, cohort_id: int, pattern: str) -> int:
+    """Retire les adresses membres que le motif couvre au moment du retrait, pas à celui de l'aperçu."""
+    return _delete_members(cur, cohort_id, [("email", value)
+                                            for value in members_matching(cur, cohort_id, pattern)])
+
+
+def remove_selected(cur, cohort_id: int, selected: list[str]) -> int:
+    """Retire les lignes cochées, chacune « type:identifiant », lignes ignorées comprises."""
+    members = []
+    for value in selected or []:
+        id_type, sep, id_value = str(value).partition(":")
+        if sep:
+            members.append((id_type, id_value))
+    if not members:
+        raise CohortError("Cochez au moins un membre à retirer.")
+    return _delete_members(cur, cohort_id, members)
+
+
 class TargetError(ValueError):
     """Cible de déploiement refusée : elle ne désigne personne, ou pas ce qui est demandé."""
 
