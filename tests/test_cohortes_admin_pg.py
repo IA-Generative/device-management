@@ -23,9 +23,11 @@ from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     base,
 )
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
+    _DEVICE_TYPE,
     _SLUG,
     _db_url,
     _page,
+    _wizard,
     mod,
     site,
 )
@@ -469,3 +471,40 @@ def test_htmx_delete_redirects_the_browser(owned):
     assert res.status_code == 200
     assert res.headers["HX-Redirect"] == "/admin/cohorts"
     assert _count(owned, "it-cohortes-manuelle") == 0
+
+
+def _auto_names(site) -> list[str]:
+    return [name for (name,) in site.sql("SELECT name FROM cohorts WHERE name LIKE %s ORDER BY id",
+                                         (f"auto-{_DEVICE_TYPE}-%",))]
+
+
+def test_two_wizard_deploys_to_addresses_both_succeed(site):
+    _page(site, "/admin/campaigns")     # pose la session d'administration
+    for _ in range(2):
+        res = _wizard(site, target_mode="emails", emails=_ALICE)
+        assert res.status_code == 303, res.text
+    assert _auto_names(site) == [f"auto-{_DEVICE_TYPE}-3.0.0-manual", f"auto-{_DEVICE_TYPE}-3.0.0-manual-2"]
+
+
+def test_two_uploads_to_addresses_both_succeed(site):
+    for _ in range(2):
+        res = site.upload("1.0.0", target_mode="emails", emails=_ALICE)
+        assert res.status_code == 303, res.text
+    assert _auto_names(site) == [f"auto-{_DEVICE_TYPE}-1.0.0-it-manual", f"auto-{_DEVICE_TYPE}-1.0.0-it-manual-2"]
+
+
+def test_auto_name_fits_100_characters(site):
+    import psycopg2
+
+    from app.admin.services import cohorts as cohorts_svc
+    long_base = "it-cohortes-" + "x" * 120
+    conn = psycopg2.connect(site.db_url)
+    try:
+        with conn.cursor() as cur:
+            ids = [cohorts_svc.create_auto_cohort(cur, base=long_base, description="") for _ in range(2)]
+            cur.execute("SELECT name FROM cohorts WHERE id = ANY(%s) ORDER BY id", (ids,))
+            names = [name for (name,) in cur.fetchall()]
+    finally:
+        conn.rollback()
+        conn.close()
+    assert names == [long_base[:100], long_base[:98] + "-2"]

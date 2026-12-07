@@ -374,11 +374,33 @@ def resolve_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
     if spec[0] == "percent":
         return None, spec[1]
     email_list = spec[1]
-    cid = create_cohort(cur, name=f"{auto_name}-manual",
-                        description=auto_description or f"Auto: {len(email_list)} emails",
-                        type="manual")
+    cid = create_auto_cohort(cur, base=f"{auto_name}-manual",
+                             description=auto_description or f"Auto: {len(email_list)} emails")
     add_members(cur, cid, [("email", e) for e in email_list])
     return cid, None
+
+
+def create_auto_cohort(cur, *, base: str, description: str) -> int:
+    """Cohorte manuelle créée d'office par un déploiement, sous le premier nom libre.
+
+    `base`, puis `base-2`, `base-3`… tronqués à NAME_MAX_LENGTH. ON CONFLICT
+    plutôt qu'une erreur rattrapée : une violation d'unicité annulerait toute
+    la transaction du déploiement.
+    """
+    suffix, n = "", 1
+    while True:
+        name = base[:NAME_MAX_LENGTH - len(suffix)] + suffix
+        cur.execute("""
+            INSERT INTO cohorts (name, description, type, config)
+            VALUES (%s, %s, 'manual', '{}')
+            ON CONFLICT (name) DO NOTHING
+            RETURNING id
+        """, (name, description))
+        row = cur.fetchone()
+        if row:
+            return row[0]
+        n += 1
+        suffix = f"-{n}"
 
 
 LIVE_STATUSES = ("draft", "active", "paused")
