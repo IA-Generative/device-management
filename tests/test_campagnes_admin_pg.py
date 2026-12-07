@@ -9,10 +9,13 @@ du service.
 # ruff: noqa: F811 — les fixtures importées sont redéclarées en paramètres de test
 from __future__ import annotations
 
+import json
 import re
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from app.services import update_rules
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
     _TOKEN,
     _db_url,
@@ -20,6 +23,7 @@ from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
     mod,
     site,
 )
+from tests.test_update_rules import _previous_version_percent
 
 pytestmark = pytest.mark.integration
 
@@ -164,3 +168,109 @@ def test_live_communication_transitions_still_work(live):
     for status in ("active", "paused", "active", "completed"):
         assert _set_communication(live, comm_id, status).status_code == 303
         assert _status(live, "communications", comm_id) == status
+
+
+def _fixed_stage(site, percent: int = 10) -> int:
+    assert site.upload("1.0.0", target_mode="percent", percent=str(percent)).status_code == 303
+    [(campaign_id,)] = site.sql("SELECT id FROM campaigns WHERE plugin_id = %s AND status = 'active'",
+                                (site.plugin_id,))
+    return campaign_id
+
+
+def _rollout_config(site, campaign_id: int):
+    [(config,)] = site.sql("SELECT rollout_config FROM campaigns WHERE id = %s", (campaign_id,))
+    return config
+
+
+def _widen(site, campaign_id: int, percent):
+    _page(site, "/admin/cohorts")     # pose la session d'administration
+    return site.http.post(f"/admin/campaigns/{campaign_id}/widen-stage", data={"percent": str(percent)},
+                          follow_redirects=False)
+
+
+def _widen_audit(site, campaign_id: int) -> list:
+    return [payload for (payload,) in site.sql(
+        "SELECT payload FROM admin_audit_log WHERE action = 'campaign.widen_stage' AND resource_id = %s "
+        "ORDER BY id", (str(campaign_id),))]
+
+
+def _served(site) -> set:
+    addresses = [f"poste{i}@example.org" for i in range(40)]
+    return {a for a in addresses if site.config_update("0.9.0", email=a) is not None}
+
+
+def test_widening_keeps_the_devices_already_served(site):
+    campaign_id = _fixed_stage(site, 10)
+    before = _served(site)
+
+    assert _widen(site, campaign_id, 25).status_code == 303
+
+    after = _served(site)
+    assert before < after
+    assert _rollout_config(site, campaign_id) == update_rules.fixed_stage_config(25)
+
+
+def test_widening_to_100_removes_the_stage(site):
+    campaign_id = _fixed_stage(site, 10)
+    assert site.config_update("0.9.0") is None, "sans adresse, pas servi sous un palier"
+
+    assert _widen(site, campaign_id, 100).status_code == 303
+
+    assert _rollout_config(site, campaign_id) is None
+    assert site.config_update("0.9.0")["target_version"] == "1.0.0"
+
+
+_TIME_STAGES = {"stages": [{"percent": 10, "duration_hours": 24}, {"percent": 100, "duration_hours": 0}]}
+
+
+@pytest.mark.parametrize("percent, change, refusal", [
+    (5, None, "entre 11 et 100"),
+    (10, None, "entre 11 et 100"),
+    (101, None, "entre 11 et 100"),
+    ("abc", None, "entre 11 et 100"),
+    (50, ("rollout_config", json.dumps(_TIME_STAGES)), "pas de palier fixe"),
+    (50, ("is_experiment", True), "expérimentation"),
+    (50, ("status", "completed"), "terminée"),
+    (50, ("status", "rolled_back"), "terminée"),
+])
+def test_widening_is_refused_without_change(site, percent, change, refusal):
+    campaign_id = _fixed_stage(site, 10)
+    if change:
+        column, value = change
+        site.sql(f"UPDATE campaigns SET {column} = %s WHERE id = %s", (value, campaign_id))  # noqa: S608 — colonne fixée
+    before = _rollout_config(site, campaign_id)
+
+    res = _widen(site, campaign_id, percent)
+
+    assert res.status_code == 400, res.text
+    assert refusal in res.json()["detail"]
+    assert _rollout_config(site, campaign_id) == before
+    assert _widen_audit(site, campaign_id) == []
+
+
+def test_widening_a_missing_campaign_is_404(site):
+    [(missing,)] = site.sql("SELECT COALESCE(max(id), 0) + 1000 FROM campaigns")
+    assert _widen(site, missing, 50).status_code == 404
+
+
+def test_widening_writes_an_audit_line(site):
+    campaign_id = _fixed_stage(site, 10)
+    assert _widen(site, campaign_id, 25).status_code == 303
+    assert _widen_audit(site, campaign_id) == [{"from": 10, "to": 25, "plugin_id": site.plugin_id}]
+
+
+def test_widened_stage_is_read_by_the_previous_version(site):
+    campaign_id = _fixed_stage(site, 10)
+    assert _widen(site, campaign_id, 25).status_code == 303
+    config = _rollout_config(site, campaign_id)
+    assert _previous_version_percent(config, datetime.now(UTC) - timedelta(days=365)) == 25
+
+
+def test_campaign_page_offers_widening_only_while_possible(site):
+    campaign_id = _fixed_stage(site, 10)
+    html = _page(site, f"/admin/campaigns/{campaign_id}")
+    assert "Élargir le palier fixe (actuellement 10 %)" in html
+    assert 'name="percent"' in html and 'min="11"' in html
+
+    site.sql("UPDATE campaigns SET status = 'completed' WHERE id = %s", (campaign_id,))
+    assert "Élargir le palier fixe" not in _page(site, f"/admin/campaigns/{campaign_id}")

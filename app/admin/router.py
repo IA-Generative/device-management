@@ -1562,7 +1562,7 @@ async def campaign_detail(request: Request, campaign_id: int):
                 reach = None
         return templates.TemplateResponse(request, "campaign_detail.html", {
             "request": request, "campaign": campaign, "stats": stats, "events": events,
-            "reach": reach,
+            "reach": reach, "stage_to_widen": campaigns_svc.stage_to_widen(campaign),
         })
     finally:
         conn.close()
@@ -1654,6 +1654,37 @@ async def campaign_complete(request: Request, campaign_id: int):
 @require_admin
 async def campaign_rollback(request: Request, campaign_id: int):
     return _campaign_action(campaign_id, "rolled_back", "rollback", request)
+
+
+@router.post("/campaigns/{campaign_id}/widen-stage")
+@require_admin
+async def campaign_widen_stage(request: Request, campaign_id: int, percent: str = Form("")):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            widened = campaigns_svc.widen_fixed_stage(cur, campaign_id, percent)
+            if widened is None:
+                raise HTTPException(404, "Campagne non trouvée")
+            old, new, plugin_id = widened
+            actor = getattr(request.state, "admin_session", {})
+            audit_log(cur, actor=actor, action="campaign.widen_stage",
+                      resource_type="campaign", resource_id=str(campaign_id),
+                      payload={"from": old, "to": new, "plugin_id": plugin_id},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+        return RedirectResponse(f"/admin/campaigns/{campaign_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except campaigns_svc.StageError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        conn.rollback()
+        logger.error("campaign widen stage failed: %s", e)
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
 
 
 # ─── Deploy Wizard (Deploiement 1-2-3) ────────────────────────────────

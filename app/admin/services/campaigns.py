@@ -236,6 +236,54 @@ def update_campaign_status(cur, campaign_id: int, new_status: str) -> bool:
     return cur.fetchone() is not None
 
 
+class StageError(ValueError):
+    """Élargissement refusé : la campagne n'a pas de palier fixe à élargir, ou la valeur ne l'élargit pas."""
+
+
+def stage_to_widen(campaign: dict) -> int | None:
+    """Palier fixe que la page d'une campagne propose d'élargir, ou None."""
+    if campaign.get("status") in FINISHED or campaign.get("is_experiment"):
+        return None
+    return update_rules.fixed_stage_percent(_as_dict(campaign.get("rollout_config")))
+
+
+def widen_fixed_stage(cur, campaign_id: int, percent) -> tuple[int, int, int | None] | None:
+    """Élargit le palier fixe d'une campagne : (ancien, nouveau, plugin), None si elle n'existe pas.
+
+    Le tirage porte sur l'adresse (update_rules.rollout_admits) : les postes
+    déjà servis le restent. À 100 % le palier est retiré, et les postes sans
+    adresse sont servis aussi. StageError pour une campagne terminée, une
+    expérimentation, une campagne sans palier fixe, ou une valeur qui n'est pas
+    un entier entre l'actuelle (exclue) et 100.
+    """
+    cur.execute("""
+        SELECT status, COALESCE(is_experiment, false), rollout_config, plugin_id
+        FROM campaigns WHERE id = %s FOR UPDATE
+    """, (campaign_id,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    status, is_experiment, rollout_config, plugin_id = row
+    if status in FINISHED:
+        raise StageError("Cette campagne est terminée : son palier ne s'élargit plus.")
+    if is_experiment:
+        raise StageError("Une campagne d'expérimentation vise une cohorte, sans palier à élargir.")
+    current = update_rules.fixed_stage_percent(_as_dict(rollout_config))
+    if current is None:
+        raise StageError("Cette campagne n'a pas de palier fixe : ses paliers horaires s'élargissent seuls.")
+    refusal = f"Palier : indiquez un nombre entier entre {current + 1} et 100."
+    try:
+        new = int(str(percent).strip())
+    except ValueError as e:
+        raise StageError(refusal) from e
+    if not current < new <= 100:
+        raise StageError(refusal)
+    config = update_rules.fixed_stage_config(new)
+    cur.execute("UPDATE campaigns SET rollout_config = %s, updated_at = NOW() WHERE id = %s",
+                (None if config is None else json.dumps(config), campaign_id))
+    return current, new, plugin_id
+
+
 # ── Qui cette campagne sert-elle ? (issue #132) ──────────────────────────────
 
 _REASON_LABELS = {

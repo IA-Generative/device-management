@@ -111,6 +111,20 @@
 </div>
 {% endif %}
 
+{% if stage_to_widen is not none %}
+<form method="post" action="/admin/campaigns/{{ campaign.id }}/widen-stage" class="dm-card"
+      style="margin-top:1rem;padding:1rem;">
+  <label class="dm-label" for="widen-percent">Élargir le palier fixe (actuellement {{ stage_to_widen }} %)</label>
+  <div style="display:flex;gap:0.5rem;align-items:center;">
+    <input class="dm-input" id="widen-percent" type="number" name="percent"
+           min="{{ stage_to_widen + 1 }}" max="100" required style="width:7rem;"> %
+    <button type="submit" class="dm-btn dm-btn--secondary dm-btn--sm">Élargir</button>
+  </div>
+  <p style="font-size:0.8rem;color:#666;margin:0.5rem 0 0 0;">Les postes déjà servis le restent. À 100 %, le palier
+    est retiré : tout le parc est servi, y compris les postes sans adresse.</p>
+</form>
+{% endif %}
+
 <!-- Recent events -->
 <h2 style="font-size: 1.125rem; margin-top: 2rem;">Derniers evenements</h2>
 {% if events %}
