@@ -59,6 +59,7 @@ from .s3 import s3_client
 from .services import api_keys as _api_keys
 from .services import browser_variants as _browser_variants
 from .services import cohort_rules as _cohort_rules
+from .services import flag_rules as _flag_rules
 from .services import health as _health
 from .services import host_bounds as _host_bounds
 from .services import links as _links
@@ -1257,41 +1258,10 @@ def _resolve_feature_flags(cur, *, device_cohort_ids: list[int], plugin_version:
     if not device_cohort_ids:
         return {}
     try:
-        placeholders = ",".join(["%s"] * len(device_cohort_ids))
-        cur.execute(
-            f"""
-            SELECT ff.name, ffo.value, ffo.min_plugin_version, ff.min_plugin_version
-            FROM feature_flag_overrides ffo
-            JOIN feature_flags ff ON ff.id = ffo.feature_id
-            WHERE ffo.cohort_id IN ({placeholders})
-              AND ff.deprecated = false
-              AND ff.plugin_slug IN ('', %s)
-            """,
-            [*device_cohort_ids, plugin_slug or ""],
-        )
-        overrides = cur.fetchall()
+        overrides = _flag_rules.fetch_override_rows(cur, device_cohort_ids, plugin_slug)
     except Exception:
         return {}
-
-    def _gated(min_pv) -> bool:
-        """True si le gate bloque : version inconnue (fail-safe) ou trop vieille."""
-        if not min_pv:
-            return False
-        if not plugin_version:
-            return True
-        return _parse_version_tuple(plugin_version) < _parse_version_tuple(min_pv)
-
-    flags: dict[str, bool] = {}
-    for row in overrides:
-        flag_name, override_val = row[0], bool(row[1])
-        override_min_pv = row[2]
-        flag_min_pv = row[3] if len(row) > 3 else None
-        if _gated(flag_min_pv) or _gated(override_min_pv):
-            continue
-        # false wins entre cohortes: once false, stays false
-        flags[flag_name] = flags.get(flag_name, True) and override_val
-
-    return flags
+    return _flag_rules.override_values(overrides, plugin_version)
 
 
 def _resolve_communications(cur, *, plugin_slug: str, client_uuid: str,
@@ -1333,32 +1303,10 @@ def _resolve_forced_flags(cur, *, plugin_version: str, plugin_slug: str = "") ->
     (plus spécifique, cf. `_resolve_feature_flags`).
     """
     try:
-        cur.execute(
-            """
-            SELECT name, default_value, min_plugin_version
-            FROM feature_flags
-            WHERE default_value IS NOT NULL
-              AND deprecated = false
-              AND plugin_slug IN ('', %s)
-            """,
-            [plugin_slug or ""],
-        )
-        rows = cur.fetchall()
+        rows = _flag_rules.fetch_forced_rows(cur, plugin_slug)
     except Exception:
         return {}
-
-    out: dict[str, bool] = {}
-    for row in rows:
-        name = row[0]
-        forced_val = bool(row[1])
-        flag_min_pv = row[2] if len(row) > 2 else None
-        if flag_min_pv:
-            if not plugin_version:
-                continue
-            if _parse_version_tuple(plugin_version) < _parse_version_tuple(flag_min_pv):
-                continue
-        out[str(name)] = forced_val
-    return out
+    return _flag_rules.forced_values(rows, plugin_version)
 
 
 def _resolve_active_campaign(cur, *, device_cohort_ids: list[int], device_type: str, platform_version: str, plugin_id: int | None = None) -> dict | None:
