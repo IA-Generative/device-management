@@ -7,7 +7,7 @@
 <details style="margin-bottom: 1.5rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;">
   <summary style="cursor: pointer; font-weight: 600;">+ Créer une cohorte</summary>
   <form hx-post="/admin/cohorts" hx-target="#cohort-list" hx-swap="outerHTML"
-        data-refusal-alert
+        data-refusal-alert data-cohort-create
         style="margin-top: 1rem;">
     <div class="dm-form-row">
       <label class="dm-label" for="name">Nom</label>
@@ -61,6 +61,13 @@ document.addEventListener('change', function (e) {
 // Un retour arrière peut restaurer un autre type que celui que le balisage affiche.
 window.addEventListener('pageshow', function () {
   document.querySelectorAll('[data-cohort-type]').forEach(syncCohortType);
+});
+// htmx ne remplace que la liste : le formulaire se vide lui-même après une création réussie.
+document.addEventListener('htmx:afterRequest', function (e) {
+  var form = e.detail.elt;
+  if (!e.detail.successful || !form.matches('[data-cohort-create]')) return;
+  form.reset();
+  syncCohortType(form.querySelector('[data-cohort-type]'));
 });
 </script>
 {% endblock %}
