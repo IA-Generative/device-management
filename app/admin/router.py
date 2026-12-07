@@ -1003,7 +1003,8 @@ def _members_region(request: Request, cur, cohort_id: int, *, flash: str, open_f
 
 
 def _plural(count: int, singular: str, plural: str) -> str:
-    return f"{count} {singular if count == 1 else plural}"
+    # En français, zéro s'accorde au singulier.
+    return f"{count} {singular if count < 2 else plural}"
 
 
 @router.post("/cohorts/{cohort_id}")
@@ -1128,7 +1129,8 @@ async def cohort_remove_members(request: Request, cohort_id: int, mode: str = Fo
             removed, missing = cohorts_svc.remove_addresses(cur, cohort_id, addresses)
             flash = _removed(removed)
             if missing:
-                flash += " Introuvable(s) : " + ", ".join(missing[:10]) + (", …" if len(missing) > 10 else ".")
+                flash += f" {_plural(len(missing), 'adresse introuvable', 'adresses introuvables')} : " \
+                         + ", ".join(missing) + "."
             return removed, flash
     elif mode == "pattern":
         def remove(cur):

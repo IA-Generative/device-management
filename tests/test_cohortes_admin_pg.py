@@ -286,6 +286,16 @@ def test_htmx_removal_answers_the_refreshed_region(base):
     assert f"<code>{_ALICE}</code>" not in res.text and "<code>bob@example.org</code>" in res.text
 
 
+def test_removal_names_every_address_not_found(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [_BOB])
+    missing = [f"absent{i}@example.org" for i in range(12)]
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}/members/remove",
+                {"mode": "addresses", "addresses": "\n".join(missing)})
+    assert res.status_code == 200
+    assert "0 membre retiré." in res.text
+    assert "12 adresses introuvables : " + ", ".join(missing) + "." in res.text
+
+
 def test_empty_address_list_is_refused(base):
     cohort_id = _with_members(base, "it-cohortes-manuelle", [_BOB])
     assert "adresse" in _detail(_post(base, f"/admin/cohorts/{cohort_id}/members/remove",
