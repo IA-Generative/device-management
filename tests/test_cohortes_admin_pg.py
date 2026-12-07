@@ -178,3 +178,13 @@ def test_completing_the_pattern_removes_the_mark(base):
     assert _edit(base, cohort_id, name="it-cohortes-vide", pattern=_PATTERN).status_code == 303
     assert "incomplète" not in _page(base, f"/admin/cohorts/{cohort_id}")
     assert "incomplète" not in _row(_page(base, "/admin/cohorts"), "it-cohortes-vide")
+
+
+def test_htmx_creation_answers_the_list_only(base):
+    _page(base, "/admin/cohorts")
+    res = base.http.post("/admin/cohorts", data={"name": "it-cohortes-htmx"},
+                         headers={"HX-Request": "true"}, follow_redirects=False)
+    assert res.status_code == 200
+    assert 'id="cohort-list"' in res.text and ">it-cohortes-htmx<" in res.text
+    assert "dm-page-title" not in res.text and "<html" not in res.text
+    assert _create_cohort(base, "it-cohortes-sans-htmx").status_code == 303

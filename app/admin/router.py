@@ -880,6 +880,11 @@ async def api_keys_revoke(request: Request, key_pk: int):
         conn.close()
 
 
+def _is_htmx(request: Request) -> bool:
+    """La requête vient de htmx : elle attend un fragment, pas une page entière."""
+    return request.headers.get("HX-Request") == "true"
+
+
 @router.get("/cohorts", response_class=HTMLResponse)
 @require_admin
 async def cohorts_list(request: Request):
@@ -926,6 +931,12 @@ async def cohorts_create(request: Request, name: str = Form(...),
                       payload={"name": name, "type": type},
                       ip=request.client.host if request.client else None)
             conn.commit()
+            # htmx suivrait une redirection vers la page entière et la placerait
+            # dans la liste (#184) : il reçoit la liste seule.
+            if _is_htmx(request):
+                return templates.TemplateResponse(request, "_cohort_list.html", {
+                    "request": request, "cohorts": cohorts_svc.list_cohorts(cur),
+                })
         return RedirectResponse("/admin/cohorts", status_code=303)
     except cohorts_svc.CohortError as e:
         conn.rollback()
