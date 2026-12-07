@@ -57,6 +57,7 @@ from .admin.services import communications as _comms_svc
 from .postgres_queue import PostgresQueue, QueueJob
 from .s3 import s3_client
 from .services import api_keys as _api_keys
+from .services import browser_variants as _browser_variants
 from .services import cohort_rules as _cohort_rules
 from .services import health as _health
 from .services import host_bounds as _host_bounds
@@ -5842,7 +5843,7 @@ def _latest_variant_release(cur, plugin_id: int, variant: str):
             JOIN plugin_version_artifacts pva ON pva.plugin_version_id = pv.id
             JOIN artifacts a ON a.id = pva.artifact_id
             WHERE pv.id = %s AND pv.plugin_id = %s AND pv.status = ANY(%s)
-              AND pva.platform_variant = %s
+              AND lower(pva.platform_variant) = lower(%s)
               AND a.s3_path IS NOT NULL AND a.s3_path <> ''
             LIMIT 1
         """, (gid, plugin_id, list(_PINNABLE_STATUSES), variant))
@@ -5852,7 +5853,7 @@ def _latest_variant_release(cur, plugin_id: int, variant: str):
             FROM plugin_versions pv
             JOIN plugin_version_artifacts pva ON pva.plugin_version_id = pv.id
             JOIN artifacts a ON a.id = pva.artifact_id
-            WHERE pv.plugin_id = %s AND pv.status = 'published' AND pva.platform_variant = %s
+            WHERE pv.plugin_id = %s AND pv.status = 'published' AND lower(pva.platform_variant) = lower(%s)
               AND a.s3_path IS NOT NULL AND a.s3_path <> ''
             ORDER BY pv.published_at DESC NULLS LAST
             LIMIT 1
@@ -5964,12 +5965,13 @@ def catalog_detail(request: Request, slug: str, exp: str | None = None, v: str |
             host_rows = []
             if general:
                 cur.execute("""
-                    SELECT a.s3_path, a.min_host_version, a.max_host_version
+                    SELECT a.s3_path, a.min_host_version, a.max_host_version, pva.platform_variant
                     FROM plugin_versions pv
                     JOIN plugin_version_artifacts pva ON pva.plugin_version_id = pv.id
                     JOIN artifacts a ON a.id = pva.artifact_id
                     WHERE pv.plugin_id = %s AND pv.version = %s
-                      AND (a.min_host_version IS NOT NULL OR a.max_host_version IS NOT NULL)
+                      AND (a.min_host_version IS NOT NULL OR a.max_host_version IS NOT NULL
+                           OR pva.platform_variant LIKE 'chromium-%%' OR pva.platform_variant LIKE 'gecko-%%')
                       AND a.s3_path IS NOT NULL AND a.s3_path <> ''
                     ORDER BY a.id
                 """, (p["id"], general))
@@ -6035,12 +6037,17 @@ def catalog_detail(request: Request, slug: str, exp: str | None = None, v: str |
         device_type = p.get("device_type") or ""
         file_ext = _DEVICE_TYPE_EXT.get(device_type)
         _host = _host_bounds.host_name(device_type)
+        # Extension de navigateur : un bouton par moteur (.crx, .xpi), sinon un par plage d'hôte.
+        # La cible ne se nomme que si la version en sert plusieurs (int et prod sur le même DM).
+        _several_targets = len(_browser_variants.known_targets(r[3] for r in host_rows)) > 1
         host_binaries = sorted(
-            ({"label": _host_bounds.label(_min, _max, _host),
+            ({"label": (_browser_variants.label(_variant, _several_targets)
+                        or _host_bounds.label(_min, _max, _host)),
               "url": f"/catalog/{p['slug']}/download/{os.path.basename(_path)}",
-              "min": _min}
-             for _path, _min, _max in host_rows),
-            key=lambda item: _host_bounds.sort_key(item["min"]))
+              "ext": os.path.splitext(_path)[1].lstrip("."),
+              "min": _min, "variant": _variant or ""}
+             for _path, _min, _max, _variant in host_rows),
+            key=lambda item: (_host_bounds.sort_key(item["min"]), item["variant"]))
 
         updated_at = p.get("updated_at")
         if updated_at:

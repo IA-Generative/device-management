@@ -30,8 +30,15 @@ from app.resilience import retry_transient
 from .. import runtime_config as rcfg
 from ..services import api_keys as api_keys_svc
 from ..services import binaries as binaries_svc
+from ..services import (
+    browser_variants,
+    host_bounds,
+    package_bootstrap,
+    package_config,
+    package_import,
+    update_rules,
+)
 from ..services import github_releases as github_svc
-from ..services import host_bounds, package_bootstrap, package_config, package_import, update_rules
 from ..services.crypto import encrypt_secret, secrets_encryption_available
 from ..services.versions import (
     PRERELEASE_ORDINARY_CODE,
@@ -2741,9 +2748,16 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
             # avec leurs bornes, dès qu'au moins un est borné.
             _binaries = catalog_svc.list_version_binaries(cur, [_v["id"] for _v in versions])
             _host = host_bounds.host_name(plugin.get("device_type"))
+            _is_browser = browser_variants.is_browser(plugin.get("device_type"))
             for _v in versions:
                 _bins = _binaries.get(_v["id"], [])
-                if any(b["min_host_version"] or b["max_host_version"] for b in _bins):
+                if _is_browser:
+                    # Extension de navigateur : un binaire par moteur (.crx, .xpi), toujours listés.
+                    for b in _bins:
+                        b["host_label"] = browser_variants.label(b["platform_variant"]) or "sans variante"
+                    _v["host_binaries"] = _bins
+                    _v["browser_missing"] = browser_variants.missing(b["platform_variant"] for b in _bins)
+                elif any(b["min_host_version"] or b["max_host_version"] for b in _bins):
                     for b in _bins:
                         b["host_label"] = (host_bounds.label(b["min_host_version"], b["max_host_version"], _host)
                                            or f"{_host} : toutes versions")
@@ -2895,6 +2909,9 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
             "request": request, "plugin": plugin, "versions": versions,
             "general_version": general_version,
             "general_coverage": general_coverage,
+            "is_browser": _is_browser,
+            "browser_targets": browser_variants.known_targets(
+                b["platform_variant"] for bins in _binaries.values() for b in bins),
             "bootstrap_notice": _bootstrap_notice, "instance_dm": _instance_dm,
             "stats": stats, "installations": installations,
             "artifacts": artifact_list, "features": features,
@@ -2959,6 +2976,7 @@ async def catalog_plugin_edit(request: Request, plugin_id: int,
                               homepage_url: str = Form(""),
                               support_email: str = Form(""),
                               extension_id: str = Form(""),
+                              gecko_id: str | None = Form(None),
                               publisher: str = Form("DNUM"),
                               visibility: str = Form("public")):
     name = name.strip()
@@ -2969,9 +2987,17 @@ async def catalog_plugin_edit(request: Request, plugin_id: int,
     if extension_id and not _EXTENSION_ID_RE.fullmatch(extension_id):
         return _vers_onglet_edition(plugin_id, erreur="Identifiant d'extension invalide : 64 caractères "
                                                       "au plus, lettres, chiffres et . _ - @ { }")
+    # Champ affiché pour les extensions de navigateur seulement : absent, la valeur ne bouge pas.
+    gecko_id = gecko_id.strip() if isinstance(gecko_id, str) else None
+    if gecko_id and not _EXTENSION_ID_RE.fullmatch(gecko_id):
+        return _vers_onglet_edition(plugin_id, erreur="Identifiant Firefox invalide : 64 caractères "
+                                                      "au plus, lettres, chiffres et . _ - @ { }")
     champs = dict(name=name, description=description, intent=intent, key_features=features,
                   category=category, homepage_url=homepage_url, support_email=support_email,
-                  extension_id=extension_id or None, publisher=publisher, visibility=visibility)
+                  extension_id=extension_id or None,
+                  publisher=publisher, visibility=visibility)
+    if gecko_id is not None:
+        champs["gecko_id"] = gecko_id or None
     # La page affiche le changelog mis en forme en texte, pas le JSON de la colonne : le
     # renvoyer tel quel échouait (colonne JSONB) et faisait perdre TOUTE la modification,
     # nom compris. On ne le réécrit donc que si la personne l'a changé.
@@ -3467,6 +3493,9 @@ async def catalog_deployments_purge(request: Request, plugin_id: int):
         conn.close()
 
 
+UPLOAD_ACTIONS = ("publish_only", "experimental", "deploy")
+
+
 @router.post("/catalog/{plugin_id}/versions/upload")
 @require_admin_or_service_token
 async def catalog_version_upload(request: Request, plugin_id: int):
@@ -3491,7 +3520,7 @@ async def catalog_version_upload(request: Request, plugin_id: int):
         cohort_id = body.get("cohort_id", "")
         percent = body.get("percent", "10")
         emails = body.get("emails", "")
-        action = body.get("action", "deploy")
+        action = body.get("action", "")
         tag = body.get("tag", "")
         hypotheses = body.get("hypotheses", "")
         make_general = body.get("make_general", False)
@@ -3528,7 +3557,7 @@ async def catalog_version_upload(request: Request, plugin_id: int):
         cohort_id = form.get("cohort_id", "")
         percent = form.get("percent", "10")
         emails = form.get("emails", "")
-        action = form.get("action", "deploy")
+        action = form.get("action", "")
         tag = form.get("tag", "")
         hypotheses = form.get("hypotheses", "")
         make_general = form.get("make_general", "")
@@ -3553,6 +3582,10 @@ async def catalog_version_upload(request: Request, plugin_id: int):
 
     if not version:
         raise HTTPException(400, "Missing version")
+    # Pas d'action par défaut : un appel qui l'oubliait créait une campagne vers tous les postes.
+    if action not in UPLOAD_ACTIONS:
+        raise HTTPException(400, "Champ « action » manquant ou inconnu : attendu "
+                                 + ", ".join(UPLOAD_ACTIONS) + ".")
     if len(data) > artifacts_svc.MAX_UPLOAD_SIZE:
         raise HTTPException(400, "Fichier trop volumineux (>100 Mo)")
     # Bornes d'hôte : portées par l'artefact, qui sert alors seulement les postes de
@@ -3560,6 +3593,9 @@ async def catalog_version_upload(request: Request, plugin_id: int):
     # pour coexister avec l'autre binaire du même numéro.
     host = _host_target(min_host_version, max_host_version, platform_variant)
     platform_variant = host["variant"]
+    # Variante de navigateur en minuscules : /updates/{slug}/{cible} la cherche ainsi.
+    if browser_variants.split(platform_variant):
+        platform_variant = platform_variant.lower()
     min_host_version, max_host_version = host["min"] or "", host["max"] or ""
 
     # Branche expérimentale (pull opt-in) : version publiée en 'experimental'
@@ -3582,6 +3618,7 @@ async def catalog_version_upload(request: Request, plugin_id: int):
     # 2. Extract dm-config.json and dm-manifest.json before stripping
     deploy_config_template = None
     dm_manifest = None
+    package_ids: dict = {}
     config_report: list[dict] = []
     try:
         import zipfile as _zf
@@ -3596,6 +3633,9 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                 elif basename in ("dm-manifest.json", "dm_manifest.json"):
                     raw = zf.read(name).decode("utf-8", errors="replace")
                     dm_manifest = json.loads(raw)
+                elif name == "manifest.json":
+                    package_ids = browser_variants.manifest_ids(
+                        json.loads(zf.read(name).decode("utf-8-sig", errors="replace")))
     except Exception:
         pass
 
@@ -3727,6 +3767,13 @@ async def catalog_version_upload(request: Request, plugin_id: int):
                     cur, plugin_version_id=vid, artifact_id=artifact_id,
                     platform_variant=platform_variant,
                 )
+
+            # 5c. Extension de navigateur : /updates/{slug}/{cible}.* doit nommer l'extension par
+            # l'identifiant que le navigateur connaît. Pris dans le paquet s'il manque sur la fiche.
+            if browser_variants.is_browser(plugin.get("device_type")):
+                missing_ids = {k: v for k, v in package_ids.items() if not plugin.get(k)}
+                if missing_ids:
+                    catalog_svc.update_plugin(cur, plugin_id, **missing_ids)
 
             # 6. Store config_template if extracted
             if deploy_config_template:

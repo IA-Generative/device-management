@@ -62,6 +62,11 @@ Les mêmes routes que le jeton de service, pas davantage :
 | `POST /api/campaigns`, `PATCH /api/campaigns/{id}/start\|pause\|resume\|abort` | écriture |
 | `POST /admin/catalog/{id}/versions/upload`, `…/general-version`, `…/general-campaign`, `…/deploy-preview`, `…/candidate-visibility`, `…/versions/{vid}/invite`, `POST /admin/api/catalog/{id}/config-template` | écriture |
 
+`POST /admin/catalog/{id}/versions/upload` exige le champ `action` : `publish_only` (publier sans campagne),
+`experimental` (version d'essai) ou `deploy` (publier et lancer une campagne). Sans lui : 400. Pour une
+extension de navigateur, `platform_variant` range le fichier sous `chromium-<cible>` (.crx) ou
+`gecko-<cible>` (.xpi) : les deux coexistent sous un même numéro.
+
 Une clé bornée à des plugins ne peut écrire que sur les routes qui nomment l'un d'eux. Elle
 est donc refusée sur `/api/artifacts` et sur les routes de campagne, qui n'en nomment aucun.
 
