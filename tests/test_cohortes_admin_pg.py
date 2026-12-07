@@ -508,3 +508,13 @@ def test_auto_name_fits_100_characters(site):
         conn.rollback()
         conn.close()
     assert names == [long_base[:100], long_base[:98] + "-2"]
+
+
+def test_every_form_of_the_cohort_screens_shows_its_refusal(base):
+    cohort_id = _with_members(base, "it-cohortes-manuelle", [("email", _ALICE)])
+    pages = [_page(base, "/admin/cohorts"), _page(base, f"/admin/cohorts/{cohort_id}"),
+             _htmx(base, f"/admin/cohorts/{cohort_id}/members/preview", {"pattern": ".*"}).text]
+    forms = [form for html in pages
+             for form in re.findall(r'<form\b[^>]*hx-(?:post|delete)="/admin/cohorts[^"]*"[^>]*>', html, re.S)]
+    assert len(forms) == 7
+    assert all("data-refusal-alert" in form for form in forms), forms
