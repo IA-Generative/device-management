@@ -95,6 +95,7 @@ jobs:
             tests/test_cohortes_pg.py \
             tests/test_cohortes_admin_pg.py \
             tests/test_campagnes_admin_pg.py \
+            tests/test_fiche_poste_pg.py \
             tests/test_catalog_edition_pg.py \
             tests/test_browser_variants_pg.py
 

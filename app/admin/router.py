@@ -670,14 +670,36 @@ async def device_detail(request: Request, client_uuid: str):
                 raise HTTPException(404, "Appareil non trouve")
             connections = devices_svc.get_device_connections(cur, client_uuid)
             campaign_statuses = devices_svc.get_device_campaign_statuses(cur, client_uuid)
-            device_flags = devices_svc.get_device_flags(cur, client_uuid, device.get("email"))
+            installations = devices_svc.installations(cur, client_uuid)
+            if installations:
+                from app.main import _resolve_device_cohorts
+                profile = os.getenv("DM_CONFIG_PROFILE", "prod").strip().lower()
+                for installation in installations:
+                    cohort_ids = _resolve_device_cohorts(cur, email=installation["email"] or "",
+                                                         client_uuid=client_uuid)
+                    installation.update(devices_svc.installation_view(
+                        cur, installation, cohort_ids=cohort_ids, profile=profile,
+                        template_toggles=_served_template_toggles(cur, installation, profile, client_uuid)))
         return templates.TemplateResponse(request, "device_detail.html", {
             "request": request, "device": device,
             "connections": connections, "campaign_statuses": campaign_statuses,
-            "device_flags": device_flags, "timeago": timeago,
+            "installations": installations, "timeago": timeago,
         })
     finally:
         conn.close()
+
+
+def _served_template_toggles(cur, installation: dict, profile: str, client_uuid: str) -> dict:
+    """Les featureToggles du gabarit que /config sert à cette installation pour ce profil."""
+    from app.main import _apply_catalog_overrides, _apply_overrides, _load_config_template, _substitute_env
+    cfg = _load_config_template(profile, device=installation["device_type"], device_name=installation["slug"],
+                                cur=cur)
+    cfg = _substitute_env(cfg)
+    cfg = _apply_overrides(cfg, profile=profile, device=installation["device_type"], client_uuid=client_uuid)
+    cfg = _apply_catalog_overrides(cfg, plugin_id=installation["plugin_id"], profile=profile, cur=cur)
+    inner = cfg.get("config") if isinstance(cfg.get("config"), dict) else cfg
+    toggles = inner.get("featureToggles") if isinstance(inner, dict) else None
+    return toggles if isinstance(toggles, dict) else {}
 
 
 @router.post("/devices/{client_uuid}/revoke-relay")
