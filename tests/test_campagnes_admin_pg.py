@@ -293,3 +293,16 @@ def test_campaign_page_offers_widening_only_while_possible(site):
     site.sql("UPDATE campaigns SET rollout_config = %s, status = 'completed' WHERE id = %s",
              (json.dumps(update_rules.fixed_stage_config(10)), campaign_id))
     assert "Élargir le palier fixe" not in _page(site, f"/admin/campaigns/{campaign_id}")
+
+
+@pytest.mark.parametrize("status", ["draft", "paused"])
+def test_draft_or_paused_campaign_widens_its_fixed_stage(site, status):
+    campaign_id = _fixed_stage(site, 10)
+    site.sql("UPDATE campaigns SET status = %s WHERE id = %s", (status, campaign_id))
+
+    assert "Élargir le palier fixe (actuellement 10 %)" in _page(site, f"/admin/campaigns/{campaign_id}")
+
+    assert _widen(site, campaign_id, 25).status_code == 303
+    assert _rollout_config(site, campaign_id) == update_rules.fixed_stage_config(25)
+    assert _status(site, "campaigns", campaign_id) == status
+    assert _widen_audit(site, campaign_id) == [{"from": 10, "to": 25, "plugin_id": site.plugin_id}]
