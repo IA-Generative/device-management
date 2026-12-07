@@ -1024,6 +1024,11 @@ async def cohort_update(request: Request, cohort_id: int, name: str = Form(""),
                       payload={"before": before, "after": after},
                       ip=request.client.host if request.client else None)
             conn.commit()
+            if _is_htmx(request):
+                return templates.TemplateResponse(request, "_cohort_header.html", {
+                    "request": request, "cohort": cohorts_svc.get_cohort(cur, cohort_id),
+                    "flash": "Cohorte modifiée.", "oob": True,
+                })
         return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
     except HTTPException:
         conn.rollback()

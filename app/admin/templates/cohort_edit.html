@@ -1,59 +1,12 @@
 {% extends "base.html" %}
 {% block title %}Cohorte {{ cohort.name }}{% endblock %}
 {% block breadcrumb %}
-<div class="dm-breadcrumb">
+<div class="dm-breadcrumb" id="cohort-breadcrumb">
   <a href="/admin/cohorts">Cohortes</a> &rsaquo; {{ cohort.name }}
 </div>
 {% endblock %}
 {% block content %}
-<h1 class="dm-page-title">{{ cohort.name }}</h1>
-
-<div class="dm-grid-2">
-  <div>
-    <table class="dm-table-compact">
-      <tr><th style="width:30%;">Type</th><td><span class="dm-badge dm-badge--info">{{ cohort.type }}</span>
-        {% if cohort.incomplete %}<span class="dm-badge dm-badge--warning">incomplète : {{ cohort.incomplete }}</span>
-        <p style="font-size:0.85rem;color:#666;margin:0.35rem 0 0 0;">Cette cohorte n'admet personne tant que sa configuration manque.{% if cohort.type == 'email_pattern' %} Saisissez son motif ci-dessous.{% elif cohort.type == 'keycloak_group' %} Le ciblage par groupe Keycloak n'est pas encore évalué (#181).{% endif %}</p>{% endif %}
-        {% if cohort.type == 'percentage' %}<span class="dm-badge dm-badge--neutral">retirée</span>
-        <p style="font-size:0.85rem;color:#666;margin:0.35rem 0 0 0;">Le type pourcentage est retiré : cette cohorte n'admet plus personne. Les flags, communications et expérimentations qui la visent ne s'appliquent plus. Pour viser un pourcentage des comptes, déployez avec la cible « pourcentage » : c'est un palier fixe de la campagne.</p>{% endif %}</td></tr>
-      <tr><th>Description</th><td>{{ cohort.description or '-' }}</td></tr>
-      <tr><th>Creee le</th><td>{{ cohort.created_at.strftime('%d/%m/%Y %H:%M') if cohort.created_at else '-' }}</td></tr>
-      {% if cohort.type == 'email_pattern' %}
-      <tr><th>Motif</th><td>{% if cohort.config and cohort.config.pattern %}<code>{{ cohort.config.pattern }}</code> (adresse entière, sans tenir compte de la casse){% else %}-{% endif %}</td></tr>
-      {% else %}
-      <tr><th>Config</th><td><code>{{ cohort.config }}</code></td></tr>
-      {% endif %}
-    </table>
-  </div>
-</div>
-
-{% if cohort.type != 'percentage' %}
-<details style="margin-top: 1rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;"
-         {% if cohort.incomplete %}open{% endif %}>
-  <summary style="cursor: pointer; font-weight: 600;">Modifier la cohorte</summary>
-  <form method="post" action="/admin/cohorts/{{ cohort.id }}" style="margin-top: 0.5rem;">
-    <div class="dm-form-row">
-      <label class="dm-label" for="edit-name">Nom</label>
-      <input class="dm-input" id="edit-name" name="name" required maxlength="100" value="{{ cohort.name }}">
-    </div>
-    <div class="dm-form-row">
-      <label class="dm-label" for="edit-description">Description</label>
-      <input class="dm-input" id="edit-description" name="description" value="{{ cohort.description or '' }}">
-    </div>
-    {% if cohort.type == 'email_pattern' %}
-    <div class="dm-form-row">
-      <label class="dm-label" for="edit-pattern">Motif d'adresse</label>
-      <input class="dm-input" id="edit-pattern" name="pattern" required maxlength="255"
-             value="{{ cohort.config.pattern if cohort.config and cohort.config.pattern else '' }}">
-      <p class="dm-help" style="font-size: 0.85rem; color: #666; margin-top: 0.35rem;">
-        Expression régulière qui doit couvrir l'adresse entière, sans tenir compte de la casse.
-      </p>
-    </div>
-    {% endif %}
-    <button type="submit" class="dm-btn dm-btn--primary dm-btn--sm">Enregistrer</button>
-  </form>
-</details>
-{% endif %}
+{% include "_cohort_header.html" %}
 
 <h2 style="font-size: 1.125rem; margin-top: 2rem;">Utilisée par</h2>
 {% if usage.campaigns or usage.communications or usage.overrides %}

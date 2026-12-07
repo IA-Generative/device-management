@@ -192,6 +192,18 @@ def test_edit_refuses_a_taken_name(base):
     assert _count(base, "it-cohortes-b") == 1
 
 
+def test_htmx_edit_answers_the_refreshed_header(base):
+    cohort_id = _insert(base, "it-cohortes-motif", "email_pattern", {"pattern": _PATTERN})
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}",
+                {"name": "it-cohortes-motif-2", "description": "", "pattern": r".*@x\.fr"})
+    assert res.status_code == 200, res.text
+    assert 'id="cohort-header"' in res.text and "<html" not in res.text
+    assert res.text.count('class="dm-page-title"') == 1 and ">it-cohortes-motif-2</h1>" in res.text
+    assert "Cohorte modifiée." in res.text and r"<code>.*@x\.fr</code>" in res.text
+    assert re.search(r'id="cohort-breadcrumb" hx-swap-oob="true">[^<]*<a[^>]*>Cohortes</a> &rsaquo; '
+                     r"it-cohortes-motif-2", res.text)
+
+
 def test_editing_a_missing_cohort_is_404(base):
     assert _edit(base, _missing_id(base), name="it-cohortes-x").status_code == 404
 
@@ -516,5 +528,5 @@ def test_every_form_of_the_cohort_screens_shows_its_refusal(base):
              _htmx(base, f"/admin/cohorts/{cohort_id}/members/preview", {"pattern": ".*"}).text]
     forms = [form for html in pages
              for form in re.findall(r'<form\b[^>]*hx-(?:post|delete)="/admin/cohorts[^"]*"[^>]*>', html, re.S)]
-    assert len(forms) == 7
+    assert len(forms) == 8
     assert all("data-refusal-alert" in form for form in forms), forms
