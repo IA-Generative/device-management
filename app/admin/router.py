@@ -898,20 +898,25 @@ async def cohorts_list(request: Request):
 @require_admin
 async def cohorts_create(request: Request, name: str = Form(...),
                          type: str = Form("manual"), description: str = Form(""),
-                         members: str = Form("")):
-    # Les autres types exigent une configuration que cet écran ne saisit pas :
-    # créés ici, ils n'admettaient personne.
-    if type != "manual":
-        raise HTTPException(400, "Cet écran ne crée que des cohortes manuelles.")
+                         members: str = Form(""), pattern: str = Form("")):
+    # Le groupe Keycloak exige une configuration que cet écran ne saisit pas
+    # encore (#181) : créé ici, il n'admettrait personne.
+    if type not in cohorts_svc.CREATABLE_TYPES:
+        raise HTTPException(400, "Cet écran crée des cohortes manuelles ou par motif d'adresse.")
     try:
+        name = cohorts_svc.clean_name(name)
+        config = cohorts_svc.pattern_config(pattern) if type == "email_pattern" else None
         parsed_members = cohorts_svc.parse_member_lines(members)
-    except cohorts_svc.MemberError as e:
+    except (cohorts_svc.CohortError, cohorts_svc.MemberError) as e:
         raise HTTPException(400, str(e)) from e
+    if parsed_members and type != "manual":
+        raise HTTPException(400, "Une cohorte par motif d'adresse n'a pas de membres : "
+                                 "le motif décide qui en fait partie.")
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             cohort_id = cohorts_svc.create_cohort(
-                cur, name=name, description=description, type=type,
+                cur, name=name, description=description, type=type, config=config,
             )
             cohorts_svc.add_members(cur, cohort_id, parsed_members)
 
@@ -922,6 +927,9 @@ async def cohorts_create(request: Request, name: str = Form(...),
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse("/admin/cohorts", status_code=303)
+    except cohorts_svc.CohortError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
     except Exception as e:
         conn.rollback()
         logger.error("cohort create failed: %s", e)

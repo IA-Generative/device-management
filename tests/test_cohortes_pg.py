@@ -544,7 +544,7 @@ def test_cohort_page_shows_every_ignored_member_and_still_the_latest_addresses(b
 
 def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
     form = _page(base, "/admin/cohorts").split('hx-post="/admin/cohorts"')[1].split("</form>")[0]
-    assert 'name="type"' not in form
+    assert re.findall(r'<option value="([a-z_]+)"', form) == ["manual", "email_pattern"]
     assert 'name="name"' in form and 'name="members"' in form
 
     assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
@@ -552,7 +552,7 @@ def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
     assert _members_shown(base, _cohort_id(base, "it-cohortes-saisie")) == {("email", _ALICE)}
 
 
-@pytest.mark.parametrize("type", ["percentage", "email_pattern", "keycloak_group", "inconnu"])
+@pytest.mark.parametrize("type", ["percentage", "keycloak_group", "inconnu"])
 def test_cohort_of_another_type_is_refused_and_nothing_is_created(base, type):
     res = _create_cohort(base, "it-cohortes-refusee", type=type, members=_ALICE)
     assert res.status_code == 400

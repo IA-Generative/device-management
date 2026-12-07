@@ -67,13 +67,54 @@ def get_ignored_members(cur, cohort_id: int) -> list[dict]:
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
 
 
+# Types qu'un formulaire de l'écran Cohortes crée : le groupe Keycloak attend
+# l'issue #181, le pourcentage est retiré.
+CREATABLE_TYPES = ("manual", "email_pattern")
+NAME_MAX_LENGTH = 100
+_UNIQUE_VIOLATION = "23505"
+
+
+class CohortError(ValueError):
+    """Saisie refusée par l'écran Cohortes ; le message est montré tel quel."""
+
+
+def clean_name(name) -> str:
+    """Le nom d'une cohorte sans espaces autour ; CohortError s'il est vide ou trop long."""
+    name = str(name or "").strip()
+    if not name:
+        raise CohortError("Nom de la cohorte : saisissez un nom.")
+    if len(name) > NAME_MAX_LENGTH:
+        raise CohortError(f"Nom de la cohorte : {NAME_MAX_LENGTH} caractères au plus.")
+    return name
+
+
+def pattern_config(pattern) -> dict:
+    """La config d'une cohorte par motif d'adresse ; CohortError si `/config` ne saurait pas l'évaluer."""
+    refusal = cohort_rules.pattern_refusal(pattern)
+    if refusal:
+        raise CohortError(refusal)
+    return {"pattern": str(pattern).strip()}
+
+
+def _taken_name(error: Exception, name: str) -> CohortError | None:
+    if getattr(error, "pgcode", None) == _UNIQUE_VIOLATION:
+        return CohortError(f"Une cohorte porte déjà ce nom : {name}.")
+    return None
+
+
 def create_cohort(cur, *, name: str, description: str, type: str,
                   config: dict = None) -> int:
-    cur.execute("""
-        INSERT INTO cohorts (name, description, type, config)
-        VALUES (%s, %s, %s, %s)
-        RETURNING id
-    """, (name, description, type, json.dumps(config or {})))
+    try:
+        cur.execute("""
+            INSERT INTO cohorts (name, description, type, config)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id
+        """, (name, description, type, json.dumps(config or {})))
+    except Exception as e:
+        taken = _taken_name(e, name)
+        if taken:
+            raise taken from e
+        raise
     return cur.fetchone()[0]
 
 
