@@ -125,13 +125,27 @@ def test_refusal_detail_is_readable(site):
                       "Créez une nouvelle campagne.")
 
 
+def _action_form(html: str, campaign_id: int, action: str) -> str:
+    """La balise ouvrante du formulaire qui lance `action` sur la campagne, quel que soit l'ordre des attributs."""
+    [tag] = re.findall(rf'<form\b[^>]*hx-post="/admin/campaigns/{campaign_id}/{action}"[^>]*>', html)
+    return tag
+
+
 def test_campaign_page_actions_show_their_refusal(site):
     _general(site)
     [(campaign_id,)] = site.sql("SELECT id FROM campaigns WHERE plugin_id = %s AND status = 'active'",
                                 (site.plugin_id,))
     html = _page(site, f"/admin/campaigns/{campaign_id}")
     for action in ("pause", "complete", "rollback"):
-        assert re.search(rf'hx-post="/admin/campaigns/{campaign_id}/{action}"\s+data-refusal-alert', html), action
+        assert "data-refusal-alert" in _action_form(html, campaign_id, action), action
+
+
+@pytest.mark.parametrize("status, actions", [("draft", ["activate"]), ("paused", ["resume", "rollback"])])
+def test_campaign_page_actions_of_other_statuses_show_their_refusal(site, status, actions):
+    campaign_id = _campaign(site, status)
+    html = _page(site, f"/admin/campaigns/{campaign_id}")
+    for action in actions:
+        assert "data-refusal-alert" in _action_form(html, campaign_id, action), action
 
 
 def _communication(site, status: str) -> int:

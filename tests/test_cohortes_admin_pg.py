@@ -59,6 +59,14 @@ def _row(html: str, name: str) -> str:
     return row
 
 
+def _edit_form(html: str, cohort_id: int) -> tuple[list[str], str]:
+    """Les attributs du <details> qui contient le formulaire d'édition, et ce formulaire jusqu'à </form>."""
+    [(attrs, body)] = [(a, b) for a, b in re.findall(r"<details\b([^>]*)>(.*?)</details>", html, re.S)
+                       if f'hx-post="/admin/cohorts/{cohort_id}"' in b]
+    [form] = re.findall(rf'<form\b[^>]*hx-post="/admin/cohorts/{cohort_id}"[^>]*>(.*?)</form>', body, re.S)
+    return attrs.split(), form
+
+
 def _edit(site, cohort_id: int, **fields):
     _page(site, "/admin/cohorts")     # pose la session d'administration
     return site.http.post(f"/admin/cohorts/{cohort_id}", data=fields, follow_redirects=False)
@@ -222,6 +230,31 @@ def test_completing_the_pattern_removes_the_mark(base):
     assert _edit(base, cohort_id, name="it-cohortes-vide", pattern=_PATTERN).status_code == 303
     assert "incomplète" not in _page(base, f"/admin/cohorts/{cohort_id}")
     assert "incomplète" not in _row(_page(base, "/admin/cohorts"), "it-cohortes-vide")
+
+
+def test_incomplete_pattern_cohort_opens_its_edit_form_and_completing_it_clears_the_mark(base):
+    cohort_id = _insert(base, "it-cohortes-vide", "email_pattern", {})
+    attrs, form = _edit_form(_page(base, f"/admin/cohorts/{cohort_id}"), cohort_id)
+    assert "open" in attrs
+    assert set(re.findall(r'\sname="([^"]+)"', form)) == {"name", "description", "pattern"}
+
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}",
+                {"name": "it-cohortes-vide", "description": "", "pattern": _PATTERN})
+    assert res.status_code == 200, res.text
+    assert "incomplète" not in _page(base, f"/admin/cohorts/{cohort_id}")
+
+
+def test_manual_cohort_edit_form_has_no_pattern_field(base):
+    cohort_id = _insert(base, "it-cohortes-manuelle", "manual", {})
+    _, form = _edit_form(_page(base, f"/admin/cohorts/{cohort_id}"), cohort_id)
+    assert set(re.findall(r'\sname="([^"]+)"', form)) == {"name", "description"}
+
+
+def test_percentage_cohort_has_no_edit_form(base):
+    cohort_id = _insert(base, "it-cohortes-retiree", "percentage", {"percentage": 10})
+    html = _page(base, f"/admin/cohorts/{cohort_id}")
+    assert f'hx-delete="/admin/cohorts/{cohort_id}"' in html
+    assert re.search(rf'<form\b[^>]*hx-post="/admin/cohorts/{cohort_id}"', html) is None
 
 
 def test_htmx_creation_answers_the_list_only(base):
@@ -406,9 +439,9 @@ def _communication(site, title: str, status: str, cohort_id: int) -> int:
     return comm_id
 
 
-def _override(site, cohort_id: int, value: bool = True) -> int:
-    [(flag,)] = site.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES ('it_cohortes_pilote', %s) "
-                         "RETURNING id", (_SLUG,))
+def _override(site, cohort_id: int, value: bool = True, name: str = "it_cohortes_pilote") -> int:
+    [(flag,)] = site.sql("INSERT INTO feature_flags (name, plugin_slug) VALUES (%s, %s) RETURNING id",
+                         (name, _SLUG))
     site.sql("INSERT INTO feature_flag_overrides (feature_id, cohort_id, value) VALUES (%s, %s, %s)",
              (flag, cohort_id, value))
     return flag
@@ -427,12 +460,22 @@ def test_usage_block_lists_what_targets_the_cohort(owned):
     _override(owned, cohort_id)
 
     html = _page(owned, f"/admin/cohorts/{cohort_id}")
-    usage = html[html.index("Utilisée par"):]
-    assert "it-cohortes-campagne" in usage and "active" in usage
-    assert "it-cohortes-annonce" in usage and "brouillon" in usage
-    assert "it_cohortes_pilote" in usage and "activé" in usage
+    assert "<td>active</td>" in _row(html, "it-cohortes-campagne")
+    assert "<td>brouillon</td>" in _row(html, "it-cohortes-annonce")
+    assert "<td>activé</td>" in _row(html, f"{_SLUG} / it_cohortes_pilote")
     assert re.search(r'hx-delete="/admin/cohorts/\d+"[^>]*data-refusal-alert', html)
     assert 'hx-confirm="Supprimer cette cohorte ? 1 surcharge de flag sera supprimée avec elle."' in html
+
+
+def test_delete_confirmation_counts_every_override_and_says_each_value(owned):
+    cohort_id = _insert(owned, "it-cohortes-manuelle", "manual", {})
+    _override(owned, cohort_id, value=True)
+    _override(owned, cohort_id, value=False, name="it_cohortes_autre")
+
+    html = _page(owned, f"/admin/cohorts/{cohort_id}")
+    assert 'hx-confirm="Supprimer cette cohorte ? 2 surcharges de flag seront supprimées avec elle."' in html
+    assert "<td>activé</td>" in _row(html, f"{_SLUG} / it_cohortes_pilote")
+    assert "<td>désactivé</td>" in _row(html, f"{_SLUG} / it_cohortes_autre")
 
 
 def test_unused_cohort_says_nothing_targets_it(owned):
