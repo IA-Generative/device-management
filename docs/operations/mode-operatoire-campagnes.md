@@ -258,8 +258,8 @@ Le palier reste à n % tant qu'on ne l'élargit pas (§6.3).
 
 Une campagne à palier fixe est une campagne ordinaire : activée, elle remplace la campagne ordinaire en
 cours du plugin (§5), et les postes hors du palier gardent la version qu'ils ont. Pour proposer une
-version à des testeurs pendant que le reste du parc garde la sienne, utiliser un bras d'expérimentation
-(§3.3).
+version à des testeurs pendant que le reste du parc continue de recevoir la version générale, utiliser
+un bras d'expérimentation (§3.3).
 
 ### 3.2 Campagne de feature toggle
 
@@ -375,29 +375,34 @@ tail -f ~/log.txt | grep -i "update\|enrich\|campaign"
 ## 5. Activer la campagne
 
 Le bouton « Activer » de la page de la campagne est le chemin recommandé : il applique la règle de
-remplacement ci-dessous. Activée en SQL, une campagne ordinaire ne clôt pas les autres campagnes
-ordinaires du plugin, et deux campagnes ordinaires actives ne se partagent pas les postes : `/config`
-en retient une par poste, puis applique son palier. Une campagne à palier fixe l'emporterait alors
-pour tous les postes, et ceux hors du palier ne recevraient rien, pas même l'autre campagne.
-En SQL, clore donc les autres campagnes ordinaires du plugin dans le même geste :
+remplacement de l'écran et de l'API. Activée en SQL, une campagne ordinaire ne clôt pas les autres
+campagnes ordinaires du plugin. Deux campagnes ordinaires actives ne se partagent pas les postes :
+`/config` en retient une par poste, selon la précédence du §3.3, puis applique son palier. L'autre ne
+sert alors personne, alors que sa page compte encore des postes éligibles, et un poste hors du palier
+de la campagne retenue ne reçoit rien. Pour obtenir l'état que donne l'écran, une seule campagne
+ordinaire active, clore les autres dans la même transaction :
 
 ```sql
 -- Uniquement après validation complète
+BEGIN;
 UPDATE campaigns
 SET status = 'active', updated_at = NOW()
 WHERE id = <campaign_id>;
 
--- Une campagne ordinaire remplace les autres campagnes ordinaires du plugin, comme à l'écran
+-- Campagne ordinaire seulement (pas une expérimentation) : elle remplace les autres campagnes
+-- ordinaires du plugin, et les anciennes campagnes sans plugin, comme le bouton « Activer »
 UPDATE campaigns
 SET status = 'completed', updated_at = NOW()
-WHERE plugin_id = <plugin_id> AND id <> <campaign_id>
+WHERE (plugin_id = <plugin_id> OR plugin_id IS NULL) AND id <> <campaign_id>
   AND type = 'plugin_update' AND COALESCE(is_experiment, false) = false
   AND status IN ('active', 'paused');
+COMMIT;
 ```
 
 Exception : une campagne dont l'artefact sert une plage de versions d'hôte disjointe (le paquet
 Thunderbird 31 face au paquet Thunderbird 60) reste active ; l'exclure de la seconde requête par son id.
-Une campagne d'expérimentation (§3.3) n'est jamais close par ces requêtes.
+Une campagne d'expérimentation (§3.3) n'est jamais close par la seconde requête ; pour activer un bras,
+ne jouer que la première.
 
 **Vérifier immédiatement :**
 
