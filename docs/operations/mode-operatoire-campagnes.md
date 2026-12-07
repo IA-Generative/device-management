@@ -142,20 +142,12 @@ change. Mettre `DM_GITHUB_POLL_INTERVAL=0` coupe le relevé périodique sur un s
 
 ## 2. Créer et gérer les cohortes
 
-L'écran « Cohortes » de l'administration ne crée que des cohortes manuelles (§2.1), et y enregistre chaque ligne comme une adresse : une ligne sans `@` fait refuser toute la saisie. Les autres types se créent en SQL, comme ci-dessous. Le pourcentage n'est plus une cohorte : c'est un palier de la campagne (§2.2, §3.1), que pose l'assistant de déploiement.
+L'écran « Cohortes » de l'administration crée deux types : la cohorte manuelle, qui est une liste d'adresses (§2.1), et la cohorte par motif d'adresse (§2.2). Chaque ligne d'une cohorte manuelle s'enregistre comme une adresse : une ligne sans `@` fait refuser toute la saisie. Les cohortes par groupe Keycloak se créent encore en SQL (§2.4). Le pourcentage n'est plus une cohorte : c'est un palier de la campagne (§2.3, §3.1), que pose l'assistant de déploiement.
 
-### 2.1 Cohorte manuelle (liste d'emails)
+### 2.1 Cohorte manuelle (liste d'adresses)
 
-```sql
-INSERT INTO cohorts (name, description, type, config)
-VALUES ('pilotes-dsi', 'Équipe DSI — tests internes', 'manual', '{}');
--- noter id : <cohort_id>
-
-INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value)
-VALUES
-  (<cohort_id>, 'email', 'alice@example.com'),
-  (<cohort_id>, 'email', 'bob@example.com');
-```
+Écran « Cohortes » : « + Créer une cohorte », type « Manuelle : une liste d'adresses », une adresse par ligne
+dans « Membres ». Les membres s'ajoutent ensuite depuis la page de la cohorte (« + Ajouter des membres »).
 
 Un membre est une adresse, comparée sans tenir compte de la casse : deux installations de la même
 personne reçoivent la même chose. Un membre `client_uuid` n'admet plus personne. La migration 016
@@ -164,7 +156,22 @@ personne reçoivent la même chose. Un membre `client_uuid` n'admet plus personn
 ligne `cohort.uuid_members_replaced`, avec le nombre de membres remplacés et restés. La page de la
 cohorte affiche les autres avec la mention « ignoré », et il reste à y ajouter l'adresse de la personne.
 
-### 2.2 Cohorte pourcentage (retirée)
+### 2.2 Cohorte par motif d'adresse
+
+Écran « Cohortes » : « + Créer une cohorte », type « Motif d'adresse : une expression régulière », puis le motif.
+
+- Expression régulière Python, sans tenir compte de la casse. Elle doit couvrir l'adresse entière :
+  `.*@interieur\.gouv\.fr` admet `agent@interieur.gouv.fr`, mais pas `agent@interieur.gouv.fr.autre.com`.
+- L'adresse est comparée sans espaces autour. Une adresse vide n'est couverte par aucun motif.
+- 255 caractères au plus. Un motif vide, trop long ou qui ne compile pas est refusé (400).
+- `/config` et les comptes de l'administration appliquent la même règle.
+
+> **Changement de règle.** Un motif était ancré au début seulement : `.*@x\.fr` admettait aussi
+> `bob@x.fr.autre.com`, et `alice` admettait toute adresse commençant par `alice`. Un motif qui visait un
+> préfixe se termine désormais par `.*` (par exemple `alice.*`). Les motifs déjà enregistrés sont relus avec
+> cette règle.
+
+### 2.3 Cohorte pourcentage (retirée)
 
 Le type `percentage` est retiré : plus rien ne le crée, et le serveur ne l'évalue plus. Une cohorte de ce
 type restée en base n'admet personne, sans WARNING dans les journaux. L'écran « Cohortes » l'affiche
@@ -197,7 +204,7 @@ jusqu'à 20 % du parc.
 
 Le pourcentage s'exprime désormais comme palier fixe de la campagne : création au §3.1, élargissement au §6.3.
 
-### 2.3 Cohorte groupe Keycloak
+### 2.4 Cohorte groupe Keycloak
 
 ```sql
 INSERT INTO cohorts (name, description, type, config)
@@ -211,10 +218,47 @@ VALUES (
 ```
 
 > **Config illisible.** Une cohorte dont `config` ne se lit pas pour son type (`pattern` absent ou non
-> compilable, `group_name` absent ou vide) n'admet personne. Le serveur la laisse de côté, journalise un
+> compilable, `group_name` absent ou vide) n'admet personne. L'écran la marque « incomplète : <raison> » dans la
+> liste et sur sa page (motif manquant, motif invalide, groupe manquant, configuration illisible). Le serveur la
+> laisse de côté, journalise un
 > WARNING `cohort <id> (<nom>, type <type>) ignored: <raison>` (au plus une fois toutes les 10 minutes par
 > cohorte, par raison et par processus) et évalue les autres cohortes normalement. Une cohorte `percentage`
-> n'est pas concernée : son type n'est plus lu, elle n'admet personne sans rien journaliser (§2.2).
+> n'est pas concernée : son type n'est plus lu, elle n'admet personne sans rien journaliser (§2.3).
+
+### 2.5 Modifier, retirer des membres, supprimer
+
+**Modifier.** Page de la cohorte, « Modifier la cohorte » : le nom (unique, 100 caractères au plus), la
+description et, pour une cohorte par motif d'adresse, son motif. Le type ne change jamais. Une cohorte en
+pourcentage ne se modifie pas, elle se supprime. Chaque modification est tracée (`cohort.update`, avec l'état
+avant et après).
+
+**Membres.** Seule une cohorte manuelle reçoit des membres : en ajouter à une autre répond 409. Le retrait se
+fait sur la page de la cohorte, dans « Retirer des membres » :
+
+- « Adresses » : une adresse par ligne, sans tenir compte de la casse. Le retrait est immédiat ; le message
+  donne le nombre d'adresses retirées et les adresses introuvables.
+- « Motif » : « Aperçu » liste les adresses que le motif couvre et leur nombre ; « Retirer ces n membres »
+  les retire. Le motif est évalué de nouveau à la confirmation. Les lignes désignées par un identifiant
+  d'installation (« ignoré ») ne sont jamais touchées par un motif.
+- Les cases à cocher de la liste et « Retirer la sélection (n) » retirent exactement les lignes cochées,
+  « ignoré » compris.
+
+Le retrait est possible sur tout type de cohorte qui a des membres, et tracé (`cohort.remove_members`, avec le
+nombre et le mode).
+
+**Utilisée par.** La page de la cohorte liste les campagnes et communications qui la visent, avec leur statut,
+et les surcharges de flag, avec le flag et la valeur.
+
+**Suppression.** Refusée (409, le message nomme les campagnes et communications concernées) tant qu'une
+campagne ou une communication en brouillon, active ou en pause la vise. Sinon :
+
+- les campagnes terminées (`completed`, `rolled_back`) et les communications terminées (`completed`,
+  `expired`) qui la visaient n'en visent plus aucune ;
+- ses surcharges de flag sont supprimées avec elle (la confirmation annonce leur nombre) ;
+- le journal reçoit `cohort.delete`, écrit après la suppression, avec le nom de la cohorte, les identifiants
+  des campagnes et communications détachées et les surcharges supprimées.
+
+Une cohorte inexistante répond 404, sans journal.
 
 ---
 
@@ -296,7 +340,7 @@ VALUES (<flag_id>, <cohort_all_id>, false, NULL);
 > général : créer/activer l'une ne complète PAS l'autre. On peut donc pousser une
 > future version main (RC) à une cohorte de testeurs pendant que le stable continue
 > de tourner. Utiliser une cohorte **manuelle / email_pattern**. Le type `percentage` est retiré
-> (§2.2) : le formulaire de campagne et `POST /api/campaigns` refusent une campagne d'expérimentation
+> (§2.3) : le formulaire de campagne et `POST /api/campaigns` refusent une campagne d'expérimentation
 > qui ne vise pas une cohorte existante, ou qui vise une cohorte `percentage`, quel que soit son statut
 > (400, avec le message de l'assistant). Le SQL ci-dessous n'a pas ce contrôle.
 
@@ -341,6 +385,14 @@ Comportement à connaître :
 - **Portée de l'auto-complétion.** Une nouvelle **release générale** supersede toutes les
   campagnes non-expé du plugin (comme avant) mais laisse les expés. Une nouvelle **expé**
   ne remplace que l'expé active du **même plugin + même cohorte** (re-déploiement d'un bras).
+- **Cohorte créée d'office.** Un déploiement (campagne ordinaire ou d'expérimentation) vers une liste
+  d'adresses crée une cohorte manuelle nommée `auto-<device_type>-<version>-manual` par l'assistant de
+  déploiement, ou `auto-<device_type>-<version>-<environnement>-manual` depuis le catalogue. Si ce nom est pris,
+  le premier libre parmi `-2`, `-3`… est utilisé, tronqué à 100 caractères. Un second déploiement
+  d'expérimentation de la même version vers une liste crée donc une seconde cohorte et un second bras : les
+  deux restent actifs, chacun épingle la version pour sa cohorte, et un poste dans les deux cohortes ne reçoit
+  que la version de la campagne retenue (précédence ci-dessus). « Ajouter à la cohorte » (§9 bis) ajoute les
+  adresses à la cohorte de la plus récente des campagnes d'essai actives de la version.
 
 ```sql
 -- Terminer un bras d'expérimentation (revient au stable pour cette cohorte)
@@ -384,6 +436,12 @@ tail -f ~/log.txt | grep -i "update\|enrich\|campaign"
 
 ## 5. Activer la campagne
 
+Une campagne terminée (`completed`) ou annulée (`rolled_back`) ne se réactive pas et ne se met pas en pause :
+elle ne passe qu'à l'autre statut terminé. Toute autre transition (activer, mettre en pause, reprendre,
+démarrer) répond 409 sur chaque route : page de la campagne, écran de déploiement, onglet « Déploiements » du
+catalogue, API. Les communications suivent la même règle (`completed` ↔ `expired`). Le SQL d'activation plus
+bas n'agit que sur une campagne en brouillon ou en pause.
+
 Le bouton « Activer » de la page de la campagne est le chemin recommandé : il applique la règle de
 remplacement de l'écran et de l'API. Activée en SQL, une campagne ordinaire ne clôt pas les autres
 campagnes ordinaires du plugin. Deux campagnes ordinaires actives ne se partagent pas les postes :
@@ -397,7 +455,7 @@ ordinaire active, clore les autres dans la même transaction :
 BEGIN;
 UPDATE campaigns
 SET status = 'active', updated_at = NOW()
-WHERE id = <campaign_id>;
+WHERE id = <campaign_id> AND status IN ('draft', 'paused');
 
 -- Campagne ordinaire seulement (pas une expérimentation) : elle remplace les autres campagnes
 -- ordinaires du plugin, et les anciennes campagnes sans plugin, comme le bouton « Activer »
@@ -468,7 +526,17 @@ ORDER BY last_contact_at DESC;
 
 ### 6.3 Élargir progressivement
 
-Un palier fixe ne s'élargit pas avec le temps (§3.1). Pour le faire passer à 25 %, puis le retirer et
+Sur la page de la campagne, le formulaire « Élargir le palier fixe (actuellement n %) » élargit un palier fixe.
+Il est proposé pour une campagne en brouillon, active ou en pause, dont le palier est fixe et qui n'est pas une
+expérimentation. La valeur doit être un entier strictement supérieur au palier actuel et au plus égal à 100.
+Les postes déjà servis le restent, puisque le tirage porte sur l'adresse. À 100 %, le palier est retiré et tout
+le parc est servi, y compris les postes sans adresse.
+
+Sont refusés, sans rien changer : une valeur inférieure ou égale à l'actuelle, une valeur au-delà de 100, une
+campagne à paliers horaires, une expérimentation et une campagne terminée. L'élargissement est tracé
+(`campaign.widen_stage`, avec l'ancien et le nouveau palier, et le plugin).
+
+Un palier fixe ne s'élargit pas avec le temps (§3.1). En SQL, pour le faire passer à 25 %, puis le retirer et
 servir tout le parc :
 
 ```sql
@@ -493,7 +561,7 @@ SELECT id, name, rollout_config FROM campaigns WHERE id = <campaign_id>;
 Les deux valeurs (25 ici) doivent être le même nombre : `fixed_percent` et le `percent` du palier. Les postes
 déjà servis restent servis, puisque le rang d'une adresse ne bouge pas. Un poste sans adresse n'est servi
 qu'une fois le palier retiré. Un déploiement progressif (paliers temporisés) s'élargit seul et n'a pas
-besoin de cette recette. Le contrôle de l'écran pour élargir un palier fixe est prévu (#180) ; il n'existe pas encore.
+besoin de cette recette.
 
 ---
 

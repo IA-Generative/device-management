@@ -75,6 +75,10 @@ pas une cohorte existante, quel que soit son statut, ainsi que toute campagne, d
 qui vise une cohorte `percentage` (type retiré) : 400, avec
 `{"ok": false, "error": "<message>"}`.
 
+`PATCH /api/campaigns/{id}/start`, `pause` et `resume` sur une campagne terminée (`completed` ou
+`rolled_back`) répondent 409, avec `{"ok": false, "error": "<message>", "code": "campaign_finished"}`.
+`abort` d'une campagne `completed` reste accepté : elle passe à `rolled_back`.
+
 L'API ne fait pas tout ce que fait l'interface : cohortes, communications, bascules de
 fonctions et gestion des clés restent à l'écran.
 

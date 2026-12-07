@@ -52,7 +52,8 @@ dans `/config` :
   aussi à la création ; changement audité (`flag.update`).
 - **Override de cohorte** (page détail) : valeur + `min_plugin_version` optionnelle.
   Entre cohortes contradictoires, **false gagne**. L'override prime sur le profil du
-  template — c'est le kill-switch.
+  template — c'est le kill-switch. Supprimer la cohorte supprime ses overrides avec elle ; la
+  confirmation annonce combien.
 - **Supprimer un flag** : bouton « Supprimer » (purge le flag ET ses overrides,
   audité `flag.delete`). Réservé aux orphelins vérifiés ou aux erreurs de saisie.
 
@@ -64,6 +65,20 @@ dans `/config` :
   /config**, remplacé en bloc (persiste offline).
 - État effectif = base ⊕ override, recalculé à chaque lecture. Un flag imposé par le
   DM reste prioritaire sur le choix utilisateur tant que l'override est présent.
+
+## Fiche d'un poste : cohortes et flags servis
+
+L'onglet « Cohortes et flags » de la fiche d'un poste montre, pour chaque plugin installé
+(avec sa version et l'adresse retenue par `/config`) :
+
+- les cohortes qui admettent cette adresse ;
+- pour chaque flag, la valeur que `/config` sert et sa source : « gabarit, profil X » (X : `DM_CONFIG_PROFILE`,
+  `prod` par défaut), « forcé par l'admin » ou « surcharge de la cohorte X » ;
+- les couches écartées et pourquoi : version minimale du flag ou de la surcharge, ou une autre cohorte
+  qui désactive le flag.
+
+Le calcul est celui de `/config` (`app/services/flag_rules.py`). Un plugin qui demande un autre profil
+peut recevoir une autre valeur du gabarit.
 
 ## Pièges connus
 
