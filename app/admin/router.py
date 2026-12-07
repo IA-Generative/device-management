@@ -956,6 +956,39 @@ async def cohort_detail(request: Request, cohort_id: int):
         conn.close()
 
 
+@router.post("/cohorts/{cohort_id}")
+@require_admin
+async def cohort_update(request: Request, cohort_id: int, name: str = Form(""),
+                        description: str = Form(""), pattern: str | None = Form(None)):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            change = cohorts_svc.update_cohort(cur, cohort_id, name=name, description=description,
+                                               pattern=pattern)
+            if change is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            before, after = change
+            actor = getattr(request.state, "admin_session", {})
+            audit_log(cur, actor=actor, action="cohort.update",
+                      resource_type="cohort", resource_id=str(cohort_id),
+                      payload={"before": before, "after": after},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+        return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except cohorts_svc.CohortError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        conn.rollback()
+        logger.error("cohort update failed: %s", e)
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
+
+
 @router.post("/cohorts/{cohort_id}/members")
 @require_admin
 async def cohort_add_members(request: Request, cohort_id: int,

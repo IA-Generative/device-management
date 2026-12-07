@@ -18,7 +18,13 @@ def list_cohorts(cur) -> list[dict]:
         ORDER BY c.name
     """)
     cols = [d[0] for d in cur.description]
-    return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+    return [_with_incomplete(dict(zip(cols, row, strict=False))) for row in cur.fetchall()]
+
+
+def _with_incomplete(cohort: dict) -> dict:
+    """La cohorte, avec `incomplete` : pourquoi elle n'admet personne faute de config lisible, ou None."""
+    cohort["incomplete"] = cohort_rules.incomplete_reason(cohort["type"], cohort["config"])
+    return cohort
 
 
 def list_targetable_cohorts(cur) -> list[dict]:
@@ -35,7 +41,7 @@ def get_cohort(cur, cohort_id: int) -> dict | None:
     if not row:
         return None
     cols = [d[0] for d in cur.description]
-    return dict(zip(cols, row, strict=False))
+    return _with_incomplete(dict(zip(cols, row, strict=False)))
 
 
 def get_cohort_members(cur, cohort_id: int, limit: int = 100,
@@ -116,6 +122,45 @@ def create_cohort(cur, *, name: str, description: str, type: str,
             raise taken from e
         raise
     return cur.fetchone()[0]
+
+
+def update_cohort(cur, cohort_id: int, *, name: str, description: str,
+                  pattern: str | None = None) -> tuple[dict, dict] | None:
+    """Renomme une cohorte, change sa description et, par motif d'adresse, son motif.
+
+    Le type ne change jamais. Renvoie (avant, après) — nom, description,
+    config —, ou None si la cohorte n'existe pas. CohortError pour une
+    cohorte retirée, un motif sur une cohorte qui n'en a pas, un motif ou un
+    nom refusé.
+    """
+    cur.execute("SELECT name, description, type, config FROM cohorts WHERE id = %s FOR UPDATE",
+                (cohort_id,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    old_name, old_description, ctype, old_config = row
+    if ctype == cohort_rules.RETIRED_TYPE:
+        raise CohortError("Une cohorte en pourcentage n'admet plus personne : elle ne se modifie pas, "
+                          "elle se supprime.")
+    name = clean_name(name)
+    if ctype == "email_pattern":
+        config = pattern_config(pattern)
+    elif pattern is not None and str(pattern).strip():
+        raise CohortError("Seule une cohorte par motif d'adresse a un motif.")
+    else:
+        config = old_config
+    try:
+        cur.execute("""
+            UPDATE cohorts SET name = %s, description = %s, config = %s, updated_at = NOW()
+            WHERE id = %s
+        """, (name, description, None if config is None else json.dumps(config), cohort_id))
+    except Exception as e:
+        taken = _taken_name(e, name)
+        if taken:
+            raise taken from e
+        raise
+    return ({"name": old_name, "description": old_description, "config": old_config},
+            {"name": name, "description": description, "config": config})
 
 
 class MemberError(ValueError):

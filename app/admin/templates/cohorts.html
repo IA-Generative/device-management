@@ -58,7 +58,8 @@
       {% for c in cohorts %}
       <tr>
         <td><a href="/admin/cohorts/{{ c.id }}">{{ c.name }}</a></td>
-        <td>{% if c.type == 'percentage' %}<span class="dm-badge dm-badge--neutral" title="Type pourcentage, retiré : la cohorte n'admet plus personne">retirée</span>{% else %}<span class="dm-badge dm-badge--info">{{ c.type }}</span>{% endif %}</td>
+        <td>{% if c.type == 'percentage' %}<span class="dm-badge dm-badge--neutral" title="Type pourcentage, retiré : la cohorte n'admet plus personne">retirée</span>{% else %}<span class="dm-badge dm-badge--info">{{ c.type }}</span>{% endif %}
+          {% if c.incomplete %}<span class="dm-badge dm-badge--warning" title="La cohorte n'admet personne tant que sa configuration manque">incomplète : {{ c.incomplete }}</span>{% endif %}</td>
         <td>{{ c.member_count }}</td>
         <td>{{ c.description or '-' }}</td>
         <td>
