@@ -55,43 +55,7 @@
 </details>
 {% endif %}
 
-<h2 style="font-size: 1.125rem; margin-top: 2rem;">Membres ({{ members | length }})</h2>
-{% if members %}
-<table class="dm-table-compact">
-  <thead>
-    <tr><th>Type</th><th>Identifiant</th><th>Ajoute le</th></tr>
-  </thead>
-  <tbody>
-    {% for m in members %}
-    <tr>
-      <td>{{ m.identifier_type }}{% if m.identifier_type == 'client_uuid' %}
-        <span class="dm-badge dm-badge--warning"
-              title="Un identifiant d'installation ne désigne personne : ajoutez l'adresse de la personne.">ignoré</span>{% endif %}</td>
-      <td><code>{{ m.identifier_value }}</code></td>
-      <td>{{ m.added_at.strftime('%d/%m/%Y %H:%M') if m.added_at else '-' }}</td>
-    </tr>
-    {% endfor %}
-  </tbody>
-</table>
-{% else %}
-<p style="color: #666;">Aucun membre.</p>
-{% endif %}
-
-<!-- Add members -->
-{% if cohort.type == 'manual' %}
-<details style="margin-top: 1rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;">
-  <summary style="cursor: pointer; font-weight: 600;">+ Ajouter des membres</summary>
-  <form hx-post="/admin/cohorts/{{ cohort.id }}/members" hx-swap="none"
-        data-refusal-alert
-        style="margin-top: 0.5rem;">
-    <div class="dm-form-row">
-      <textarea class="dm-input" name="members" rows="3"
-                placeholder="Une adresse par ligne"></textarea>
-    </div>
-    <button type="submit" class="dm-btn dm-btn--primary dm-btn--sm">Ajouter</button>
-  </form>
-</details>
-{% endif %}
+{% include "_cohort_members.html" %}
 
 <div style="margin-top: 2rem;">
   <form hx-delete="/admin/cohorts/{{ cohort.id }}" hx-confirm="Supprimer cette cohorte ?"

@@ -16,6 +16,7 @@ import pytest
 
 from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     _ALICE,
+    _add_members,
     _cohort_id,
     _create_cohort,
     base,
@@ -57,6 +58,21 @@ def _row(html: str, name: str) -> str:
 def _edit(site, cohort_id: int, **fields):
     _page(site, "/admin/cohorts")     # pose la session d'administration
     return site.http.post(f"/admin/cohorts/{cohort_id}", data=fields, follow_redirects=False)
+
+
+def _missing_id(site) -> int:
+    [(missing,)] = site.sql("SELECT COALESCE(max(id), 0) + 1000 FROM cohorts")
+    return missing
+
+
+def _htmx(site, path: str, data) -> object:
+    _page(site, "/admin/cohorts")     # pose la session d'administration
+    return site.http.post(path, data=data, headers={"HX-Request": "true"}, follow_redirects=False)
+
+
+def _members_of(site, cohort_id: int) -> set:
+    return set(site.sql("SELECT identifier_type, identifier_value FROM cohort_members WHERE cohort_id = %s",
+                        (cohort_id,)))
 
 
 def _detail(res, status: int) -> str:
@@ -160,8 +176,7 @@ def test_edit_refuses_a_taken_name(base):
 
 
 def test_editing_a_missing_cohort_is_404(base):
-    [(missing,)] = base.sql("SELECT COALESCE(max(id), 0) + 1000 FROM cohorts")
-    assert _edit(base, missing, name="it-cohortes-x").status_code == 404
+    assert _edit(base, _missing_id(base), name="it-cohortes-x").status_code == 404
 
 
 @pytest.mark.parametrize("type, reason", [("email_pattern", "motif manquant"),
@@ -188,3 +203,31 @@ def test_htmx_creation_answers_the_list_only(base):
     assert 'id="cohort-list"' in res.text and ">it-cohortes-htmx<" in res.text
     assert "dm-page-title" not in res.text and "<html" not in res.text
     assert _create_cohort(base, "it-cohortes-sans-htmx").status_code == 303
+
+
+@pytest.mark.parametrize("type, config", [("email_pattern", {"pattern": _PATTERN}),
+                                          ("keycloak_group", {"group_name": "pilotes"}),
+                                          ("percentage", {"percentage": 10})])
+def test_adding_members_to_a_non_manual_cohort_is_refused(base, type, config):
+    cohort_id = _insert(base, "it-cohortes-non-manuelle", type, config)
+    _page(base, "/admin/cohorts")
+    assert "manuelle" in _detail(_add_members(base, cohort_id, _ALICE), 409)
+    assert _members_of(base, cohort_id) == set()
+    assert _audit(base, "cohort.add_members", cohort_id) == []
+
+
+def test_adding_to_a_missing_cohort_is_404(base):
+    _page(base, "/admin/cohorts")
+    assert _add_members(base, _missing_id(base), _ALICE).status_code == 404
+
+
+def test_htmx_add_answers_the_refreshed_members_region(base):
+    _create_cohort(base, "it-cohortes-manuelle")
+    cohort_id = _cohort_id(base, "it-cohortes-manuelle")
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}/members", {"members": _ALICE})
+    assert res.status_code == 200
+    assert 'id="cohort-members"' in res.text and "<html" not in res.text
+    assert f"<code>{_ALICE}</code>" in res.text and "1 membre ajouté." in res.text
+    textarea = re.search(r'<textarea[^>]*name="members"[^>]*>(.*?)</textarea>', res.text, re.S)
+    assert textarea is not None and textarea.group(1).strip() == ""
+    assert _add_members(base, cohort_id, "bob@example.org").status_code == 303

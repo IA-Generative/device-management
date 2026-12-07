@@ -958,13 +958,27 @@ async def cohort_detail(request: Request, cohort_id: int):
             cohort = cohorts_svc.get_cohort(cur, cohort_id)
             if not cohort:
                 raise HTTPException(404, "Cohorte non trouvee")
-            members = (cohorts_svc.get_ignored_members(cur, cohort_id)
-                       + cohorts_svc.get_cohort_members(cur, cohort_id))
-        return templates.TemplateResponse(request, "cohort_edit.html", {
-            "request": request, "cohort": cohort, "members": members,
-        })
+            context = _members_context(cur, cohort)
+        return templates.TemplateResponse(request, "cohort_edit.html", {"request": request, **context})
     finally:
         conn.close()
+
+
+def _members_context(cur, cohort: dict, *, flash: str | None = None, open_form: str | None = None) -> dict:
+    """Ce que la région des membres affiche : les lignes ignorées, puis les 100 adresses les plus récentes."""
+    members = (cohorts_svc.get_ignored_members(cur, cohort["id"])
+               + cohorts_svc.get_cohort_members(cur, cohort["id"]))
+    return {"cohort": cohort, "members": members, "flash": flash, "open_form": open_form}
+
+
+def _members_region(request: Request, cur, cohort_id: int, *, flash: str, open_form: str):
+    """Réponse à htmx après un ajout ou un retrait : la région des membres à jour (#208)."""
+    context = _members_context(cur, cohorts_svc.get_cohort(cur, cohort_id), flash=flash, open_form=open_form)
+    return templates.TemplateResponse(request, "_cohort_members.html", {"request": request, **context})
+
+
+def _plural(count: int, singular: str, plural: str) -> str:
+    return f"{count} {singular if count == 1 else plural}"
 
 
 @router.post("/cohorts/{cohort_id}")
@@ -1011,6 +1025,14 @@ async def cohort_add_members(request: Request, cohort_id: int,
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            cohort = cohorts_svc.get_cohort(cur, cohort_id)
+            if cohort is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            # Seule une cohorte manuelle se décide par ses membres : ajoutés à une
+            # autre, ils n'admettraient personne (#187).
+            if cohort["type"] != "manual":
+                raise HTTPException(409, "Seule une cohorte manuelle reçoit des membres : celle-ci "
+                                         "décide de ses membres par sa règle.")
             count = cohorts_svc.add_members(cur, cohort_id, parsed_members)
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.add_members",
@@ -1018,7 +1040,13 @@ async def cohort_add_members(request: Request, cohort_id: int,
                       payload={"added": count},
                       ip=request.client.host if request.client else None)
             conn.commit()
+            if _is_htmx(request):
+                return _members_region(request, cur, cohort_id, open_form="add",
+                                       flash=_plural(count, "membre ajouté.", "membres ajoutés."))
         return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
         raise HTTPException(400, str(e)) from e
