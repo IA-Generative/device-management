@@ -437,6 +437,25 @@ def test_non_manual_cohort_offers_the_selection_and_removes_the_checked_rows(bas
     assert _members_of(base, cohort_id) == set()
 
 
+def test_non_manual_cohort_previews_and_removes_by_pattern(base):
+    cohort_id = _with_members(base, "it-cohortes-motif",
+                              [("email", _ALICE), ("email", "bob@autre.example.org"), _IGNORED],
+                              type="email_pattern", config={"pattern": _PATTERN})
+    html = _page(base, f"/admin/cohorts/{cohort_id}")
+    [preview_form] = re.findall(rf'<form\b[^>]*hx-post="/admin/cohorts/{cohort_id}/members/preview"[^>]*>(.*?)</form>',
+                                html, re.S)
+    assert 'name="pattern"' in preview_form
+
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}/members/preview", {"pattern": _PATTERN})
+    assert res.status_code == 200, res.text
+    assert _ALICE in res.text and "bob@autre.example.org" not in res.text
+    assert _members_of(base, cohort_id) == {("email", _ALICE), ("email", "bob@autre.example.org"), _IGNORED}
+
+    res = _post(base, f"/admin/cohorts/{cohort_id}/members/remove", {"mode": "pattern", "pattern": _PATTERN})
+    assert res.status_code == 303
+    assert _members_of(base, cohort_id) == {("email", "bob@autre.example.org"), _IGNORED}
+
+
 @pytest.mark.parametrize("path, data", [("remove", {"mode": "addresses", "addresses": _ALICE}),
                                         ("preview", {"pattern": ".*"}),
                                         ("remove-selected", {"selected": [f"email:{_ALICE}"]})])
