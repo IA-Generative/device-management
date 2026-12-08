@@ -212,6 +212,16 @@ def test_htmx_edit_answers_the_refreshed_header(base):
                      r"it-cohortes-motif-2", res.text)
 
 
+def test_htmx_edit_retitles_the_browser_tab_like_the_full_page(base):
+    cohort_id = _insert(base, "it-cohortes-motif", "email_pattern", {"pattern": _PATTERN})
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}",
+                {"name": "it-cohortes-motif-2", "description": "", "pattern": _PATTERN})
+    [title] = re.findall(r"<title>(.*?)</title>", res.text)
+    [full_page_title] = re.findall(r"<title>(.*?)</title>", _page(base, f"/admin/cohorts/{cohort_id}"))
+    assert title == full_page_title
+    assert "it-cohortes-motif-2" in title
+
+
 def test_editing_a_missing_cohort_is_404(base):
     assert _edit(base, _missing_id(base), name="it-cohortes-x").status_code == 404
 

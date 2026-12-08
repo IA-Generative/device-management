@@ -1,5 +1,7 @@
-{# Région rafraîchie par htmx après une modification ; le fil d'Ariane suit hors de la région. #}
+{# Région rafraîchie par htmx après une modification ; le fil d'Ariane suit hors de la région,
+   et htmx reprend le titre de l'onglet. #}
 {% if oob %}
+<title>Cohorte {{ cohort.name }} — Administration Device Management</title>
 <div class="dm-breadcrumb" id="cohort-breadcrumb" hx-swap-oob="true">
   <a href="/admin/cohorts">Cohortes</a> &rsaquo; {{ cohort.name }}
 </div>
