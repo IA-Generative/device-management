@@ -175,6 +175,19 @@ def test_edit_refuses_an_invalid_pattern(base):
     assert base.sql("SELECT config FROM cohorts WHERE id = %s", (cohort_id,)) == [({"pattern": _PATTERN},)]
 
 
+@pytest.mark.parametrize("fields, refusal", [
+    ({"name": "it-cohortes-motif", "pattern": ""}, "saisissez"),
+    ({"name": "it-cohortes-motif"}, "saisissez"),
+    ({"name": "it-cohortes-motif", "pattern": "a" * 256}, "255"),
+])
+def test_edit_refuses_an_empty_or_too_long_pattern_and_writes_nothing(base, fields, refusal):
+    cohort_id = _insert(base, "it-cohortes-motif", "email_pattern", {"pattern": _PATTERN})
+    assert refusal in _detail(_edit(base, cohort_id, **fields), 400)
+    assert base.sql("SELECT name, config FROM cohorts WHERE id = %s", (cohort_id,)) == [
+        ("it-cohortes-motif", {"pattern": _PATTERN})]
+    assert _audit(base, "cohort.update", cohort_id) == []
+
+
 def test_retired_cohort_is_not_editable(base):
     cohort_id = _insert(base, "it-cohortes-retiree", "percentage", {"percentage": 10})
     assert "supprime" in _detail(_edit(base, cohort_id, name="it-cohortes-autre"), 400)
@@ -408,6 +421,19 @@ def test_removal_works_on_a_non_manual_cohort(base):
                               config={"pattern": _PATTERN})
     assert _post(base, f"/admin/cohorts/{cohort_id}/members/remove",
                  {"mode": "addresses", "addresses": _ALICE}).status_code == 303
+    assert _members_of(base, cohort_id) == set()
+
+
+def test_non_manual_cohort_offers_the_selection_and_removes_the_checked_rows(base):
+    cohort_id = _with_members(base, "it-cohortes-motif", [("email", _ALICE), _IGNORED], type="email_pattern",
+                              config={"pattern": _PATTERN})
+    html = _page(base, f"/admin/cohorts/{cohort_id}")
+    assert f'value="email:{_ALICE}"' in html and f'value="client_uuid:{_UUID}"' in html
+    assert 'name="addresses"' in html and 'name="pattern"' in html
+
+    res = _post(base, f"/admin/cohorts/{cohort_id}/members/remove-selected",
+                {"selected": [f"email:{_ALICE}", f"client_uuid:{_UUID}"]})
+    assert res.status_code == 303
     assert _members_of(base, cohort_id) == set()
 
 

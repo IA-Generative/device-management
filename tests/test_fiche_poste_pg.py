@@ -79,6 +79,12 @@ def _manual(site, name: str, addresses=()) -> int:
     return cohort_id
 
 
+def _pattern(site, name: str, pattern: str) -> int:
+    [(cohort_id,)] = site.sql("INSERT INTO cohorts (name, type, config) VALUES (%s, 'email_pattern', %s) "
+                              "RETURNING id", (name, json.dumps({"pattern": pattern})))
+    return cohort_id
+
+
 def _blocks(html: str) -> dict:
     """{slug: html du bloc} : un bloc par installation."""
     return dict(re.findall(r'<section[^>]*data-installation="([^"]+)"[^>]*>(.*?)</section>', html, re.S))
@@ -159,3 +165,37 @@ def test_device_without_address_belongs_to_no_cohort(base, device):
     assert "aucune adresse" in block
     assert f'href="/admin/cohorts/{member}"' not in block
     assert "Aucune cohorte" in block
+
+
+def test_pattern_cohort_and_mixed_case_member_cohort_are_linked_and_served(base, device):
+    flag_c = _flag(base, "c")
+    flag_d = _flag(base, "d")
+    by_pattern = _pattern(base, "it-cohortes-motif", r".*@example\.org")
+    by_member = _manual(base, "it-cohortes-pilotes", ["Alice@Example.org"])
+    _override(base, flag_c, by_pattern, True)
+    _override(base, flag_d, by_member, True)
+    _connect(base, device)
+    features = _features(base, device, email=_ALICE)
+
+    block = _blocks(_page(base, f"/admin/devices/{device}"))[_SLUG]
+
+    assert f'href="/admin/cohorts/{by_pattern}"' in block
+    assert f'href="/admin/cohorts/{by_member}"' in block
+    assert _served(_flag_rows(block)) == features
+    assert features["c"] is True and features["d"] is True
+
+
+def test_each_installation_block_is_decided_by_its_own_address(base, device):
+    [(other_plugin,)] = base.sql("INSERT INTO plugins (slug, name, device_type, status) "
+                                 "VALUES (%s, 'IT fiche', %s, 'active') RETURNING id", (_OTHER_SLUG, _OTHER_SLUG))
+    base.sql("INSERT INTO plugin_installations (plugin_id, client_uuid, email, installed_version) "
+             "VALUES (%s, %s, %s, '2.0.0')", (other_plugin, device, "bob@example.org"))
+    member = _manual(base, "it-cohortes-pilotes", [_ALICE])
+    _connect(base, device)
+    _features(base, device, email=_ALICE)
+
+    blocks = _blocks(_page(base, f"/admin/devices/{device}"))
+
+    assert _ALICE in blocks[_SLUG] and f'href="/admin/cohorts/{member}"' in blocks[_SLUG]
+    assert "bob@example.org" in blocks[_OTHER_SLUG]
+    assert f'href="/admin/cohorts/{member}"' not in blocks[_OTHER_SLUG]
