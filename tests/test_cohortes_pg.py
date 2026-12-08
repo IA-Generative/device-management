@@ -61,8 +61,11 @@ _INVALID = [
 _READABLE = [
     ("email_pattern", {"pattern": r".*@example\.org"}, "alice@example.org", True),
     ("email_pattern", {"pattern": r".*@example\.org"}, "bob@example.com", False),
-    # Un motif qui n'est pas du texte est lu comme son écriture.
-    ("email_pattern", {"pattern": 123}, "123.alice@example.org", True),
+    # Un motif qui n'est pas du texte est lu comme son écriture, et couvre
+    # l'adresse entière.
+    ("email_pattern", {"pattern": 123}, "123", True),
+    ("email_pattern", {"pattern": 123}, "123.alice@example.org", False),
+    ("email_pattern", {"pattern": r".*@example\.org"}, "alice@example.org.autre.net", False),
     ("keycloak_group", {"group_name": "pilotes"}, "alice@example.org", False),
 ]
 
@@ -217,6 +220,22 @@ def test_reach_count_agrees_with_config_on_a_null_pattern(fixt, mod):
     assert not served
     assert reach["eligible"] == 0
     assert any("vide ou invalide" in note for note in reach["notes"])
+
+
+def test_address_pattern_decides_alike_on_config_and_in_the_admin(fixt, mod):
+    from app.admin.services import campaigns
+    _, artifact_id = fixt.version("1.0.0")
+    inside = fixt.device("0.9.0", email="alice@example.org")
+    outside = fixt.device("0.9.0", email="alice@example.org.autre.net")
+    cohort = _cohort(fixt.cur, "it-cohortes-motif", "email_pattern", {"pattern": r".*@example\.org"})
+    campaign_id = fixt.campaign(artifact_id, target_cohort_id=cohort)
+
+    assert cohort in mod._resolve_device_cohorts(fixt.cur, email="alice@example.org", client_uuid=inside)
+    assert cohort not in mod._resolve_device_cohorts(fixt.cur, email="alice@example.org.autre.net",
+                                                     client_uuid=outside)
+    assert campaigns.campaign_reach(fixt.cur, campaign_id)["eligible"] == 1
+    assert campaigns.preview_deployment(fixt.cur, plugin_id=fixt.plugin_id, version="1.1.0",
+                                        target=("cohort", cohort))["eligible"] == 1
 
 
 def test_config_reach_and_preview_agree_on_an_address_whatever_its_case(fixt, mod):
@@ -525,7 +544,7 @@ def test_cohort_page_shows_every_ignored_member_and_still_the_latest_addresses(b
 
 def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
     form = _page(base, "/admin/cohorts").split('hx-post="/admin/cohorts"')[1].split("</form>")[0]
-    assert 'name="type"' not in form
+    assert re.findall(r'<option value="([a-z_]+)"', form) == ["manual", "email_pattern"]
     assert 'name="name"' in form and 'name="members"' in form
 
     assert _create_cohort(base, "it-cohortes-saisie", members=_ALICE).status_code == 303
@@ -533,7 +552,7 @@ def test_cohort_form_offers_no_type_choice_and_creates_a_manual_cohort(base):
     assert _members_shown(base, _cohort_id(base, "it-cohortes-saisie")) == {("email", _ALICE)}
 
 
-@pytest.mark.parametrize("type", ["percentage", "email_pattern", "keycloak_group", "inconnu"])
+@pytest.mark.parametrize("type", ["percentage", "keycloak_group", "inconnu"])
 def test_cohort_of_another_type_is_refused_and_nothing_is_created(base, type):
     res = _create_cohort(base, "it-cohortes-refusee", type=type, members=_ALICE)
     assert res.status_code == 400

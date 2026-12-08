@@ -30,25 +30,25 @@
   </div>
   <div style="display: flex; gap: 0.5rem;">
     {% if campaign.status == 'draft' %}
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/activate">
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/activate" data-refusal-alert>
       <button type="submit" class="dm-btn dm-btn--primary">Activer</button>
     </form>
     {% elif campaign.status == 'active' %}
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/pause">
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/pause" data-refusal-alert>
       <button type="submit" class="dm-btn dm-btn--warning">Pause</button>
     </form>
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/complete">
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/complete" data-refusal-alert>
       <button type="submit" class="dm-btn dm-btn--secondary">Terminer</button>
     </form>
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/rollback"
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/rollback" data-refusal-alert
           hx-confirm="Confirmer le rollback de cette campagne ?">
       <button type="submit" class="dm-btn dm-btn--danger">Rollback</button>
     </form>
     {% elif campaign.status == 'paused' %}
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/resume">
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/resume" data-refusal-alert>
       <button type="submit" class="dm-btn dm-btn--primary">Reprendre</button>
     </form>
-    <form hx-post="/admin/campaigns/{{ campaign.id }}/rollback"
+    <form hx-post="/admin/campaigns/{{ campaign.id }}/rollback" data-refusal-alert
           hx-confirm="Confirmer le rollback de cette campagne ?">
       <button type="submit" class="dm-btn dm-btn--danger">Rollback</button>
     </form>
@@ -109,6 +109,20 @@
   <p style="font-size:0.8rem;color:#666;margin:0.5rem 0 0 0;">{{ note }}</p>
   {% endfor %}
 </div>
+{% endif %}
+
+{% if stage_to_widen is not none %}
+<form method="post" action="/admin/campaigns/{{ campaign.id }}/widen-stage" class="dm-card"
+      style="margin-top:1rem;padding:1rem;">
+  <label class="dm-label" for="widen-percent">Élargir le palier fixe (actuellement {{ stage_to_widen }} %)</label>
+  <div style="display:flex;gap:0.5rem;align-items:center;">
+    <input class="dm-input" id="widen-percent" type="number" name="percent"
+           min="{{ stage_to_widen + 1 }}" max="100" required style="width:7rem;"> %
+    <button type="submit" class="dm-btn dm-btn--secondary dm-btn--sm">Élargir</button>
+  </div>
+  <p style="font-size:0.8rem;color:#666;margin:0.5rem 0 0 0;">Les postes déjà servis le restent. À 100 %, le palier
+    est retiré : tout le parc est servi, y compris les postes sans adresse.</p>
+</form>
 {% endif %}
 
 <!-- Recent events -->

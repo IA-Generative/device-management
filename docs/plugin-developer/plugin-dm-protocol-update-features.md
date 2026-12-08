@@ -798,7 +798,7 @@ sequenceDiagram
     DB-->>API: liste cohortes
 
     API->>API: 4. Filtrer : device_in_cohort() pour chaque cohorte
-    Note right of API: percentage → retiré (n'admet personne)<br/>email_pattern → regex sur l'adresse<br/>manual → lookup DB sur l'adresse<br/>keycloak_group → aucun poste (non évalué)
+    Note right of API: percentage → retiré (n'admet personne)<br/>email_pattern → regex qui couvre l'adresse entière, sans tenir compte de la casse<br/>manual → lookup DB sur l'adresse<br/>keycloak_group → aucun poste (non évalué)
 
     API->>DB: 5. SELECT feature_flags + overrides WHERE cohort_id IN (...)
     DB-->>API: flags bruts + overrides

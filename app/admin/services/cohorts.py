@@ -18,7 +18,13 @@ def list_cohorts(cur) -> list[dict]:
         ORDER BY c.name
     """)
     cols = [d[0] for d in cur.description]
-    return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+    return [_with_incomplete(dict(zip(cols, row, strict=False))) for row in cur.fetchall()]
+
+
+def _with_incomplete(cohort: dict) -> dict:
+    """La cohorte, avec `incomplete` : pourquoi elle n'admet personne faute de config lisible, ou None."""
+    cohort["incomplete"] = cohort_rules.incomplete_reason(cohort["type"], cohort["config"])
+    return cohort
 
 
 def list_targetable_cohorts(cur) -> list[dict]:
@@ -35,7 +41,7 @@ def get_cohort(cur, cohort_id: int) -> dict | None:
     if not row:
         return None
     cols = [d[0] for d in cur.description]
-    return dict(zip(cols, row, strict=False))
+    return _with_incomplete(dict(zip(cols, row, strict=False)))
 
 
 def get_cohort_members(cur, cohort_id: int, limit: int = 100,
@@ -67,14 +73,94 @@ def get_ignored_members(cur, cohort_id: int) -> list[dict]:
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
 
 
+# Types qu'un formulaire de l'écran Cohortes crée : le groupe Keycloak attend
+# l'issue #181, le pourcentage est retiré.
+CREATABLE_TYPES = ("manual", "email_pattern")
+NAME_MAX_LENGTH = 100
+_UNIQUE_VIOLATION = "23505"
+
+
+class CohortError(ValueError):
+    """Saisie refusée par l'écran Cohortes ; le message est montré tel quel."""
+
+
+def clean_name(name) -> str:
+    """Le nom d'une cohorte sans espaces autour ; CohortError s'il est vide ou trop long."""
+    name = str(name or "").strip()
+    if not name:
+        raise CohortError("Nom de la cohorte : saisissez un nom.")
+    if len(name) > NAME_MAX_LENGTH:
+        raise CohortError(f"Nom de la cohorte : {NAME_MAX_LENGTH} caractères au plus.")
+    return name
+
+
+def pattern_config(pattern) -> dict:
+    """La config d'une cohorte par motif d'adresse ; CohortError si `/config` ne saurait pas l'évaluer."""
+    refusal = cohort_rules.pattern_refusal(pattern)
+    if refusal:
+        raise CohortError(refusal)
+    return {"pattern": str(pattern).strip()}
+
+
+def _taken_name(error: Exception, name: str) -> CohortError | None:
+    if getattr(error, "pgcode", None) == _UNIQUE_VIOLATION:
+        return CohortError(f"Une cohorte porte déjà ce nom : {name}.")
+    return None
+
+
 def create_cohort(cur, *, name: str, description: str, type: str,
                   config: dict = None) -> int:
-    cur.execute("""
-        INSERT INTO cohorts (name, description, type, config)
-        VALUES (%s, %s, %s, %s)
-        RETURNING id
-    """, (name, description, type, json.dumps(config or {})))
+    try:
+        cur.execute("""
+            INSERT INTO cohorts (name, description, type, config)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id
+        """, (name, description, type, json.dumps(config or {})))
+    except Exception as e:
+        taken = _taken_name(e, name)
+        if taken:
+            raise taken from e
+        raise
     return cur.fetchone()[0]
+
+
+def update_cohort(cur, cohort_id: int, *, name: str, description: str,
+                  pattern: str | None = None) -> tuple[dict, dict] | None:
+    """Renomme une cohorte, change sa description et, par motif d'adresse, son motif.
+
+    Le type ne change jamais. Renvoie (avant, après) — nom, description,
+    config —, ou None si la cohorte n'existe pas. CohortError pour une
+    cohorte retirée, un motif sur une cohorte qui n'en a pas, un motif ou un
+    nom refusé.
+    """
+    cur.execute("SELECT name, description, type, config FROM cohorts WHERE id = %s FOR UPDATE",
+                (cohort_id,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    old_name, old_description, ctype, old_config = row
+    if ctype == cohort_rules.RETIRED_TYPE:
+        raise CohortError("Une cohorte en pourcentage n'admet plus personne : elle ne se modifie pas, "
+                          "elle se supprime.")
+    name = clean_name(name)
+    if ctype == "email_pattern":
+        config = pattern_config(pattern)
+    elif pattern is not None and str(pattern).strip():
+        raise CohortError("Seule une cohorte par motif d'adresse a un motif.")
+    else:
+        config = old_config
+    try:
+        cur.execute("""
+            UPDATE cohorts SET name = %s, description = %s, config = %s, updated_at = NOW()
+            WHERE id = %s
+        """, (name, description, None if config is None else json.dumps(config), cohort_id))
+    except Exception as e:
+        taken = _taken_name(e, name)
+        if taken:
+            raise taken from e
+        raise
+    return ({"name": old_name, "description": old_description, "config": old_config},
+            {"name": name, "description": description, "config": config})
 
 
 class MemberError(ValueError):
@@ -112,6 +198,71 @@ def add_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
         """, (cohort_id, id_type, id_value.strip()))
         count += cur.rowcount
     return count
+
+
+def _email_members(cur, cohort_id: int) -> list[str]:
+    cur.execute("""
+        SELECT identifier_value FROM cohort_members
+        WHERE cohort_id = %s AND identifier_type = 'email'
+        ORDER BY identifier_value
+    """, (cohort_id,))
+    return [row[0] for row in cur.fetchall()]
+
+
+def _delete_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
+    count = 0
+    for id_type, id_value in members:
+        cur.execute("""
+            DELETE FROM cohort_members
+            WHERE cohort_id = %s AND identifier_type = %s AND identifier_value = %s
+        """, (cohort_id, id_type, id_value))
+        count += cur.rowcount
+    return count
+
+
+def remove_addresses(cur, cohort_id: int, text: str) -> tuple[int, list[str]]:
+    """Retire les membres désignés par les adresses saisies, une par ligne.
+
+    Comparées comme `/config` les compare (normalize_address) : toutes les
+    variantes de casse d'une adresse saisie partent. Renvoie (lignes retirées,
+    adresses saisies qui ne désignaient aucun membre, telles que saisies).
+    """
+    lines = list(dict.fromkeys(line.strip() for line in str(text or "").splitlines() if line.strip()))
+    if not lines:
+        raise CohortError("Retrait par adresse : saisissez au moins une adresse.")
+    wanted = {cohort_rules.normalize_address(line) for line in lines}
+    doomed = [value for value in _email_members(cur, cohort_id)
+              if cohort_rules.normalize_address(value) in wanted]
+    found = {cohort_rules.normalize_address(value) for value in doomed}
+    missing = [line for line in lines if cohort_rules.normalize_address(line) not in found]
+    return _delete_members(cur, cohort_id, [("email", value) for value in doomed]), missing
+
+
+def members_matching(cur, cohort_id: int, pattern: str) -> list[str]:
+    """Les adresses membres que le motif couvre ; jamais les lignes ignorées."""
+    refusal = cohort_rules.pattern_refusal(pattern)
+    if refusal:
+        raise CohortError(refusal)
+    matcher, _ = cohort_rules.compile_pattern(str(pattern).strip())
+    return [value for value in _email_members(cur, cohort_id) if matcher(value)]
+
+
+def remove_matching(cur, cohort_id: int, pattern: str) -> int:
+    """Retire les adresses membres que le motif couvre au moment du retrait, pas à celui de l'aperçu."""
+    return _delete_members(cur, cohort_id, [("email", value)
+                                            for value in members_matching(cur, cohort_id, pattern)])
+
+
+def remove_selected(cur, cohort_id: int, selected: list[str]) -> int:
+    """Retire les lignes cochées, chacune « type:identifiant », lignes ignorées comprises."""
+    members = []
+    for value in selected or []:
+        id_type, sep, id_value = str(value).partition(":")
+        if sep:
+            members.append((id_type, id_value))
+    if not members:
+        raise CohortError("Cochez au moins un membre à retirer.")
+    return _delete_members(cur, cohort_id, members)
 
 
 class TargetError(ValueError):
@@ -223,16 +374,99 @@ def resolve_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
     if spec[0] == "percent":
         return None, spec[1]
     email_list = spec[1]
-    cid = create_cohort(cur, name=f"{auto_name}-manual",
-                        description=auto_description or f"Auto: {len(email_list)} emails",
-                        type="manual")
+    cid = create_auto_cohort(cur, base=f"{auto_name}-manual",
+                             description=auto_description or f"Auto: {len(email_list)} emails")
     add_members(cur, cid, [("email", e) for e in email_list])
     return cid, None
 
 
-def delete_cohort(cur, cohort_id: int) -> bool:
-    cur.execute("DELETE FROM cohorts WHERE id = %s RETURNING id", (cohort_id,))
-    return cur.fetchone() is not None
+def create_auto_cohort(cur, *, base: str, description: str) -> int:
+    """Cohorte manuelle créée d'office par un déploiement, sous le premier nom libre.
+
+    `base`, puis `base-2`, `base-3`… tronqués à NAME_MAX_LENGTH. ON CONFLICT
+    plutôt qu'une erreur rattrapée : une violation d'unicité annulerait toute
+    la transaction du déploiement.
+    """
+    suffix, n = "", 1
+    while True:
+        name = base[:NAME_MAX_LENGTH - len(suffix)] + suffix
+        cur.execute("""
+            INSERT INTO cohorts (name, description, type, config)
+            VALUES (%s, %s, 'manual', '{}')
+            ON CONFLICT (name) DO NOTHING
+            RETURNING id
+        """, (name, description))
+        row = cur.fetchone()
+        if row:
+            return row[0]
+        n += 1
+        suffix = f"-{n}"
+
+
+LIVE_STATUSES = ("draft", "active", "paused")
+STATUS_LABELS = {"draft": "brouillon", "active": "active", "paused": "en pause", "completed": "terminée",
+                 "rolled_back": "annulée", "expired": "expirée"}
+
+
+class CohortInUse(ValueError):
+    """Suppression refusée : une campagne ou une communication en cours vise encore la cohorte."""
+
+
+def _rows(cur, keys: tuple[str, ...]) -> list[dict]:
+    return [dict(zip(keys, row, strict=True)) for row in cur.fetchall()]
+
+
+def cohort_usage(cur, cohort_id: int) -> dict:
+    """Ce qui vise la cohorte : campagnes et communications, avec leur statut, et surcharges de flag."""
+    cur.execute("SELECT id, name, status, is_experiment FROM campaigns WHERE target_cohort_id = %s ORDER BY id",
+                (cohort_id,))
+    campaigns = _rows(cur, ("id", "name", "status", "is_experiment"))
+    cur.execute("SELECT id, title, status FROM communications WHERE target_cohort_id = %s ORDER BY id",
+                (cohort_id,))
+    communications = _rows(cur, ("id", "title", "status"))
+    cur.execute("""
+        SELECT f.id, f.name, f.plugin_slug, o.value
+        FROM feature_flag_overrides o JOIN feature_flags f ON f.id = o.feature_id
+        WHERE o.cohort_id = %s
+        ORDER BY f.plugin_slug, f.name
+    """, (cohort_id,))
+    overrides = _rows(cur, ("flag_id", "flag", "plugin_slug", "value"))
+    return {"campaigns": campaigns, "communications": communications, "overrides": overrides}
+
+
+def delete_cohort(cur, cohort_id: int) -> dict | None:
+    """Supprime une cohorte que plus rien d'en cours ne vise.
+
+    CohortInUse tant qu'une campagne ou une communication en brouillon, active
+    ou en pause la vise. Sinon les campagnes et communications terminées qui la
+    visaient n'en visent plus aucune, ses surcharges de flag partent avec elle
+    (cascade), et ce qui a été détaché ou supprimé est renvoyé pour l'audit.
+    None si la cohorte n'existe pas.
+    """
+    # Le verrou bloque aussi toute campagne ou communication qui viendrait la
+    # viser d'ici la fin de la transaction (clé étrangère).
+    cur.execute("SELECT name FROM cohorts WHERE id = %s FOR UPDATE", (cohort_id,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    usage = cohort_usage(cur, cohort_id)
+    live = ([f"la campagne « {c['name']} » ({STATUS_LABELS[c['status']]})"
+             for c in usage["campaigns"] if c["status"] in LIVE_STATUSES]
+            + [f"la communication « {c['title']} » ({STATUS_LABELS[c['status']]})"
+               for c in usage["communications"] if c["status"] in LIVE_STATUSES])
+    if live:
+        raise CohortInUse(f"La cohorte est encore visée par {', '.join(live)}. "
+                          "Terminez-les ou changez leur cible avant de la supprimer.")
+    cur.execute("UPDATE campaigns SET target_cohort_id = NULL, updated_at = NOW() "
+                "WHERE target_cohort_id = %s RETURNING id", (cohort_id,))
+    detached_campaigns = sorted(r[0] for r in cur.fetchall())
+    cur.execute("UPDATE communications SET target_cohort_id = NULL, updated_at = NOW() "
+                "WHERE target_cohort_id = %s RETURNING id", (cohort_id,))
+    detached_communications = sorted(r[0] for r in cur.fetchall())
+    cur.execute("DELETE FROM cohorts WHERE id = %s", (cohort_id,))
+    return {"name": row[0], "detached_campaigns": detached_campaigns,
+            "detached_communications": detached_communications,
+            "deleted_overrides": usage["overrides"]}
 
 
 def estimate_device_count(cur, cohort_type: str, value: str) -> int:

@@ -5,22 +5,37 @@
 
 <!-- Create cohort form -->
 <details style="margin-bottom: 1.5rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;">
-  <summary style="cursor: pointer; font-weight: 600;">+ Creer une cohorte manuelle</summary>
+  <summary style="cursor: pointer; font-weight: 600;">+ Créer une cohorte</summary>
   <form hx-post="/admin/cohorts" hx-target="#cohort-list" hx-swap="outerHTML"
-        data-refusal-alert
+        data-refusal-alert data-cohort-create
         style="margin-top: 1rem;">
     <div class="dm-form-row">
       <label class="dm-label" for="name">Nom</label>
-      <input class="dm-input" id="name" name="name" required placeholder="ex: pilotes-dsi">
+      <input class="dm-input" id="name" name="name" required maxlength="100" placeholder="ex: pilotes-dsi">
+    </div>
+    <div class="dm-form-row">
+      <label class="dm-label" for="type">Type</label>
+      <select class="dm-input" id="type" name="type" data-cohort-type>
+        <option value="manual">Manuelle : une liste d'adresses</option>
+        <option value="email_pattern">Motif d'adresse : une expression régulière</option>
+      </select>
     </div>
     <div class="dm-form-row">
       <label class="dm-label" for="description">Description</label>
       <input class="dm-input" id="description" name="description" placeholder="Description optionnelle">
     </div>
-    <div class="dm-form-row">
+    <div class="dm-form-row" data-for-type="manual">
       <label class="dm-label" for="members">Membres (une adresse par ligne)</label>
       <textarea class="dm-input" id="members" name="members" rows="3"
                 placeholder="email1@example.com&#10;email2@example.com"></textarea>
+    </div>
+    <div class="dm-form-row" data-for-type="email_pattern" hidden>
+      <label class="dm-label" for="pattern">Motif d'adresse</label>
+      <input class="dm-input" id="pattern" name="pattern" maxlength="255" placeholder="ex: .*@interieur\.gouv\.fr"
+             disabled>
+      <p class="dm-help" style="font-size: 0.85rem; color: #666; margin-top: 0.35rem;">
+        Expression régulière qui doit couvrir l'adresse entière, sans tenir compte de la casse.
+      </p>
     </div>
     <div class="dm-form-actions">
       <button type="submit" class="dm-btn dm-btn--primary">Creer</button>
@@ -29,33 +44,30 @@
 </details>
 
 <!-- Cohort list -->
-<div id="cohort-list">
-  <table>
-    <thead>
-      <tr>
-        <th>Nom</th>
-        <th>Type</th>
-        <th>Membres</th>
-        <th>Description</th>
-        <th>Actions</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for c in cohorts %}
-      <tr>
-        <td><a href="/admin/cohorts/{{ c.id }}">{{ c.name }}</a></td>
-        <td>{% if c.type == 'percentage' %}<span class="dm-badge dm-badge--neutral" title="Type pourcentage, retiré : la cohorte n'admet plus personne">retirée</span>{% else %}<span class="dm-badge dm-badge--info">{{ c.type }}</span>{% endif %}</td>
-        <td>{{ c.member_count }}</td>
-        <td>{{ c.description or '-' }}</td>
-        <td>
-          <a href="/admin/cohorts/{{ c.id }}" class="dm-btn dm-btn--sm dm-btn--ghost">Detail</a>
-        </td>
-      </tr>
-      {% endfor %}
-      {% if not cohorts %}
-      <tr><td colspan="5" style="text-align: center; color: #666;">Aucune cohorte.</td></tr>
-      {% endif %}
-    </tbody>
-  </table>
-</div>
+{% include "_cohort_list.html" %}
+<script>
+function syncCohortType(select) {
+  select.form.querySelectorAll('[data-for-type]').forEach(function (row) {
+    var shown = row.getAttribute('data-for-type') === select.value;
+    row.hidden = !shown;
+    // Désactivé, un champ masqué n'est pas envoyé : le serveur refuserait une saisie que l'admin ne voit plus.
+    row.querySelectorAll('input, textarea').forEach(function (field) { field.disabled = !shown; });
+  });
+}
+document.addEventListener('change', function (e) {
+  var select = e.target.closest('[data-cohort-type]');
+  if (select) syncCohortType(select);
+});
+// Un retour arrière peut restaurer un autre type que celui que le balisage affiche.
+window.addEventListener('pageshow', function () {
+  document.querySelectorAll('[data-cohort-type]').forEach(syncCohortType);
+});
+// htmx ne remplace que la liste : le formulaire se vide lui-même après une création réussie.
+document.addEventListener('htmx:afterRequest', function (e) {
+  var form = e.detail.elt;
+  if (!e.detail.successful || !form.matches('[data-cohort-create]')) return;
+  form.reset();
+  syncCohortType(form.querySelector('[data-cohort-type]'));
+});
+</script>
 {% endblock %}

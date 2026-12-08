@@ -14,7 +14,7 @@
     <ul class="dm-tabs__list">
       <li><button class="dm-tabs__tab dm-tabs__tab--active" data-tab="tab-infos">Infos &amp; Sante</button></li>
       <li><button class="dm-tabs__tab" data-tab="tab-campaigns">Campagnes</button></li>
-      <li><button class="dm-tabs__tab" data-tab="tab-flags">Feature flags</button></li>
+      <li><button class="dm-tabs__tab" data-tab="tab-flags">Cohortes et flags</button></li>
       <li><button class="dm-tabs__tab" data-tab="tab-history">Historique</button></li>
       <li><button class="dm-tabs__tab" data-tab="tab-activity"
                    hx-get="/admin/api/devices/{{ device.client_uuid }}/activity"
@@ -79,27 +79,50 @@
     {% endif %}
   </div>
 
-  <!-- Tab: Feature flags -->
+  <!-- Tab: Cohortes et flags -->
   <div id="tab-flags" class="dm-tabs__panel">
-    {% if device_flags %}
-    <table style="margin-top: 1rem;">
-      <thead>
-        <tr><th>Flag</th><th>Valeur par defaut</th><th>Override</th><th>Cohorte</th></tr>
-      </thead>
-      <tbody>
-        {% for f in device_flags %}
-        <tr>
-          <td><a href="/admin/flags/{{ f.id }}">{{ f.name }}</a></td>
-          <td>{{ 'ON' if f.default_value else 'OFF' }}</td>
-          <td>{% if f.override_value is not none %}{{ 'ON' if f.override_value else 'OFF' }}{% else %}-{% endif %}</td>
-          <td>{{ f.cohort_name or '-' }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    {% for inst in installations %}
+    <section class="dm-card" data-installation="{{ inst.slug }}" style="margin-top: 1rem; padding: 1rem;">
+      <h3 style="font-size: 1rem; margin: 0;"><a href="/admin/catalog/{{ inst.plugin_id }}">{{ inst.name }}</a>
+        <code>{{ inst.installed_version or 'version inconnue' }}</code>
+        {% if inst.status and inst.status != 'active' %}<span class="dm-badge dm-badge--neutral">{{ inst.status }}</span>{% endif %}</h3>
+      <p style="font-size: 0.85rem; color: #666; margin: 0.25rem 0 0 0;">Adresse retenue par /config :
+        {% if inst.email %}<code>{{ inst.email }}</code>, la dernière qu'il a reçue de ce plugin. Les cohortes et les
+        valeurs ci-dessous sont celles que /config sert à une requête qui porte cette adresse ; sans adresse, il ne
+        sert que le gabarit et les flags forcés.{% else %}aucune adresse{% endif %}</p>
+
+      <h4 style="font-size: 0.95rem; margin: 1rem 0 0.25rem 0;">Cohortes</h4>
+      {% if inst.cohorts %}
+      <ul style="margin: 0; padding-left: 1.25rem;">
+        {% for c in inst.cohorts %}<li><a href="/admin/cohorts/{{ c.id }}">{{ c.name }}</a> ({{ c.type }})</li>{% endfor %}
+      </ul>
+      {% else %}
+      <p style="color: #666; margin: 0;">Aucune cohorte.{% if not inst.email %} Sans adresse, un poste n'appartient à aucune cohorte.{% endif %}</p>
+      {% endif %}
+
+      <h4 style="font-size: 0.95rem; margin: 1rem 0 0.25rem 0;">Flags servis</h4>
+      {% if inst.flags %}
+      <table class="dm-table-compact">
+        <thead>
+          <tr><th>Flag</th><th>Valeur servie</th><th>Source</th><th>Écarté</th></tr>
+        </thead>
+        <tbody>
+          {% for f in inst.flags %}
+          <tr data-flag="{{ f.name }}"><td><code>{{ f.name }}</code></td>
+            <td>{% if f.value is none %}non servi{% elif f.value %}ON{% else %}OFF{% endif %}</td>
+            <td>{% if f.source == 'gabarit' %}gabarit, profil {{ inst.profile }}{% elif f.source == 'forcé' %}forcé par l'admin{% elif f.source == 'cohorte' %}surcharge de la cohorte {{ f.cohorts | join(', ') }}{% else %}-{% endif %}</td>
+            <td>{{ f.set_aside | join(' ; ') if f.set_aside else '-' }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <p style="font-size: 0.8rem; color: #666; margin: 0.5rem 0 0 0;">Un plugin qui demande un autre profil peut recevoir une autre valeur du gabarit.</p>
+      {% else %}
+      <p style="color: #666; margin: 0;">Aucun feature flag pour ce plugin.</p>
+      {% endif %}
+    </section>
     {% else %}
-    <p style="color: #666; margin-top: 1rem;">Aucun feature flag configure.</p>
-    {% endif %}
+    <p style="color: #666; margin-top: 1rem;">Aucune installation connue : /config n'a pas encore servi de plugin à ce poste.</p>
+    {% endfor %}
   </div>
 
   <!-- Tab: History -->

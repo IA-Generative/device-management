@@ -670,14 +670,36 @@ async def device_detail(request: Request, client_uuid: str):
                 raise HTTPException(404, "Appareil non trouve")
             connections = devices_svc.get_device_connections(cur, client_uuid)
             campaign_statuses = devices_svc.get_device_campaign_statuses(cur, client_uuid)
-            device_flags = devices_svc.get_device_flags(cur, client_uuid, device.get("email"))
+            installations = devices_svc.installations(cur, client_uuid)
+            if installations:
+                from app.main import _resolve_device_cohorts
+                profile = os.getenv("DM_CONFIG_PROFILE", "prod").strip().lower()
+                for installation in installations:
+                    cohort_ids = _resolve_device_cohorts(cur, email=installation["email"] or "",
+                                                         client_uuid=client_uuid)
+                    installation.update(devices_svc.installation_view(
+                        cur, installation, cohort_ids=cohort_ids, profile=profile,
+                        template_toggles=_served_template_toggles(cur, installation, profile, client_uuid)))
         return templates.TemplateResponse(request, "device_detail.html", {
             "request": request, "device": device,
             "connections": connections, "campaign_statuses": campaign_statuses,
-            "device_flags": device_flags, "timeago": timeago,
+            "installations": installations, "timeago": timeago,
         })
     finally:
         conn.close()
+
+
+def _served_template_toggles(cur, installation: dict, profile: str, client_uuid: str) -> dict:
+    """Les featureToggles du gabarit que /config sert à cette installation pour ce profil."""
+    from app.main import _apply_catalog_overrides, _apply_overrides, _load_config_template, _substitute_env
+    cfg = _load_config_template(profile, device=installation["device_type"], device_name=installation["slug"],
+                                cur=cur)
+    cfg = _substitute_env(cfg)
+    cfg = _apply_overrides(cfg, profile=profile, device=installation["device_type"], client_uuid=client_uuid)
+    cfg = _apply_catalog_overrides(cfg, plugin_id=installation["plugin_id"], profile=profile, cur=cur)
+    inner = cfg.get("config") if isinstance(cfg.get("config"), dict) else cfg
+    toggles = inner.get("featureToggles") if isinstance(inner, dict) else None
+    return toggles if isinstance(toggles, dict) else {}
 
 
 @router.post("/devices/{client_uuid}/revoke-relay")
@@ -880,6 +902,11 @@ async def api_keys_revoke(request: Request, key_pk: int):
         conn.close()
 
 
+def _is_htmx(request: Request) -> bool:
+    """La requête vient de htmx : elle attend un fragment, pas une page entière."""
+    return request.headers.get("HX-Request") == "true"
+
+
 @router.get("/cohorts", response_class=HTMLResponse)
 @require_admin
 async def cohorts_list(request: Request):
@@ -898,20 +925,25 @@ async def cohorts_list(request: Request):
 @require_admin
 async def cohorts_create(request: Request, name: str = Form(...),
                          type: str = Form("manual"), description: str = Form(""),
-                         members: str = Form("")):
-    # Les autres types exigent une configuration que cet écran ne saisit pas :
-    # créés ici, ils n'admettaient personne.
-    if type != "manual":
-        raise HTTPException(400, "Cet écran ne crée que des cohortes manuelles.")
+                         members: str = Form(""), pattern: str = Form("")):
+    # Le groupe Keycloak exige une configuration que cet écran ne saisit pas
+    # encore (#181) : créé ici, il n'admettrait personne.
+    if type not in cohorts_svc.CREATABLE_TYPES:
+        raise HTTPException(400, "Cet écran crée des cohortes manuelles ou par motif d'adresse.")
     try:
+        name = cohorts_svc.clean_name(name)
+        config = cohorts_svc.pattern_config(pattern) if type == "email_pattern" else None
         parsed_members = cohorts_svc.parse_member_lines(members)
-    except cohorts_svc.MemberError as e:
+    except (cohorts_svc.CohortError, cohorts_svc.MemberError) as e:
         raise HTTPException(400, str(e)) from e
+    if parsed_members and type != "manual":
+        raise HTTPException(400, "Une cohorte par motif d'adresse n'a pas de membres : "
+                                 "le motif décide qui en fait partie.")
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             cohort_id = cohorts_svc.create_cohort(
-                cur, name=name, description=description, type=type,
+                cur, name=name, description=description, type=type, config=config,
             )
             cohorts_svc.add_members(cur, cohort_id, parsed_members)
 
@@ -921,7 +953,16 @@ async def cohorts_create(request: Request, name: str = Form(...),
                       payload={"name": name, "type": type},
                       ip=request.client.host if request.client else None)
             conn.commit()
+            # htmx suivrait une redirection vers la page entière et la placerait
+            # dans la liste (#184) : il reçoit la liste seule.
+            if _is_htmx(request):
+                return templates.TemplateResponse(request, "_cohort_list.html", {
+                    "request": request, "cohorts": cohorts_svc.list_cohorts(cur),
+                })
         return RedirectResponse("/admin/cohorts", status_code=303)
+    except cohorts_svc.CohortError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
     except Exception as e:
         conn.rollback()
         logger.error("cohort create failed: %s", e)
@@ -939,11 +980,67 @@ async def cohort_detail(request: Request, cohort_id: int):
             cohort = cohorts_svc.get_cohort(cur, cohort_id)
             if not cohort:
                 raise HTTPException(404, "Cohorte non trouvee")
-            members = (cohorts_svc.get_ignored_members(cur, cohort_id)
-                       + cohorts_svc.get_cohort_members(cur, cohort_id))
+            context = _members_context(cur, cohort)
+            usage = cohorts_svc.cohort_usage(cur, cohort_id)
         return templates.TemplateResponse(request, "cohort_edit.html", {
-            "request": request, "cohort": cohort, "members": members,
+            "request": request, **context, "usage": usage, "status_labels": cohorts_svc.STATUS_LABELS,
         })
+    finally:
+        conn.close()
+
+
+def _members_context(cur, cohort: dict, *, flash: str | None = None, open_form: str | None = None) -> dict:
+    """Ce que la région des membres affiche : les lignes ignorées, puis les 100 adresses les plus récentes."""
+    members = (cohorts_svc.get_ignored_members(cur, cohort["id"])
+               + cohorts_svc.get_cohort_members(cur, cohort["id"]))
+    return {"cohort": cohort, "members": members, "flash": flash, "open_form": open_form}
+
+
+def _members_region(request: Request, cur, cohort_id: int, *, flash: str, open_form: str):
+    """Réponse à htmx après un ajout ou un retrait : la région des membres à jour (#208)."""
+    context = _members_context(cur, cohorts_svc.get_cohort(cur, cohort_id), flash=flash, open_form=open_form)
+    return templates.TemplateResponse(request, "_cohort_members.html", {"request": request, **context})
+
+
+def _plural(count: int, singular: str, plural: str) -> str:
+    # En français, zéro s'accorde au singulier.
+    return f"{count} {singular if count < 2 else plural}"
+
+
+@router.post("/cohorts/{cohort_id}")
+@require_admin
+async def cohort_update(request: Request, cohort_id: int, name: str = Form(""),
+                        description: str = Form(""), pattern: str | None = Form(None)):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            change = cohorts_svc.update_cohort(cur, cohort_id, name=name, description=description,
+                                               pattern=pattern)
+            if change is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            before, after = change
+            actor = getattr(request.state, "admin_session", {})
+            audit_log(cur, actor=actor, action="cohort.update",
+                      resource_type="cohort", resource_id=str(cohort_id),
+                      payload={"before": before, "after": after},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+            if _is_htmx(request):
+                return templates.TemplateResponse(request, "_cohort_header.html", {
+                    "request": request, "cohort": cohorts_svc.get_cohort(cur, cohort_id),
+                    "flash": "Cohorte modifiée.", "oob": True,
+                })
+        return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except cohorts_svc.CohortError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        conn.rollback()
+        logger.error("cohort update failed: %s", e)
+        raise HTTPException(400, str(e)) from e
     finally:
         conn.close()
 
@@ -959,6 +1056,14 @@ async def cohort_add_members(request: Request, cohort_id: int,
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            cohort = cohorts_svc.get_cohort(cur, cohort_id)
+            if cohort is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            # Seule une cohorte manuelle se décide par ses membres : ajoutés à une
+            # autre, ils n'admettraient personne (#187).
+            if cohort["type"] != "manual":
+                raise HTTPException(409, "Seule une cohorte manuelle reçoit des membres : celle-ci "
+                                         "décide de ses membres par sa règle.")
             count = cohorts_svc.add_members(cur, cohort_id, parsed_members)
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.add_members",
@@ -966,12 +1071,104 @@ async def cohort_add_members(request: Request, cohort_id: int,
                       payload={"added": count},
                       ip=request.client.host if request.client else None)
             conn.commit()
+            if _is_htmx(request):
+                return _members_region(request, cur, cohort_id, open_form="add",
+                                       flash=_plural(count, "membre ajouté.", "membres ajoutés."))
         return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
         raise HTTPException(400, str(e)) from e
     finally:
         conn.close()
+
+
+def _removed(count: int) -> str:
+    return _plural(count, "membre retiré.", "membres retirés.")
+
+
+def _remove_members(request: Request, cohort_id: int, mode: str, remove):
+    """Retrait commun aux trois gestes : `remove(cur)` renvoie (lignes retirées, message)."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            if cohorts_svc.get_cohort(cur, cohort_id) is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            removed, flash = remove(cur)
+            actor = getattr(request.state, "admin_session", {})
+            audit_log(cur, actor=actor, action="cohort.remove_members",
+                      resource_type="cohort", resource_id=str(cohort_id),
+                      payload={"removed": removed, "mode": mode},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+            if _is_htmx(request):
+                return _members_region(request, cur, cohort_id, flash=flash, open_form=mode)
+        return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except cohorts_svc.CohortError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        conn.rollback()
+        logger.error("cohort member removal failed: %s", e)
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
+
+
+@router.post("/cohorts/{cohort_id}/members/remove")
+@require_admin
+async def cohort_remove_members(request: Request, cohort_id: int, mode: str = Form(""),
+                                addresses: str = Form(""), pattern: str = Form("")):
+    if mode == "addresses":
+        def remove(cur):
+            removed, missing = cohorts_svc.remove_addresses(cur, cohort_id, addresses)
+            flash = _removed(removed)
+            if missing:
+                flash += f" {_plural(len(missing), 'adresse introuvable', 'adresses introuvables')} : " \
+                         + ", ".join(missing) + "."
+            return removed, flash
+    elif mode == "pattern":
+        def remove(cur):
+            removed = cohorts_svc.remove_matching(cur, cohort_id, pattern)
+            return removed, _removed(removed)
+    else:
+        raise HTTPException(400, "Retrait : choisissez « Adresses » ou « Motif ».")
+    return _remove_members(request, cohort_id, mode, remove)
+
+
+@router.post("/cohorts/{cohort_id}/members/preview", response_class=HTMLResponse)
+@require_admin
+async def cohort_removal_preview(request: Request, cohort_id: int, pattern: str = Form("")):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cohort = cohorts_svc.get_cohort(cur, cohort_id)
+            if cohort is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            try:
+                matches = cohorts_svc.members_matching(cur, cohort_id, pattern)
+            except cohorts_svc.CohortError as e:
+                raise HTTPException(400, str(e)) from e
+        return templates.TemplateResponse(request, "_cohort_removal_preview.html", {
+            "request": request, "cohort": cohort, "pattern": pattern, "matches": matches,
+        })
+    finally:
+        conn.close()
+
+
+@router.post("/cohorts/{cohort_id}/members/remove-selected")
+@require_admin
+async def cohort_remove_selected(request: Request, cohort_id: int,
+                                 selected: list[str] | None = Form(None)):
+    def remove(cur):
+        removed = cohorts_svc.remove_selected(cur, cohort_id, selected)
+        return removed, _removed(removed)
+    return _remove_members(request, cohort_id, "selection", remove)
 
 
 @router.delete("/cohorts/{cohort_id}")
@@ -980,15 +1177,29 @@ async def cohort_delete(request: Request, cohort_id: int):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            deleted = cohorts_svc.delete_cohort(cur, cohort_id)
+            if deleted is None:
+                raise HTTPException(404, "Cohorte non trouvée")
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.delete",
                       resource_type="cohort", resource_id=str(cohort_id),
+                      payload=deleted,
                       ip=request.client.host if request.client else None)
-            cohorts_svc.delete_cohort(cur, cohort_id)
             conn.commit()
+        # htmx suivrait la redirection et placerait la liste dans le formulaire :
+        # il fait changer de page au navigateur.
+        if _is_htmx(request):
+            return HTMLResponse("", headers={"HX-Redirect": "/admin/cohorts"})
         return RedirectResponse("/admin/cohorts", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except cohorts_svc.CohortInUse as e:
+        conn.rollback()
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
         conn.rollback()
+        logger.error("cohort delete failed: %s", e)
         raise HTTPException(400, str(e)) from e
     finally:
         conn.close()
@@ -1380,7 +1591,7 @@ async def campaign_detail(request: Request, campaign_id: int):
                 reach = None
         return templates.TemplateResponse(request, "campaign_detail.html", {
             "request": request, "campaign": campaign, "stats": stats, "events": events,
-            "reach": reach,
+            "reach": reach, "stage_to_widen": campaigns_svc.stage_to_widen(campaign),
         })
     finally:
         conn.close()
@@ -1434,6 +1645,9 @@ def _campaign_action(campaign_id: int, new_status: str, action_name: str,
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse(f"/admin/{redirect_prefix}/{campaign_id}", status_code=303)
+    except campaigns_svc.FinishedStatusError as e:
+        conn.rollback()
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
         conn.rollback()
         raise HTTPException(400, str(e)) from e
@@ -1469,6 +1683,37 @@ async def campaign_complete(request: Request, campaign_id: int):
 @require_admin
 async def campaign_rollback(request: Request, campaign_id: int):
     return _campaign_action(campaign_id, "rolled_back", "rollback", request)
+
+
+@router.post("/campaigns/{campaign_id}/widen-stage")
+@require_admin
+async def campaign_widen_stage(request: Request, campaign_id: int, percent: str = Form("")):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            widened = campaigns_svc.widen_fixed_stage(cur, campaign_id, percent)
+            if widened is None:
+                raise HTTPException(404, "Campagne non trouvée")
+            old, new, plugin_id = widened
+            actor = getattr(request.state, "admin_session", {})
+            audit_log(cur, actor=actor, action="campaign.widen_stage",
+                      resource_type="campaign", resource_id=str(campaign_id),
+                      payload={"from": old, "to": new, "plugin_id": plugin_id},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+        return RedirectResponse(f"/admin/campaigns/{campaign_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except campaigns_svc.StageError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        conn.rollback()
+        logger.error("campaign widen stage failed: %s", e)
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
 
 
 # ─── Deploy Wizard (Deploiement 1-2-3) ────────────────────────────────
@@ -4082,6 +4327,9 @@ def _catalog_deploy_action(plugin_id: int, campaign_id: int, new_status: str,
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse(f"/admin/catalog/{plugin_id}?tab=deployments", status_code=303)
+    except campaigns_svc.FinishedStatusError as e:
+        conn.rollback()
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
         conn.rollback()
         raise HTTPException(400, str(e)) from e
@@ -4226,6 +4474,9 @@ async def communication_status(request: Request, comm_id: int,
                       ip=request.client.host if request.client else None)
             conn.commit()
         return RedirectResponse(f"/admin/communications/{comm_id}", status_code=303)
+    except comms_svc.FinishedStatusError as e:
+        conn.rollback()
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
         conn.rollback()
         raise HTTPException(400, str(e)) from e

@@ -195,13 +195,29 @@ def create_campaign(cur, *, name: str, description: str = "", type: str = "plugi
     return cur.fetchone()[0]
 
 
+FINISHED = ("completed", "rolled_back")
+
+
+class FinishedStatusError(ValueError):
+    """Transition refusée : une campagne terminée ou annulée ne revient pas en vie."""
+
+
 def update_campaign_status(cur, campaign_id: int, new_status: str) -> bool:
     """Update campaign status. Returns True if updated.
+
+    Une campagne terminée ou annulée ne passe plus qu'à l'autre statut terminé
+    (FinishedStatusError) : réactivée, elle auto-compléterait celles qui l'ont
+    remplacée.
 
     À l'activation, applique l'auto-complétion scopée (les transitions manuelles
     activate/resume ne passent pas par create_campaign) : sinon activer un rollout
     général via draft→active laisserait 2 gagnants généraux non déterministes.
     """
+    cur.execute("SELECT status FROM campaigns WHERE id = %s FOR UPDATE", (campaign_id,))
+    current = cur.fetchone()
+    if current and current[0] in FINISHED and new_status not in FINISHED:
+        raise FinishedStatusError("Cette campagne est terminée : elle ne peut plus être réactivée ni mise en "
+                                  "pause. Créez une nouvelle campagne.")
     if new_status == "active":
         cur.execute("""
             SELECT plugin_id, COALESCE(is_experiment, false), target_cohort_id, artifact_id
@@ -218,6 +234,55 @@ def update_campaign_status(cur, campaign_id: int, new_status: str) -> bool:
         RETURNING id
     """, (new_status, campaign_id))
     return cur.fetchone() is not None
+
+
+class StageError(ValueError):
+    """Élargissement refusé : la campagne n'a pas de palier fixe à élargir, ou la valeur ne l'élargit pas."""
+
+
+def stage_to_widen(campaign: dict) -> int | None:
+    """Palier fixe que la page d'une campagne propose d'élargir, ou None."""
+    if campaign.get("status") in FINISHED or campaign.get("is_experiment"):
+        return None
+    current = update_rules.fixed_stage_percent(_as_dict(campaign.get("rollout_config")))
+    return current if current is not None and current < 100 else None
+
+
+def widen_fixed_stage(cur, campaign_id: int, percent) -> tuple[int, int, int | None] | None:
+    """Élargit le palier fixe d'une campagne : (ancien, nouveau, plugin), None si elle n'existe pas.
+
+    Le tirage porte sur l'adresse (update_rules.rollout_admits) : les postes
+    déjà servis le restent. À 100 % le palier est retiré, et les postes sans
+    adresse sont servis aussi. StageError pour une campagne terminée, une
+    expérimentation, une campagne sans palier fixe, ou une valeur qui n'est pas
+    un entier entre l'actuelle (exclue) et 100.
+    """
+    cur.execute("""
+        SELECT status, COALESCE(is_experiment, false), rollout_config, plugin_id
+        FROM campaigns WHERE id = %s FOR UPDATE
+    """, (campaign_id,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    status, is_experiment, rollout_config, plugin_id = row
+    if status in FINISHED:
+        raise StageError("Cette campagne est terminée : son palier ne s'élargit plus.")
+    if is_experiment:
+        raise StageError("Une campagne d'expérimentation vise une cohorte, sans palier à élargir.")
+    current = update_rules.fixed_stage_percent(_as_dict(rollout_config))
+    if current is None:
+        raise StageError("Cette campagne n'a pas de palier fixe : ses paliers horaires s'élargissent seuls.")
+    refusal = f"Palier : indiquez un nombre entier entre {current + 1} et 100."
+    try:
+        new = int(str(percent).strip())
+    except ValueError as e:
+        raise StageError(refusal) from e
+    if not current < new <= 100:
+        raise StageError(refusal)
+    config = update_rules.fixed_stage_config(new)
+    cur.execute("UPDATE campaigns SET rollout_config = %s, updated_at = NOW() WHERE id = %s",
+                (None if config is None else json.dumps(config), campaign_id))
+    return current, new, plugin_id
 
 
 # ── Qui cette campagne sert-elle ? (issue #132) ──────────────────────────────

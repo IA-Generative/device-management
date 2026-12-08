@@ -1,68 +1,80 @@
 {% extends "base.html" %}
 {% block title %}Cohorte {{ cohort.name }}{% endblock %}
 {% block breadcrumb %}
-<div class="dm-breadcrumb">
+<div class="dm-breadcrumb" id="cohort-breadcrumb">
   <a href="/admin/cohorts">Cohortes</a> &rsaquo; {{ cohort.name }}
 </div>
 {% endblock %}
 {% block content %}
-<h1 class="dm-page-title">{{ cohort.name }}</h1>
+{% include "_cohort_header.html" %}
 
-<div class="dm-grid-2">
-  <div>
-    <table class="dm-table-compact">
-      <tr><th style="width:30%;">Type</th><td><span class="dm-badge dm-badge--info">{{ cohort.type }}</span>
-        {% if cohort.type == 'percentage' %}<span class="dm-badge dm-badge--neutral">retirée</span>
-        <p style="font-size:0.85rem;color:#666;margin:0.35rem 0 0 0;">Le type pourcentage est retiré : cette cohorte n'admet plus personne. Les flags, communications et expérimentations qui la visent ne s'appliquent plus. Pour viser un pourcentage des comptes, déployez avec la cible « pourcentage » : c'est un palier fixe de la campagne.</p>{% endif %}</td></tr>
-      <tr><th>Description</th><td>{{ cohort.description or '-' }}</td></tr>
-      <tr><th>Creee le</th><td>{{ cohort.created_at.strftime('%d/%m/%Y %H:%M') if cohort.created_at else '-' }}</td></tr>
-      <tr><th>Config</th><td><code>{{ cohort.config }}</code></td></tr>
-    </table>
-  </div>
-</div>
-
-<h2 style="font-size: 1.125rem; margin-top: 2rem;">Membres ({{ members | length }})</h2>
-{% if members %}
+<h2 style="font-size: 1.125rem; margin-top: 2rem;">Utilisée par</h2>
+{% if usage.campaigns or usage.communications or usage.overrides %}
 <table class="dm-table-compact">
   <thead>
-    <tr><th>Type</th><th>Identifiant</th><th>Ajoute le</th></tr>
+    <tr><th>Objet</th><th>Nom</th><th>Statut ou valeur</th></tr>
   </thead>
   <tbody>
-    {% for m in members %}
-    <tr>
-      <td>{{ m.identifier_type }}{% if m.identifier_type == 'client_uuid' %}
-        <span class="dm-badge dm-badge--warning"
-              title="Un identifiant d'installation ne désigne personne : ajoutez l'adresse de la personne.">ignoré</span>{% endif %}</td>
-      <td><code>{{ m.identifier_value }}</code></td>
-      <td>{{ m.added_at.strftime('%d/%m/%Y %H:%M') if m.added_at else '-' }}</td>
-    </tr>
+    {% for c in usage.campaigns %}
+    <tr><td>Campagne{% if c.is_experiment %} d'expérimentation{% endif %}</td>
+      <td><a href="/admin/campaigns/{{ c.id }}">{{ c.name }}</a></td>
+      <td>{{ status_labels.get(c.status, c.status) }}</td></tr>
+    {% endfor %}
+    {% for c in usage.communications %}
+    <tr><td>Communication</td>
+      <td><a href="/admin/communications/{{ c.id }}">{{ c.title }}</a></td>
+      <td>{{ status_labels.get(c.status, c.status) }}</td></tr>
+    {% endfor %}
+    {% for o in usage.overrides %}
+    <tr><td>Surcharge de flag</td>
+      <td><a href="/admin/flags/{{ o.flag_id }}">{{ o.plugin_slug }} / {{ o.flag }}</a></td>
+      <td>{{ 'activé' if o.value else 'désactivé' }}</td></tr>
     {% endfor %}
   </tbody>
 </table>
+<p style="font-size: 0.85rem; color: #666;">Une campagne ou une communication en brouillon, active ou en pause
+  empêche la suppression. Les autres ne visent plus aucune cohorte après la suppression ; les surcharges de flag
+  sont supprimées avec la cohorte.</p>
 {% else %}
-<p style="color: #666;">Aucun membre.</p>
+<p style="color: #666;">Aucune campagne, communication ni surcharge de flag ne vise cette cohorte.</p>
 {% endif %}
 
-<!-- Add members -->
-{% if cohort.type == 'manual' %}
-<details style="margin-top: 1rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;">
-  <summary style="cursor: pointer; font-weight: 600;">+ Ajouter des membres</summary>
-  <form hx-post="/admin/cohorts/{{ cohort.id }}/members" hx-swap="none"
-        data-refusal-alert
-        style="margin-top: 0.5rem;">
-    <div class="dm-form-row">
-      <textarea class="dm-input" name="members" rows="3"
-                placeholder="Une adresse par ligne"></textarea>
-    </div>
-    <button type="submit" class="dm-btn dm-btn--primary dm-btn--sm">Ajouter</button>
-  </form>
-</details>
-{% endif %}
+{% include "_cohort_members.html" %}
 
+{% set n_overrides = usage.overrides | length %}
 <div style="margin-top: 2rem;">
-  <form hx-delete="/admin/cohorts/{{ cohort.id }}" hx-confirm="Supprimer cette cohorte ?"
+  <form hx-delete="/admin/cohorts/{{ cohort.id }}" data-refusal-alert
+        hx-confirm="Supprimer cette cohorte ?{% if n_overrides == 1 %} 1 surcharge de flag sera supprimée avec elle.{% elif n_overrides > 1 %} {{ n_overrides }} surcharges de flag seront supprimées avec elle.{% endif %}"
         style="display: inline;">
     <button type="submit" class="dm-btn dm-btn--danger dm-btn--sm">Supprimer la cohorte</button>
   </form>
 </div>
+<script>
+// Écouté sur document : htmx remplace la région des membres après chaque geste.
+document.addEventListener('change', function (e) {
+  var region = document.getElementById('cohort-members');
+  if (!region || !region.contains(e.target)) return;
+  if (e.target.matches('[data-removal-mode]')) {
+    region.querySelectorAll('[data-for-mode]').forEach(function (form) {
+      form.hidden = form.getAttribute('data-for-mode') !== e.target.value;
+    });
+    return;
+  }
+  var checks = region.querySelectorAll('[data-member-check]');
+  if (e.target.matches('[data-check-all]')) {
+    checks.forEach(function (c) { c.checked = e.target.checked; });
+  } else if (!e.target.matches('[data-member-check]')) {
+    return;
+  }
+  var checked = region.querySelectorAll('[data-member-check]:checked').length;
+  region.querySelectorAll('[data-selection-count]').forEach(function (s) { s.textContent = checked; });
+  var all = region.querySelector('[data-check-all]');
+  if (all) {
+    all.checked = checked > 0 && checked === checks.length;
+    all.indeterminate = checked > 0 && checked < checks.length;
+  }
+  var button = region.querySelector('[data-remove-selection]');
+  if (button) button.disabled = checked === 0;
+});
+</script>
 {% endblock %}

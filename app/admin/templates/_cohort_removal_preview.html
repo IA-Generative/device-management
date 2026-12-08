@@ -1,0 +1,18 @@
+{# Aperçu d'un retrait par motif : rien n'est retiré avant la confirmation. #}
+{% if matches %}
+<p style="margin: 0.5rem 0;">{{ matches | length }} {{ 'membre correspond' if matches | length == 1 else 'membres correspondent' }}
+  au motif <code>{{ pattern }}</code> :</p>
+<ul style="margin: 0 0 0.5rem 1.25rem; font-size: 0.9rem;">
+  {% for address in matches[:100] %}<li><code>{{ address }}</code></li>{% endfor %}
+  {% if matches | length > 100 %}<li>… et {{ matches | length - 100 }} autres.</li>{% endif %}
+</ul>
+<form hx-post="/admin/cohorts/{{ cohort.id }}/members/remove"
+      hx-target="#cohort-members" hx-swap="outerHTML"
+      data-refusal-alert>
+  <input type="hidden" name="mode" value="pattern">
+  <input type="hidden" name="pattern" value="{{ pattern }}">
+  <button type="submit" class="dm-btn dm-btn--danger dm-btn--sm">{{ 'Retirer ce membre' if matches | length == 1 else 'Retirer ces %d membres' % (matches | length) }}</button>
+</form>
+{% else %}
+<p style="margin: 0.5rem 0; color: #666;">Aucun membre ne correspond au motif <code>{{ pattern }}</code>.</p>
+{% endif %}

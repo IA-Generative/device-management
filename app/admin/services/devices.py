@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ...services import flag_rules
+
 
 def list_devices(cur, *, owner: str = None, platform: str = None,
                  health: str = None, enrollment: str = None,
@@ -164,21 +166,32 @@ def get_device_campaign_statuses(cur, client_uuid: str) -> list[dict]:
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
 
 
-def get_device_flags(cur, client_uuid: str, email: str = None) -> list[dict]:
-    """Get effective feature flag values for a device."""
+def installations(cur, client_uuid: str) -> list[dict]:
+    """Les plugins que /config a vus sur ce poste, avec l'adresse et la version qu'il a retenues."""
     cur.execute("""
-        SELECT ff.id, ff.name, ff.description, ff.default_value,
-               ffo.value AS override_value, ffo.min_plugin_version,
-               c.name AS cohort_name
-        FROM feature_flags ff
-        LEFT JOIN feature_flag_overrides ffo ON ffo.feature_id = ff.id
-        LEFT JOIN cohorts c ON c.id = ffo.cohort_id
-        LEFT JOIN cohort_members cm ON cm.cohort_id = c.id
-            AND (
-                (cm.identifier_type = 'client_uuid' AND cm.identifier_value = %s)
-                OR (cm.identifier_type = 'email' AND cm.identifier_value = %s)
-            )
-        ORDER BY ff.name
-    """, (client_uuid, email or ""))
-    cols = [d[0] for d in cur.description]
-    return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+        SELECT pi.plugin_id, p.slug, p.name, p.device_type, pi.email, pi.installed_version,
+               pi.status, pi.last_seen_at
+        FROM plugin_installations pi
+        JOIN plugins p ON p.id = pi.plugin_id
+        WHERE pi.client_uuid = %s
+        ORDER BY p.slug
+    """, (client_uuid,))
+    keys = ("plugin_id", "slug", "name", "device_type", "email", "installed_version", "status", "last_seen_at")
+    return [dict(zip(keys, row, strict=True)) for row in cur.fetchall()]
+
+
+def installation_view(cur, installation: dict, *, cohort_ids: list[int], template_toggles: dict,
+                      profile: str) -> dict:
+    """Ce que /config sert à une installation : ses cohortes et ses flags, expliqués par flag_rules."""
+    cohorts = []
+    if cohort_ids:
+        cur.execute("SELECT id, name, type FROM cohorts WHERE id = ANY(%s) ORDER BY name", (list(cohort_ids),))
+        cohorts = [dict(zip(("id", "name", "type"), row, strict=True)) for row in cur.fetchall()]
+    flags = flag_rules.explain(
+        template_toggles=template_toggles,
+        forced_rows=flag_rules.fetch_forced_rows(cur, installation["slug"]),
+        override_rows=flag_rules.fetch_override_rows(cur, cohort_ids, installation["slug"]),
+        plugin_version=installation["installed_version"] or "",
+        cohort_names={c["id"]: c["name"] for c in cohorts},
+    )
+    return {"cohorts": cohorts, "flags": flags, "profile": profile}
