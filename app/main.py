@@ -4368,9 +4368,12 @@ def _api_campaign_action(campaign_id: int, new_status: str):
     db_url = _db_url()
     if not db_url:
         return JSONResponse({"ok": False, "error": "Database not configured"}, status_code=500)
+    conn = None
     try:
+        # Une seule transaction : le verrou que update_campaign_status pose sur la
+        # campagne tient jusqu'à l'écriture, auto-complétion comprise. En autocommit
+        # il tombait sitôt le statut lu, et une clôture concurrente était ranimée.
         conn = psycopg2.connect(db_url)
-        conn.autocommit = True
         with conn.cursor() as cur:
             # Transition de statut : même implémentation que l'admin, y compris
             # l'auto-complétion scopée à l'activation (start/resume ne passent pas
@@ -4380,14 +4383,19 @@ def _api_campaign_action(campaign_id: int, new_status: str):
             try:
                 updated = _campaigns_svc.update_campaign_status(cur, campaign_id, new_status)
             except _campaigns_svc.FinishedStatusError as e:
-                conn.close()
+                conn.rollback()
                 return JSONResponse({"ok": False, "error": str(e), "code": "campaign_finished"}, status_code=409)
-        conn.close()
+        conn.commit()
         if not updated:
             return JSONResponse({"ok": False, "error": "Campaign not found"}, status_code=404)
         return JSONResponse({"ok": True, "campaign_id": campaign_id, "status": new_status})
     except Exception as e:
+        if conn is not None:
+            conn.rollback()
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @app.get("/api/campaigns/{campaign_id}/progress")

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -116,6 +118,50 @@ def test_live_transitions_still_work(site):
                         ("campaigns/resume", "active"), ("campaigns/complete", "completed")]:
         assert _act(site, how, campaign_id).status_code == 303
         assert _status(site, "campaigns", campaign_id) == status
+
+
+def _wait_for_a_lock_wait(site, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if site.sql("SELECT count(*) FROM pg_stat_activity "
+                    "WHERE wait_event_type = 'Lock' AND datname = current_database()")[0][0]:
+            return
+        time.sleep(0.05)
+    raise AssertionError("la reprise n'attend aucun verrou")
+
+
+def test_api_resume_racing_a_closure_never_revives_the_campaign(site):
+    """Une reprise par l'API attend le verrou de la campagne qu'elle remplace, et l'on clôt entre-temps la campagne reprise.
+
+    En autocommit, la reprise relâchait la campagne sitôt lue « en pause » : la clôture passait, puis la reprise
+    la ranimait. Dans une transaction, la clôture attend la reprise ; PostgreSQL rompt l'interblocage en annulant
+    l'une des deux, et une campagne close n'est jamais ranimée.
+    """
+    import psycopg2
+
+    artifact_id = _general(site)
+    [(general_id,)] = site.sql("SELECT id FROM campaigns WHERE plugin_id = %s AND status = 'active'",
+                               (site.plugin_id,))
+    campaign_id = _campaign(site, "paused", artifact_id)
+    closer = psycopg2.connect(site.db_url)
+    try:
+        with ThreadPoolExecutor(1) as pool, closer.cursor() as cur:
+            cur.execute("SELECT id FROM campaigns WHERE id = %s FOR UPDATE", (general_id,))
+            resume = pool.submit(site.http.patch, f"/api/campaigns/{campaign_id}/resume", headers=_ADMIN)
+            _wait_for_a_lock_wait(site)
+            try:
+                cur.execute("UPDATE campaigns SET status = 'completed' WHERE id = %s", (campaign_id,))
+                closer.commit()
+                closed = True
+            except psycopg2.Error as e:
+                assert getattr(e, "pgcode", None) == "40P01", e
+                closer.rollback()
+                closed = False
+            resume.result(timeout=30)
+    finally:
+        closer.close()
+
+    assert _status(site, "campaigns", campaign_id) == ("completed" if closed else "active")
 
 
 def test_refusal_detail_is_readable(site):
