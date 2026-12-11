@@ -926,17 +926,39 @@ async def cohorts_list(request: Request):
 
 @router.get("/cohorts/keycloak-groups", response_class=HTMLResponse)
 @require_admin
-async def cohorts_keycloak_groups(request: Request):
-    """Le sélecteur des groupes du realm, pour un formulaire de cohorte. Toujours 200 : il dit ce qui manque."""
+async def cohorts_keycloak_groups(request: Request, cohort_id: int | None = None):
+    """Le sélecteur des groupes du realm, pour un formulaire de cohorte. Toujours 200 : il dit ce qui manque.
+
+    Avec `cohort_id`, les groupes que la cohorte suit sont cochés ; ceux que la
+    liste ne porte pas (disparus de Keycloak, ou au-delà de la troncature)
+    restent proposés, pour qu'un enregistrement ne les retire pas en silence.
+    """
     from starlette.concurrency import run_in_threadpool
-    context = {"request": request, "message": None, "groups": [], "truncated": False}
+    context = {"request": request, "message": None, "groups": [], "truncated": False,
+               "selected_ids": set(), "selected_paths": set(), "unlisted": [], "include_subgroups": False}
     if not keycloak_groups.configured():
         context["message"] = cohorts_svc.KEYCLOAK_NOT_CONFIGURED
-    else:
+        return templates.TemplateResponse(request, "_keycloak_groups.html", context)
+    followed = []
+    if cohort_id is not None:
+        conn = get_db_connection()
         try:
-            context["groups"], context["truncated"] = await run_in_threadpool(keycloak_groups.list_groups)
-        except keycloak_groups.Unavailable as e:
-            context["message"] = f"Les groupes n'ont pas pu être lus : {e} Réessayez plus tard."
+            with conn.cursor() as cur:
+                cohort = cohorts_svc.get_cohort(cur, cohort_id)
+        finally:
+            conn.close()
+        if cohort is not None and cohort["type"] == "keycloak_group":
+            followed, context["include_subgroups"] = cohort["groups"], cohort["include_subgroups"]
+    try:
+        context["groups"], context["truncated"] = await run_in_threadpool(keycloak_groups.list_groups)
+    except keycloak_groups.Unavailable as e:
+        context["message"] = f"Les groupes n'ont pas pu être lus : {e} Réessayez plus tard."
+        return templates.TemplateResponse(request, "_keycloak_groups.html", context)
+    listed_ids = {group.id for group in context["groups"]}
+    # Une ancienne config nomme son groupe par son seul chemin.
+    context["selected_ids"] = {group["id"] for group in followed if group["id"]}
+    context["selected_paths"] = {group["path"] for group in followed if not group["id"]}
+    context["unlisted"] = [group for group in followed if group["id"] and group["id"] not in listed_ids]
     return templates.TemplateResponse(request, "_keycloak_groups.html", context)
 
 
@@ -1063,14 +1085,33 @@ def _plural(count: int, singular: str, plural: str) -> str:
 @router.post("/cohorts/{cohort_id}")
 @require_admin
 async def cohort_update(request: Request, cohort_id: int, name: str = Form(""),
-                        description: str = Form(""), pattern: str | None = Form(None)):
+                        description: str = Form(""), pattern: str | None = Form(None),
+                        groups: list[str] = Form([]), include_subgroups: str = Form(""),
+                        groups_loaded: str = Form("")):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            new_groups = reading = None
+            cohort = cohorts_svc.get_cohort(cur, cohort_id) if groups_loaded else None
+            # Aucune transaction ne reste ouverte pendant que Keycloak répond.
+            conn.rollback()
+            # Sans le sélecteur dans le formulaire (groups_loaded), les groupes restent ceux de la cohorte.
+            if cohort is not None and cohort["type"] == "keycloak_group":
+                ticked = cohorts_svc.groups_config(groups, bool(include_subgroups))
+                if cohort_rules.keycloak_config(ticked) != (cohort["groups"], cohort["include_subgroups"]):
+                    reading, failure = await _read_ticked_groups(ticked)
+                    if failure is not None:
+                        # Enregistrés sans lecture, les nouveaux groupes laisseraient
+                        # servir les membres des anciens jusqu'au retour de Keycloak.
+                        raise HTTPException(400, "Keycloak n'a pas pu être lu, la cohorte n'est pas "
+                                                 f"modifiée : {failure} Réessayez plus tard.")
+                    new_groups = ticked
             change = cohorts_svc.update_cohort(cur, cohort_id, name=name, description=description,
-                                               pattern=pattern)
+                                               pattern=pattern, groups_config=new_groups)
             if change is None:
                 raise HTTPException(404, "Cohorte non trouvée")
+            if reading is not None:
+                cohort_sync.apply(cur, cohort_id, reading, expected_config=new_groups)
             before, after = change
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.update",
@@ -1079,10 +1120,13 @@ async def cohort_update(request: Request, cohort_id: int, name: str = Form(""),
                       ip=request.client.host if request.client else None)
             conn.commit()
             if _is_htmx(request):
-                return templates.TemplateResponse(request, "_cohort_header.html", {
-                    "request": request, "cohort": cohorts_svc.get_cohort(cur, cohort_id),
-                    "flash": "Cohorte modifiée.", "oob": True,
-                })
+                context = {"request": request, "cohort": cohorts_svc.get_cohort(cur, cohort_id),
+                           "flash": "Cohorte modifiée.", "oob": True}
+                if reading is not None:
+                    # Changer les groupes change les membres : leur région suit, hors de l'en-tête.
+                    context.update(_members_context(cur, context["cohort"], flash=context["flash"]),
+                                   members_oob=True)
+                return templates.TemplateResponse(request, "_cohort_header.html", context)
         return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
     except HTTPException:
         conn.rollback()

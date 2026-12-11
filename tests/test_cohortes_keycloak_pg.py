@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 from tests.keycloak_utils import FakeKeycloak, group_id, set_setting
-from tests.test_cohortes_admin_pg import _audit, _detail, _htmx, _insert, _missing_id, _post, _row
+from tests.test_cohortes_admin_pg import _audit, _detail, _edit, _htmx, _insert, _missing_id, _post, _row
 from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     _ALICE,
     _REPO_ROOT,
@@ -719,3 +719,135 @@ def test_campaign_form_no_longer_sends_to_sql_for_a_keycloak_cohort(base):
     html = _page(base, "/admin/campaigns/new")
 
     assert "SQL" not in html and "groupes Keycloak" in html
+
+
+def _picker(site, cohort_id: int) -> dict:
+    """{valeur de la case: cochée ?} du sélecteur ouvert pour modifier la cohorte, et son html."""
+    html = _page(site, f"/admin/cohorts/keycloak-groups?cohort_id={cohort_id}")
+    boxes = re.findall(r'<input type="checkbox" name="groups" value="([^"]+)"([^>]*)>', html)
+    return {value: "checked" in rest for value, rest in boxes}, html
+
+
+def test_edit_changes_the_groups_and_the_option_and_reads_at_once(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    _post(base, f"/admin/cohorts/{cohort}/members/remove", {"mode": "addresses", "addresses": "alice@example.org"})
+
+    res = _htmx(base, f"/admin/cohorts/{cohort}", {
+        "name": "it-cohortes-groupe", "description": "la DSI", "groups_loaded": "1",
+        "groups": _ticked("/dsi"), "include_subgroups": "1"})
+
+    assert res.status_code == 200, res.text
+    wanted = _followed("/dsi", include_subgroups=True)
+    assert _config(base, cohort) == wanted
+    assert _members(base, cohort) == {"chef@example.org": "keycloak", "zoe@example.org": "keycloak"}
+    assert _excluded(base, cohort) == {"alice@example.org": "keycloak"}
+    assert _audit(base, "cohort.update", cohort)[-1]["after"] == {
+        "name": "it-cohortes-groupe", "description": "la DSI", "config": wanted}
+    header, members = res.text.split('id="cohort-members" hx-swap-oob="true"')
+    assert 'id="cohort-header"' in header and "<code>/dsi</code>" in header and "/pilotes" not in header
+    assert "<code>zoe@example.org</code>" in members and "<code>bob@example.org</code>" not in members
+    assert "Cohorte modifiée." in header and "Cohorte modifiée." not in members
+
+
+def test_edit_without_the_picker_keeps_the_groups(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    calls = len(keycloak.requests)
+
+    res = _edit(base, cohort, name="it-cohortes-renommee", description="")
+
+    assert res.status_code == 303
+    assert base.sql("SELECT name, config FROM cohorts WHERE id = %s", (cohort,)) == [
+        ("it-cohortes-renommee", _followed("/pilotes"))]
+    assert sorted(_members(base, cohort)) == ["alice@example.org", "bob@example.org"]
+    assert len(keycloak.requests) == calls
+
+
+def test_edit_with_the_same_groups_does_not_ask_keycloak(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    keycloak.fail("/groups", 503)
+
+    res = _edit(base, cohort, name="it-cohortes-renommee", description="", groups_loaded="1",
+                groups=_ticked("/pilotes"))
+
+    assert res.status_code == 303
+    assert base.sql("SELECT name, config FROM cohorts WHERE id = %s", (cohort,)) == [
+        ("it-cohortes-renommee", _followed("/pilotes"))]
+    assert _state(base, cohort)[1] is None
+
+
+@pytest.mark.parametrize("fields, down, refusal", [
+    ({}, False, "cochez au moins un groupe"),
+    ({"groups": ["g-disparu|/disparu", "g-dsi|/dsi"]}, False, "Groupe introuvable dans Keycloak : /disparu."),
+    ({"groups": ["g-dsi|/dsi"]}, True, "la cohorte n'est pas modifiée"),
+])
+def test_edit_is_refused_with_no_group_ticked_a_vanished_group_or_keycloak_down(base, conn, keycloak,
+                                                                             fields, down, refusal):
+    cohort = _read_cohort(base, conn)
+    if down:
+        keycloak.fail("/groups/", 503)
+
+    res = _edit(base, cohort, name="it-cohortes-renommee", description="", groups_loaded="1", **fields)
+
+    assert refusal in _detail(res, 400)
+    assert base.sql("SELECT name, config FROM cohorts WHERE id = %s", (cohort,)) == [
+        ("it-cohortes-groupe", _followed("/pilotes"))]
+    assert sorted(_members(base, cohort)) == ["alice@example.org", "bob@example.org"]
+    assert _audit(base, "cohort.update", cohort) == []
+
+
+def test_picker_of_the_edit_form_ticks_the_current_groups(base, keycloak):
+    followed = _insert(base, "it-cohortes-groupe", "keycloak_group", {
+        "groups": [{"id": "g-dsi", "path": "/dsi"}, {"id": "g-disparu", "path": "/disparu"}],
+        "include_subgroups": True})
+    legacy = _insert(base, "it-cohortes-ancienne", "keycloak_group", {"group_name": "pilotes"})
+
+    boxes, html = _picker(base, followed)
+
+    assert boxes == {"g-disparu|/disparu": True, "g-pilotes|/pilotes": False, "g-dsi|/dsi": True,
+                     "g-dsi-equipe-a|/dsi/equipe-a": False}
+    assert "absent de Keycloak" in html
+    assert "checked" in re.search(r'<input type="checkbox" name="include_subgroups"[^>]*>', html).group(0)
+
+    boxes, html = _picker(base, legacy)
+
+    assert boxes == {"g-pilotes|/pilotes": True, "g-dsi|/dsi": False, "g-dsi-equipe-a|/dsi/equipe-a": False}
+    assert "checked" not in re.search(r'<input type="checkbox" name="include_subgroups"[^>]*>', html).group(0)
+
+
+def test_page_and_list_show_the_groups_the_option_and_a_missing_group(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _insert(base, "it-cohortes-groupe", "keycloak_group",
+                     _followed("/pilotes", "/dsi", include_subgroups=True))
+    cohort_sync.sync_cohort(conn, cohort)
+    keycloak.set_tree({"dsi": _TREE["dsi"]})
+    cohort_sync.sync_cohort(conn, cohort)
+
+    header = _page(base, f"/admin/cohorts/{cohort}").split('id="cohort-header"')[1].split("<details")[0]
+
+    assert "<th>Groupes</th>" in header and "<th>Config</th>" not in header
+    assert "<code>/pilotes</code>" in header and "<code>/dsi</code>" in header
+    assert "sous-groupes inclus" in header
+    assert header.count("groupe introuvable") == 1 and "groupe introuvable : /pilotes" in header
+    assert "groupe introuvable : /pilotes" in _row(_page(base, "/admin/cohorts"), "it-cohortes-groupe")
+
+    manual = _insert(base, "it-cohortes-manuelle", "manual", {})
+    assert "<th>Config</th>" in _page(base, f"/admin/cohorts/{manual}")
+
+
+def test_incomplete_keycloak_cohort_is_completed_by_ticking_groups(base, keycloak):
+    cohort = _insert(base, "it-cohortes-groupe", "keycloak_group", {})
+
+    html = _page(base, f"/admin/cohorts/{cohort}")
+
+    assert "incomplète : groupe manquant" in html and "Cochez ses groupes ci-dessous." in html
+    assert "#181" not in html
+    [(attrs, form)] = re.findall(r"<details\b([^>]*)>(.*?)</details>", html.split('id="cohort-members"')[0], re.S)
+    assert "open" in attrs.split()
+    assert f'data-groups-url="/admin/cohorts/keycloak-groups?cohort_id={cohort}"' in form
+
+    res = _edit(base, cohort, name="it-cohortes-groupe", description="", groups_loaded="1",
+                groups=_ticked("/pilotes"))
+
+    assert res.status_code == 303
+    assert "incomplète" not in _page(base, f"/admin/cohorts/{cohort}")
+    assert sorted(_members(base, cohort)) == ["alice@example.org", "bob@example.org"]

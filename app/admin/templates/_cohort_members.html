@@ -1,6 +1,6 @@
 {# Région rafraîchie par htmx après un ajout ou un retrait de membres. #}
 {% set keycloak = cohort.type == 'keycloak_group' %}
-<div id="cohort-members">
+<div id="cohort-members"{% if members_oob %} hx-swap-oob="true"{% endif %}>
 {% if flash %}<div class="dm-flash dm-flash--success" style="margin-top: 2rem;">{{ flash }}</div>{% endif %}
 <h2 style="font-size: 1.125rem; margin-top: 2rem;">Membres ({{ members | length }})</h2>
 {% if members %}

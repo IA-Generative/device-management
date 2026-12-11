@@ -6,13 +6,20 @@
 <input class="dm-input" type="search" data-group-filter placeholder="Filtrer les groupes"
        aria-label="Filtrer les groupes">
 <div style="max-height: 16rem; overflow-y: auto; border: 1px solid #e5e5e5; border-radius: 4px; padding: 0.5rem; margin-top: 0.5rem;">
+  {% for g in unlisted %}
+  <label style="display: block;" data-group>
+    <input type="checkbox" name="groups" value="{{ g.id }}|{{ g.path }}" checked> {{ g.path }}
+    <span class="dm-badge dm-badge--warning">{{ 'hors de la liste tronquée' if truncated else 'absent de Keycloak' }}</span>
+  </label>
+  {% endfor %}
   {% for g in groups %}
   <label style="display: block;{% if g.depth %} padding-left: {{ g.depth * 1.25 }}rem;{% endif %}" data-group>
-    <input type="checkbox" name="groups" value="{{ g.id }}|{{ g.path }}"> {{ g.path }}
+    <input type="checkbox" name="groups" value="{{ g.id }}|{{ g.path }}"{% if g.id in selected_ids or g.path in selected_paths %} checked{% endif %}> {{ g.path }}
   </label>
-  {% else %}
-  <p style="color: #666; margin: 0;">Ce realm n'a aucun groupe.</p>
   {% endfor %}
+  {% if not groups and not unlisted %}
+  <p style="color: #666; margin: 0;">Ce realm n'a aucun groupe.</p>
+  {% endif %}
 </div>
 {% if truncated %}
 <p class="dm-help" style="font-size: 0.85rem; color: #666; margin-top: 0.35rem;">
@@ -20,7 +27,7 @@
 </p>
 {% endif %}
 <label style="display: block; margin-top: 0.5rem;">
-  <input type="checkbox" name="include_subgroups" value="1"> Inclure les sous-groupes des groupes cochés (toutes profondeurs)
+  <input type="checkbox" name="include_subgroups" value="1"{% if include_subgroups %} checked{% endif %}> Inclure les sous-groupes des groupes cochés (toutes profondeurs)
 </label>
 <p class="dm-help" style="font-size: 0.85rem; color: #666; margin-top: 0.35rem;">
   Sont membres les comptes actifs de ces groupes qui ont une adresse. La liste est relue dans Keycloak toutes les 5 minutes.

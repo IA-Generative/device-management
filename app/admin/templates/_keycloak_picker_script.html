@@ -16,4 +16,15 @@ function filterGroups(input) {
 document.addEventListener('input', function (e) {
   if (e.target.matches('[data-group-filter]')) filterGroups(e.target);
 });
+// Dans un <details> : au moment où il s'ouvre. « toggle » ne remonte pas, d'où la capture.
+function loadShownGroupPickers(root) {
+  root.querySelectorAll('[data-groups-url]').forEach(function (block) {
+    if (!block.closest('[hidden]') && block.closest('details[open]')) loadGroupPicker(block);
+  });
+}
+document.addEventListener('toggle', function (e) {
+  if (e.target.matches && e.target.matches('details[open]')) loadShownGroupPickers(e.target);
+}, true);
+// Un <details> déjà ouvert à l'affichage, ou revenu ouvert d'un échange htmx.
+htmx.onLoad(loadShownGroupPickers);
 </script>

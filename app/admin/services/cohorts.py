@@ -11,19 +11,29 @@ def list_cohorts(cur) -> list[dict]:
     cur.execute("""
         SELECT c.id, c.name, c.description, c.type, c.config,
                c.created_at, c.updated_at,
-               COUNT(cm.identifier_value) AS member_count
+               COUNT(cm.identifier_value) AS member_count,
+               (SELECT s.missing_groups FROM cohort_keycloak_sync s WHERE s.cohort_id = c.id) AS missing_groups
         FROM cohorts c
         LEFT JOIN cohort_members cm ON cm.cohort_id = c.id
         GROUP BY c.id
         ORDER BY c.name
     """)
     cols = [d[0] for d in cur.description]
-    return [_with_incomplete(dict(zip(cols, row, strict=False))) for row in cur.fetchall()]
+    return [_described(dict(zip(cols, row, strict=False))) for row in cur.fetchall()]
 
 
-def _with_incomplete(cohort: dict) -> dict:
-    """La cohorte, avec `incomplete` : pourquoi elle n'admet personne faute de config lisible, ou None."""
+def _described(cohort: dict) -> dict:
+    """La cohorte, avec ce que les écrans en disent.
+
+    `incomplete` : pourquoi elle n'admet personne faute de config lisible, ou
+    None. Pour une cohorte Keycloak, `groups` et `include_subgroups` : ce
+    qu'elle suit ; `missing_groups` : les chemins que la dernière lecture n'a
+    pas trouvés dans Keycloak.
+    """
     cohort["incomplete"] = cohort_rules.incomplete_reason(cohort["type"], cohort["config"])
+    cohort["missing_groups"] = cohort.get("missing_groups") or []
+    if cohort["type"] == "keycloak_group":
+        cohort["groups"], cohort["include_subgroups"] = cohort_rules.keycloak_config(cohort["config"])
     return cohort
 
 
@@ -34,14 +44,15 @@ def list_targetable_cohorts(cur) -> list[dict]:
 
 def get_cohort(cur, cohort_id: int) -> dict | None:
     cur.execute("""
-        SELECT id, name, description, type, config, created_at, updated_at
+        SELECT id, name, description, type, config, created_at, updated_at,
+               (SELECT s.missing_groups FROM cohort_keycloak_sync s WHERE s.cohort_id = cohorts.id) AS missing_groups
         FROM cohorts WHERE id = %s
     """, (cohort_id,))
     row = cur.fetchone()
     if not row:
         return None
     cols = [d[0] for d in cur.description]
-    return _with_incomplete(dict(zip(cols, row, strict=False)))
+    return _described(dict(zip(cols, row, strict=False)))
 
 
 def get_cohort_members(cur, cohort_id: int, limit: int = 100,
@@ -143,10 +154,11 @@ def create_cohort(cur, *, name: str, description: str, type: str,
 
 
 def update_cohort(cur, cohort_id: int, *, name: str, description: str,
-                  pattern: str | None = None) -> tuple[dict, dict] | None:
-    """Renomme une cohorte, change sa description et, par motif d'adresse, son motif.
+                  pattern: str | None = None, groups_config: dict | None = None) -> tuple[dict, dict] | None:
+    """Renomme une cohorte, change sa description et, selon son type, son motif ou ses groupes.
 
-    Le type ne change jamais. Renvoie (avant, après) — nom, description,
+    `groups_config` (voir groups_config) remplace les groupes d'une cohorte
+    Keycloak ; None les garde. Le type ne change jamais. Renvoie (avant, après) — nom, description,
     config —, ou None si la cohorte n'existe pas. CohortError pour une
     cohorte retirée, un motif sur une cohorte qui n'en a pas, un motif ou un
     nom refusé.
@@ -165,6 +177,8 @@ def update_cohort(cur, cohort_id: int, *, name: str, description: str,
         config = pattern_config(pattern)
     elif pattern is not None and str(pattern).strip():
         raise CohortError("Seule une cohorte par motif d'adresse a un motif.")
+    elif ctype == "keycloak_group" and groups_config is not None:
+        config = groups_config
     else:
         config = old_config
     try:
