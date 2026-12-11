@@ -73,9 +73,10 @@ def get_ignored_members(cur, cohort_id: int) -> list[dict]:
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
 
 
-# Types qu'un formulaire de l'écran Cohortes crée : le groupe Keycloak attend
-# l'issue #181, le pourcentage est retiré.
-CREATABLE_TYPES = ("manual", "email_pattern")
+# Types qu'un formulaire de l'écran Cohortes crée : le pourcentage est retiré.
+CREATABLE_TYPES = ("manual", "email_pattern", "keycloak_group")
+KEYCLOAK_NOT_CONFIGURED = ("Le compte de service Keycloak n'est pas configuré sur ce déploiement : "
+                           "les cohortes Keycloak ne peuvent pas être créées.")
 NAME_MAX_LENGTH = 100
 _UNIQUE_VIOLATION = "23505"
 
@@ -100,6 +101,23 @@ def pattern_config(pattern) -> dict:
     if refusal:
         raise CohortError(refusal)
     return {"pattern": str(pattern).strip()}
+
+
+def groups_config(selected: list[str], include_subgroups: bool) -> dict:
+    """La config d'une cohorte Keycloak, depuis les cases cochées du sélecteur (« identifiant|chemin »).
+
+    CohortError si aucune case ne désigne un groupe. Le chemin n'est qu'un
+    libellé : la lecture de Keycloak retrouve le groupe par son identifiant.
+    """
+    groups: dict[str, dict] = {}
+    for value in selected or []:
+        group_id, _, path = str(value).partition("|")
+        group_id, path = group_id.strip(), path.strip()
+        if group_id and path.startswith("/"):
+            groups.setdefault(group_id, {"id": group_id, "path": path})
+    if not groups:
+        raise CohortError("Groupes Keycloak : cochez au moins un groupe.")
+    return {"groups": list(groups.values()), "include_subgroups": bool(include_subgroups)}
 
 
 def _taken_name(error: Exception, name: str) -> CohortError | None:

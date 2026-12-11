@@ -924,24 +924,68 @@ async def cohorts_list(request: Request):
         conn.close()
 
 
+@router.get("/cohorts/keycloak-groups", response_class=HTMLResponse)
+@require_admin
+async def cohorts_keycloak_groups(request: Request):
+    """Le sélecteur des groupes du realm, pour un formulaire de cohorte. Toujours 200 : il dit ce qui manque."""
+    from starlette.concurrency import run_in_threadpool
+    context = {"request": request, "message": None, "groups": [], "truncated": False}
+    if not keycloak_groups.configured():
+        context["message"] = cohorts_svc.KEYCLOAK_NOT_CONFIGURED
+    else:
+        try:
+            context["groups"], context["truncated"] = await run_in_threadpool(keycloak_groups.list_groups)
+        except keycloak_groups.Unavailable as e:
+            context["message"] = f"Les groupes n'ont pas pu être lus : {e} Réessayez plus tard."
+    return templates.TemplateResponse(request, "_keycloak_groups.html", context)
+
+
+async def _read_ticked_groups(config: dict) -> tuple[cohort_sync.Reading | None, str | None]:
+    """(lecture, panne) des groupes cochés dans un formulaire, avant d'écrire quoi que ce soit.
+
+    Un groupe que Keycloak ne connaît pas refuse la saisie (400). Keycloak en
+    panne ne la refuse pas : la cohorte est enregistrée, jamais lue, et la
+    panne est notée sur sa page.
+    """
+    from starlette.concurrency import run_in_threadpool
+    try:
+        reading = await run_in_threadpool(cohort_sync.read_groups, config)
+    except keycloak_groups.Unavailable as e:
+        return None, str(e)
+    if reading.missing:
+        raise HTTPException(400, f"Groupe introuvable dans Keycloak : {', '.join(reading.missing)}.")
+    return reading, None
+
+
 @router.post("/cohorts")
 @require_admin
 async def cohorts_create(request: Request, name: str = Form(...),
                          type: str = Form("manual"), description: str = Form(""),
-                         members: str = Form(""), pattern: str = Form("")):
-    # Le groupe Keycloak exige une configuration que cet écran ne saisit pas
-    # encore (#181) : créé ici, il n'admettrait personne.
+                         members: str = Form(""), pattern: str = Form(""),
+                         groups: list[str] = Form([]), include_subgroups: str = Form("")):
     if type not in cohorts_svc.CREATABLE_TYPES:
-        raise HTTPException(400, "Cet écran crée des cohortes manuelles ou par motif d'adresse.")
+        raise HTTPException(400, "Cet écran crée des cohortes manuelles, par motif d'adresse "
+                                 "ou par groupes Keycloak.")
     try:
         name = cohorts_svc.clean_name(name)
-        config = cohorts_svc.pattern_config(pattern) if type == "email_pattern" else None
+        config = None
+        if type == "email_pattern":
+            config = cohorts_svc.pattern_config(pattern)
+        elif type == "keycloak_group":
+            if not keycloak_groups.configured():
+                raise cohorts_svc.CohortError(cohorts_svc.KEYCLOAK_NOT_CONFIGURED)
+            config = cohorts_svc.groups_config(groups, bool(include_subgroups))
         parsed_members = cohorts_svc.parse_member_lines(members)
     except (cohorts_svc.CohortError, cohorts_svc.MemberError) as e:
         raise HTTPException(400, str(e)) from e
+    if parsed_members and type == "keycloak_group":
+        raise HTTPException(400, "Une cohorte Keycloak se crée sans membres : ajoutez-les ensuite sur sa page.")
     if parsed_members and type != "manual":
         raise HTTPException(400, "Une cohorte par motif d'adresse n'a pas de membres : "
                                  "le motif décide qui en fait partie.")
+    reading = failure = None
+    if type == "keycloak_group":
+        reading, failure = await _read_ticked_groups(config)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -949,6 +993,10 @@ async def cohorts_create(request: Request, name: str = Form(...),
                 cur, name=name, description=description, type=type, config=config,
             )
             cohorts_svc.add_members(cur, cohort_id, parsed_members)
+            if reading is not None:
+                cohort_sync.apply(cur, cohort_id, reading, expected_config=config)
+            elif failure is not None:
+                cohort_sync.record_failure(cur, cohort_id, failure)
 
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.create",

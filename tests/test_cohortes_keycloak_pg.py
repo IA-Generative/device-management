@@ -14,15 +14,18 @@ import logging
 import os
 import re
 
+import httpx
 import pytest
 
-from tests.keycloak_utils import FakeKeycloak, group_id
+from tests.keycloak_utils import FakeKeycloak, group_id, set_setting
 from tests.test_cohortes_admin_pg import _audit, _detail, _htmx, _insert, _missing_id, _post, _row
 from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     _ALICE,
     _REPO_ROOT,
     _add_members,
     _cohort,
+    _cohort_id,
+    _create_cohort,
     _load_migration,
     base,
 )
@@ -107,6 +110,16 @@ def _read_cohort(site, conn, name: str = "it-cohortes-groupe") -> int:
     cohort = _insert(site, name, "keycloak_group", _followed("/pilotes"))
     assert cohort_sync.sync_cohort(conn, cohort)["status"] == "done"
     return cohort
+
+
+def _ticked(*paths: str) -> list[str]:
+    """Les cases du sélecteur, telles que le formulaire les envoie."""
+    return [f"{group_id(path)}|{path}" for path in paths]
+
+
+def _named(site, name: str) -> int:
+    [(count,)] = site.sql("SELECT count(*) FROM cohorts WHERE name = %s", (name,))
+    return count
 
 
 def _reinstate(site, cohort_id: int, *addresses: str, htmx: bool = False):
@@ -597,3 +610,112 @@ def test_forms_of_a_keycloak_cohort_show_their_refusal(base, conn, keycloak):
 
     assert any("exclusions/reinstate" in form for form in forms)
     assert all("data-refusal-alert" in form for form in forms), forms
+
+
+def test_creation_form_offers_the_keycloak_type(base):
+    form = _page(base, "/admin/cohorts").split('hx-post="/admin/cohorts"')[1].split("</form>")[0]
+
+    assert re.findall(r'<option value="([a-z_]+)"', form) == ["manual", "email_pattern", "keycloak_group"]
+    [row] = re.findall(r'<div\b[^>]*data-for-type="keycloak_group"[^>]*>', form)
+    assert 'data-groups-url="/admin/cohorts/keycloak-groups"' in row and "hidden" in row
+
+
+def test_picker_lists_the_groups_of_the_realm_indented_with_their_path(base, keycloak):
+    html = _page(base, "/admin/cohorts/keycloak-groups")
+
+    labels = re.findall(r'<label\b([^>]*)data-group\b[^>]*>\s*<input type="checkbox" name="groups" '
+                        r'value="([^"]+)"([^>]*)>\s*([^<]+?)\s*</label>', html)
+    assert [(value, text) for _, value, _, text in labels] == [
+        ("g-pilotes|/pilotes", "/pilotes"), ("g-dsi|/dsi", "/dsi"), ("g-dsi-equipe-a|/dsi/equipe-a", "/dsi/equipe-a")]
+    assert ["padding-left: 1.25rem" in attrs for attrs, _, _, _ in labels] == [False, False, True]
+    assert not any("checked" in rest for _, _, rest, _ in labels)
+    assert 'name="groups_loaded"' in html and "data-group-filter" in html
+    assert re.search(r'<input type="checkbox" name="include_subgroups"[^>]*>', html).group(0).count("checked") == 0
+    assert "<html" not in html
+
+
+def test_picker_says_when_the_service_account_is_missing(base, keycloak, monkeypatch):
+    set_setting(monkeypatch, "keycloak_groups_client_secret", "")
+
+    html = _page(base, "/admin/cohorts/keycloak-groups")
+
+    assert "Le compte de service Keycloak n'est pas configuré sur ce déploiement" in html.replace("&#39;", "'")
+    assert 'name="groups"' not in html and 'name="groups_loaded"' not in html
+    assert keycloak.requests == []
+
+
+def test_picker_says_when_keycloak_does_not_answer(base, keycloak):
+    keycloak.fail("/groups", httpx.ConnectError("connexion refusée"))
+
+    html = _page(base, "/admin/cohorts/keycloak-groups")
+
+    assert "Keycloak est injoignable." in html and "Réessayez" in html
+    assert 'name="groups"' not in html and 'name="groups_loaded"' not in html
+
+
+def test_creating_a_keycloak_cohort_reads_its_members_at_once(base, keycloak):
+    res = _create_cohort(base, "it-cohortes-groupe", type="keycloak_group",
+                         groups=_ticked("/pilotes", "/pilotes", "/dsi"))
+
+    assert res.status_code == 303
+    cohort = _cohort_id(base, "it-cohortes-groupe")
+    assert base.sql("SELECT type, config FROM cohorts WHERE id = %s", (cohort,)) == [
+        ("keycloak_group", _followed("/pilotes", "/dsi"))]
+    assert _members(base, cohort) == {"alice@example.org": "keycloak", "bob@example.org": "keycloak",
+                                      "chef@example.org": "keycloak"}
+    synced_at, error, _, missing = _state(base, cohort)
+    assert synced_at is not None and error is None and missing == []
+    assert _audit(base, "cohort.create", cohort) == [{"name": "it-cohortes-groupe", "type": "keycloak_group"}]
+
+
+def test_subgroups_option_is_stored_and_applied(base, keycloak):
+    res = _create_cohort(base, "it-cohortes-groupe", type="keycloak_group", groups=_ticked("/dsi"),
+                         include_subgroups="1")
+
+    assert res.status_code == 303
+    cohort = _cohort_id(base, "it-cohortes-groupe")
+    assert _config(base, cohort) == _followed("/dsi", include_subgroups=True)
+    assert sorted(_members(base, cohort)) == ["alice@example.org", "chef@example.org", "zoe@example.org"]
+
+
+@pytest.mark.parametrize("fields, refusal", [
+    ({}, "cochez au moins un groupe"),
+    ({"groups": ["sans-separateur", "|/pilotes", "g-pilotes|"]}, "cochez au moins un groupe"),
+    ({"groups": ["g-disparu|/disparu", "g-pilotes|/pilotes"]}, "Groupe introuvable dans Keycloak : /disparu."),
+    ({"groups": ["g-pilotes|/pilotes"], "members": _ALICE}, "sans membres"),
+])
+def test_creation_is_refused_without_a_group_or_with_a_vanished_group(base, keycloak, fields, refusal):
+    res = _create_cohort(base, "it-cohortes-groupe", type="keycloak_group", **fields)
+
+    assert refusal in _detail(res, 400)
+    assert _named(base, "it-cohortes-groupe") == 0
+
+
+def test_creation_is_refused_without_a_service_account_and_other_types_still_work(base, keycloak, monkeypatch):
+    set_setting(monkeypatch, "keycloak_groups_client_id", "")
+
+    res = _create_cohort(base, "it-cohortes-groupe", type="keycloak_group", groups=_ticked("/pilotes"))
+
+    assert "n'est pas configuré" in _detail(res, 400)
+    assert _named(base, "it-cohortes-groupe") == 0 and keycloak.requests == []
+    assert _create_cohort(base, "it-cohortes-manuelle", members=_ALICE).status_code == 303
+    assert _create_cohort(base, "it-cohortes-motif", type="email_pattern", pattern=".*@x\\.fr").status_code == 303
+
+
+def test_creation_survives_keycloak_being_down(base, keycloak):
+    keycloak.fail("/groups/", 503)
+
+    res = _create_cohort(base, "it-cohortes-groupe", type="keycloak_group", groups=_ticked("/pilotes"))
+
+    assert res.status_code == 303
+    cohort = _cohort_id(base, "it-cohortes-groupe")
+    assert _config(base, cohort) == _followed("/pilotes")
+    assert _members(base, cohort) == {}
+    synced_at, error, error_at, _ = _state(base, cohort)
+    assert synced_at is None and error == "Réponse inattendue de Keycloak (503)." and error_at is not None
+
+
+def test_campaign_form_no_longer_sends_to_sql_for_a_keycloak_cohort(base):
+    html = _page(base, "/admin/campaigns/new")
+
+    assert "SQL" not in html and "groupes Keycloak" in html

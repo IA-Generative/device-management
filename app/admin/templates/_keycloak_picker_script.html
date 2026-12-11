@@ -1,0 +1,19 @@
+<script>
+// Le sélecteur des groupes Keycloak se charge quand son bloc s'affiche, une seule fois.
+function loadGroupPicker(block) {
+  if (block.dataset.groupsRequested) return;
+  block.dataset.groupsRequested = '1';
+  htmx.ajax('GET', block.getAttribute('data-groups-url'), {target: block, swap: 'innerHTML'});
+}
+function filterGroups(input) {
+  var wanted = input.value.trim().toLowerCase();
+  input.parentNode.querySelectorAll('[data-group]').forEach(function (label) {
+    // Un groupe coché reste visible : ce que le formulaire enverra ne se cache pas.
+    label.hidden = wanted !== '' && label.textContent.toLowerCase().indexOf(wanted) === -1
+      && !label.querySelector('input').checked;
+  });
+}
+document.addEventListener('input', function (e) {
+  if (e.target.matches('[data-group-filter]')) filterGroups(e.target);
+});
+</script>
