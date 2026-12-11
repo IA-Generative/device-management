@@ -3,6 +3,22 @@
 <div id="cohort-members"{% if members_oob %} hx-swap-oob="true"{% endif %}>
 {% if flash %}<div class="dm-flash dm-flash--success" style="margin-top: 2rem;">{{ flash }}</div>{% endif %}
 <h2 style="font-size: 1.125rem; margin-top: 2rem;">Membres ({{ members | length }})</h2>
+{% if keycloak %}
+<div data-keycloak-state style="font-size: 0.9rem; margin-bottom: 0.75rem;">
+  <p style="margin: 0 0 0.35rem 0;">{% if sync and sync.synced_at %}Dernière lecture réussie de Keycloak : {{ sync.synced_at.strftime('%d/%m/%Y %H:%M') }}.{% else %}Jamais lue dans Keycloak : seules les adresses ajoutées à la main comptent.{% endif %}</p>
+  {% if sync and sync.error %}<p class="dm-flash dm-flash--warning" style="margin: 0 0 0.35rem 0;">Dernière erreur{% if sync.error_at %} ({{ sync.error_at.strftime('%d/%m/%Y %H:%M') }}){% endif %} : {{ sync.error }} La dernière liste lue reste servie.</p>{% endif %}
+  {% if sync and sync.missing_groups %}<p class="dm-flash dm-flash--warning" style="margin: 0 0 0.35rem 0;">Groupe introuvable dans Keycloak : {{ sync.missing_groups | join(', ') }}. Il n'apporte personne ; les autres groupes comptent.</p>{% endif %}
+  {% if keycloak_configured %}
+  <form hx-post="/admin/cohorts/{{ cohort.id }}/sync" hx-target="#cohort-members" hx-swap="outerHTML"
+        data-refusal-alert>
+    <button type="submit" class="dm-btn dm-btn--secondary dm-btn--sm">Synchroniser maintenant</button>
+    <span style="color: #666;">Les groupes sont relus toutes les 5 minutes.</span>
+  </form>
+  {% else %}
+  <p style="margin: 0; color: #666;">Le compte de service Keycloak n'est pas configuré sur ce déploiement : cette cohorte n'est pas relue dans Keycloak.</p>
+  {% endif %}
+</div>
+{% endif %}
 {% if members %}
 <form hx-post="/admin/cohorts/{{ cohort.id }}/members/remove-selected"
       hx-target="#cohort-members" hx-swap="outerHTML"

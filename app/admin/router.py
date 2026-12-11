@@ -1066,12 +1066,15 @@ def _members_context(cur, cohort: dict, *, flash: str | None = None, open_form: 
     """Ce que la région des membres affiche : les lignes ignorées, puis les 100 adresses les plus récentes."""
     members = (cohorts_svc.get_ignored_members(cur, cohort["id"])
                + cohorts_svc.get_cohort_members(cur, cohort["id"]))
-    exclusions = cohorts_svc.list_exclusions(cur, cohort["id"]) if cohort["type"] == "keycloak_group" else []
-    return {"cohort": cohort, "members": members, "exclusions": exclusions,
-            "flash": flash, "open_form": open_form}
+    context = {"cohort": cohort, "members": members, "exclusions": [], "flash": flash, "open_form": open_form}
+    if cohort["type"] == "keycloak_group":
+        context.update(exclusions=cohorts_svc.list_exclusions(cur, cohort["id"]),
+                       sync=cohort_sync.state(cur, cohort["id"]),
+                       keycloak_configured=keycloak_groups.configured())
+    return context
 
 
-def _members_region(request: Request, cur, cohort_id: int, *, flash: str, open_form: str):
+def _members_region(request: Request, cur, cohort_id: int, *, flash: str | None, open_form: str):
     """Réponse à htmx après un ajout ou un retrait : la région des membres à jour (#208)."""
     context = _members_context(cur, cohorts_svc.get_cohort(cur, cohort_id), flash=flash, open_form=open_form)
     return templates.TemplateResponse(request, "_cohort_members.html", {"request": request, **context})
@@ -1304,6 +1307,49 @@ async def cohort_reinstate(request: Request, cohort_id: int,
     except Exception as e:
         conn.rollback()
         logger.error("cohort reinstatement failed: %s", e)
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
+
+
+@router.post("/cohorts/{cohort_id}/sync")
+@require_admin
+async def cohort_sync_now(request: Request, cohort_id: int):
+    """Relit tout de suite les groupes de la cohorte dans Keycloak, sans attendre la lecture périodique."""
+    from starlette.concurrency import run_in_threadpool
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cohort = cohorts_svc.get_cohort(cur, cohort_id)
+            if cohort is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            if cohort["type"] != "keycloak_group":
+                raise HTTPException(409, "Seule une cohorte Keycloak se synchronise.")
+            if not cohort["groups"]:
+                raise HTTPException(409, "Cette cohorte ne suit aucun groupe : cochez d'abord ses groupes.")
+            if not keycloak_groups.configured():
+                raise HTTPException(409, "Le compte de service Keycloak n'est pas configuré sur ce déploiement.")
+            read = await run_in_threadpool(cohort_sync.sync_cohort, conn, cohort_id)
+            flash = None
+            if read["status"] == "done":
+                actor = getattr(request.state, "admin_session", {})
+                audit_log(cur, actor=actor, action="cohort.sync",
+                          resource_type="cohort", resource_id=str(cohort_id),
+                          payload={"entered": read["entered"], "left": read["left"], "missing": read["missing"]},
+                          ip=request.client.host if request.client else None)
+                conn.commit()
+                flash = (f"Synchronisée : {_plural(read['entered'], 'entrée', 'entrées')}, "
+                         f"{_plural(read['left'], 'sortie', 'sorties')}.")
+            # Un échec n'a pas de message à part : l'état de lecture, dans la région, le dit avec sa date.
+            if _is_htmx(request):
+                return _members_region(request, cur, cohort_id, flash=flash, open_form="sync")
+        return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.error("cohort sync failed: %s", e)
         raise HTTPException(400, str(e)) from e
     finally:
         conn.close()

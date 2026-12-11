@@ -17,7 +17,7 @@ import re
 import httpx
 import pytest
 
-from tests.keycloak_utils import FakeKeycloak, group_id, set_setting
+from tests.keycloak_utils import CLIENT_SECRET, FakeKeycloak, group_id, set_setting
 from tests.test_cohortes_admin_pg import _audit, _detail, _edit, _htmx, _insert, _missing_id, _post, _row
 from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     _ALICE,
@@ -609,6 +609,7 @@ def test_forms_of_a_keycloak_cohort_show_their_refusal(base, conn, keycloak):
     forms = re.findall(r'<form\b[^>]*hx-(?:post|delete)="/admin/cohorts[^"]*"[^>]*>', html, re.S)
 
     assert any("exclusions/reinstate" in form for form in forms)
+    assert any(f'hx-post="/admin/cohorts/{cohort}/sync"' in form for form in forms)
     assert all("data-refusal-alert" in form for form in forms), forms
 
 
@@ -851,3 +852,92 @@ def test_incomplete_keycloak_cohort_is_completed_by_ticking_groups(base, keycloa
     assert res.status_code == 303
     assert "incomplète" not in _page(base, f"/admin/cohorts/{cohort}")
     assert sorted(_members(base, cohort)) == ["alice@example.org", "bob@example.org"]
+
+
+def _state_block(html: str) -> str:
+    """L'état de lecture de Keycloak, tel que la région des membres l'affiche."""
+    [block] = re.findall(r"<div\b[^>]*data-keycloak-state[^>]*>(.*?)</div>", html, re.S)
+    return " ".join(re.sub(r"<[^>]+>", " ", block).split())
+
+
+def test_sync_now_reads_at_once_and_answers_the_refreshed_page(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    keycloak.set_tree({"pilotes": {"members": ["alice@example.org", "carl@example.org"]}})
+
+    res = _htmx(base, f"/admin/cohorts/{cohort}/sync", {})
+
+    assert res.status_code == 200, res.text
+    assert 'id="cohort-members"' in res.text and "<html" not in res.text
+    assert "Synchronisée : 1 entrée, 1 sortie." in res.text
+    assert "<code>carl@example.org</code>" in res.text and "<code>bob@example.org</code>" not in res.text
+    assert _members(base, cohort) == {"alice@example.org": "keycloak", "carl@example.org": "keycloak"}
+    assert _audit(base, "cohort.sync", cohort) == [{"entered": 1, "left": 1, "missing": []}]
+    assert _post(base, f"/admin/cohorts/{cohort}/sync", {}).status_code == 303
+
+
+def test_sync_now_with_keycloak_down_keeps_the_members_and_shows_the_error_and_the_date(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    read_at = _state(base, cohort)[0]
+    keycloak.revoke_tokens()
+    keycloak.fail("openid-connect/token", (401, f"refus du secret {CLIENT_SECRET}"))
+
+    first = _htmx(base, f"/admin/cohorts/{cohort}/sync", {})
+    second = _htmx(base, f"/admin/cohorts/{cohort}/sync", {})
+
+    for res in (first, second):
+        assert res.status_code == 200, res.text
+        state = _state_block(res.text)
+        assert f"Dernière lecture réussie de Keycloak : {read_at.strftime('%d/%m/%Y %H:%M')}" in state
+        assert "Dernière erreur" in state and "Keycloak a refusé le compte de service (401)." in state
+        assert "<code>alice@example.org</code>" in res.text and "<code>bob@example.org</code>" in res.text
+        assert "Synchronisée" not in res.text
+        assert CLIENT_SECRET not in res.text and "jeton-de-service" not in res.text
+    assert _audit(base, "cohort.sync", cohort) == []
+    assert sorted(_members(base, cohort)) == ["alice@example.org", "bob@example.org"]
+
+
+def test_sync_is_refused_on_another_type_a_cohort_without_group_and_a_missing_cohort(base, keycloak):
+    manual = _insert(base, "it-cohortes-manuelle", "manual", {})
+    without_group = _insert(base, "it-cohortes-sans-groupe", "keycloak_group", {})
+
+    assert "Seule une cohorte Keycloak" in _detail(_post(base, f"/admin/cohorts/{manual}/sync", {}), 409)
+    assert "ne suit aucun groupe" in _detail(_post(base, f"/admin/cohorts/{without_group}/sync", {}), 409)
+    assert _post(base, f"/admin/cohorts/{_missing_id(base)}/sync", {}).status_code == 404
+    assert keycloak.requests == []
+    assert _audit(base, "cohort.sync", manual) == [] and _audit(base, "cohort.sync", without_group) == []
+
+
+def test_without_a_service_account_the_page_says_so_and_nothing_is_called(base, conn, keycloak, monkeypatch):
+    cohort = _read_cohort(base, conn)
+    calls = len(keycloak.requests)
+    set_setting(monkeypatch, "keycloak_groups_client_secret", "")
+
+    html = _page(base, f"/admin/cohorts/{cohort}")
+
+    assert "n'est pas configuré" in _state_block(html).replace("&#39;", "'")
+    assert f"/admin/cohorts/{cohort}/sync" not in html
+    assert "<code>alice@example.org</code>" in html
+    assert "n'est pas configuré" in _detail(_post(base, f"/admin/cohorts/{cohort}/sync", {}), 409)
+    assert len(keycloak.requests) == calls
+
+
+def test_page_of_a_cohort_never_read_says_so(base, keycloak):
+    cohort = _insert(base, "it-cohortes-groupe", "keycloak_group", _followed("/pilotes"))
+
+    html = _page(base, f"/admin/cohorts/{cohort}")
+
+    assert "Jamais lue dans Keycloak" in _state_block(html) and "Dernière erreur" not in _state_block(html)
+    assert f'hx-post="/admin/cohorts/{cohort}/sync"' in html
+    manual = _insert(base, "it-cohortes-manuelle", "manual", {})
+    assert "data-keycloak-state" not in _page(base, f"/admin/cohorts/{manual}")
+
+
+def test_state_block_names_the_groups_the_last_read_did_not_find(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _insert(base, "it-cohortes-groupe", "keycloak_group", _followed("/pilotes", "/disparu"))
+    cohort_sync.sync_cohort(conn, cohort)
+
+    res = _htmx(base, f"/admin/cohorts/{cohort}/sync", {})
+
+    assert "Groupe introuvable dans Keycloak : /disparu" in _state_block(res.text)
+    assert _audit(base, "cohort.sync", cohort) == [{"entered": 0, "left": 0, "missing": ["/disparu"]}]
