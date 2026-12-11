@@ -941,3 +941,48 @@ def test_state_block_names_the_groups_the_last_read_did_not_find(base, conn, key
 
     assert "Groupe introuvable dans Keycloak : /disparu" in _state_block(res.text)
     assert _audit(base, "cohort.sync", cohort) == [{"entered": 0, "left": 0, "missing": ["/disparu"]}]
+
+
+def test_cycle_reads_every_keycloak_cohort_and_one_failure_does_not_stop_the_others(base, conn, keycloak,
+                                                                                    monkeypatch):
+    from app.services import cohort_sync
+    broken = _insert(base, "it-cohortes-cassee", "keycloak_group", _followed("/dsi/equipe-a"))
+    down = _insert(base, "it-cohortes-en-panne", "keycloak_group", _followed("/dsi"))
+    read = _insert(base, "it-cohortes-groupe", "keycloak_group", _followed("/pilotes"))
+    manual = _insert(base, "it-cohortes-manuelle", "manual", {})
+    keycloak.fail("/groups/g-dsi/members", 503)
+    read_groups = cohort_sync.read_groups
+
+    def flaky(config):
+        if config == _followed("/dsi/equipe-a"):
+            raise RuntimeError("panne inattendue")
+        return read_groups(config)
+
+    monkeypatch.setattr(cohort_sync, "read_groups", flaky)
+
+    result = cohort_sync.run_cycle()
+
+    assert result["status"] == "done"
+    assert (result["cohorts"][broken], result["cohorts"][down], result["cohorts"][read]) == ("error", "failed", "done")
+    assert manual not in result["cohorts"]
+    assert sorted(_members(base, read)) == ["alice@example.org", "bob@example.org"]
+    assert _state(base, down)[1] == "Réponse inattendue de Keycloak (503)."
+    assert _members(base, broken) == {} and _members(base, down) == {}
+
+
+def test_cycle_does_nothing_while_another_holds_the_lock(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _insert(base, "it-cohortes-groupe", "keycloak_group", _followed("/pilotes"))
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(%s)", (cohort_sync._LOCK_ID,))
+    conn.commit()
+
+    try:
+        assert cohort_sync.run_cycle() == {"status": "busy"}
+        assert keycloak.requests == [] and _members(base, cohort) == {}
+    finally:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (cohort_sync._LOCK_ID,))
+        conn.commit()
+
+    assert cohort_sync.run_cycle()["cohorts"][cohort] == "done"

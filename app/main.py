@@ -6593,6 +6593,37 @@ def _shutdown_github_releases() -> None:
     _github_releases_thread = None
 
 
+# ---- Lecture périodique des groupes Keycloak des cohortes (issue #181) -------
+_cohort_sync_stop: threading.Event | None = None
+_cohort_sync_thread: threading.Thread | None = None
+
+
+@app.on_event("startup")
+def _startup_cohort_sync() -> None:
+    """Boucle de lecture — dans le processus d'administration (ou en mode all) et
+    seulement si le compte de service Keycloak est configuré : lui seul en reçoit
+    le secret. `/config` lit la liste rangée en base."""
+    global _cohort_sync_stop, _cohort_sync_thread
+    if psycopg2 is None or not _db_url_bootstrap():
+        return
+    if _cohort_sync_thread and _cohort_sync_thread.is_alive():
+        return
+    from .services import cohort_sync as _cohort_sync
+    _cohort_sync_stop = threading.Event()
+    _cohort_sync_thread = _cohort_sync.start_background(_cohort_sync_stop, _RUNTIME_MODE)
+
+
+@app.on_event("shutdown")
+def _shutdown_cohort_sync() -> None:
+    global _cohort_sync_stop, _cohort_sync_thread
+    if _cohort_sync_stop:
+        _cohort_sync_stop.set()
+    if _cohort_sync_thread and _cohort_sync_thread.is_alive():
+        _cohort_sync_thread.join(timeout=3)
+    _cohort_sync_stop = None
+    _cohort_sync_thread = None
+
+
 # ---- Runtime config sync (all FastAPI roles: api / admin / all) -------------
 _config_sync_stop: threading.Event | None = None
 _config_sync_threads: list[threading.Thread] = []

@@ -12,17 +12,29 @@ Une lecture interroge Keycloak (read_groups) puis range son résultat en base
   noté dans l'état de lecture, les autres groupes comptent.
 - Une lecture qui échoue, même sur un seul groupe, ne change rien à la liste :
   la dernière connue reste servie, sans limite d'âge, et l'erreur est notée.
+
+Le processus d'administration relit toutes les cohortes Keycloak à période
+fixe (background_loop) : lui seul reçoit le secret du compte de service.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import threading
 from dataclasses import dataclass, field
 
 from . import cohort_rules, keycloak_groups
+from .db import get_db_connection
 
 logger = logging.getLogger(__name__)
+
+PERIOD_SECONDS = 300
+# Le temps que le démarrage se termine (schéma appliqué) avant la première lecture.
+_FIRST_DELAY_SECONDS = 15
+ROLES = ("admin", "all")
+# Un seul cycle à la fois, quel que soit le nombre de processus d'administration.
+_LOCK_ID = 727270181
 
 
 @dataclass
@@ -161,3 +173,84 @@ def sync_cohort(conn, cohort_id: int) -> dict:
     if counts is None:
         return _result("skipped")
     return _result("done", entered=counts[0], left=counts[1], missing=reading.missing)
+
+
+def run_cycle() -> dict:
+    """Relit toutes les cohortes Keycloak. L'échec d'une cohorte n'arrête pas les autres.
+
+    Rend {"status": "done", "cohorts": {id: "done" | "failed" | "skipped" | "error"}},
+    {"status": "busy"} si un autre cycle tourne, {"status": "no_database"} sans base.
+    """
+    conn = get_db_connection()
+    if conn is None:
+        return {"status": "no_database"}
+    locked = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_ID,))
+            locked = bool(cur.fetchone()[0])
+            if not locked:
+                conn.commit()
+                return {"status": "busy"}
+            cur.execute("SELECT id FROM cohorts WHERE type = 'keycloak_group' ORDER BY id")
+            cohort_ids = [row[0] for row in cur.fetchall()]
+        conn.commit()
+        statuses = {}
+        for cohort_id in cohort_ids:
+            try:
+                statuses[cohort_id] = sync_cohort(conn, cohort_id)["status"]
+            except Exception:
+                conn.rollback()
+                logger.exception("cohort %s: Keycloak read could not be completed", cohort_id)
+                statuses[cohort_id] = "error"
+        return {"status": "done", "cohorts": statuses}
+    finally:
+        try:
+            conn.rollback()
+            if locked:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_ID,))
+                conn.commit()
+        except Exception:
+            # Connexion perdue : PostgreSQL libère le verrou avec la session.
+            logger.debug("cohort sync: lock not released explicitly", exc_info=True)
+        finally:
+            conn.close()
+
+
+def runs_here(mode: str | None = None) -> bool:
+    """Ce processus porte-t-il la lecture périodique ? (administration, ou mode « all ».)"""
+    if mode is None:
+        from ..settings import settings
+        mode = str(settings.runtime_mode or "api")
+    return mode.strip().lower() in ROLES
+
+
+def background_loop(stop_event: threading.Event) -> None:
+    """Un cycle peu après le démarrage, puis un toutes les PERIOD_SECONDS, jusqu'à l'arrêt."""
+    logger.info("cohort sync: Keycloak groups are read every %s s", PERIOD_SECONDS)
+    failing = False
+    stop_event.wait(_FIRST_DELAY_SECONDS)
+    while not stop_event.is_set():
+        try:
+            run_cycle()
+            failing = False
+        except Exception:
+            # Base indisponible, schéma pas encore migré… : une ligne, pas une par cycle.
+            if not failing:
+                logger.exception("cohort sync: cycle failed (reported once)")
+            failing = True
+        stop_event.wait(PERIOD_SECONDS)
+    logger.info("cohort sync: stopped")
+
+
+def start_background(stop_event: threading.Event, mode: str | None = None) -> threading.Thread | None:
+    """Lance la lecture périodique ; None, et rien ne tourne, hors du rôle ou sans compte de service."""
+    if not runs_here(mode):
+        return None
+    if not keycloak_groups.configured():
+        logger.info("cohort sync: no Keycloak service account configured, groups are not read")
+        return None
+    thread = threading.Thread(target=background_loop, args=(stop_event,), daemon=True, name="dm-cohort-sync")
+    thread.start()
+    return thread

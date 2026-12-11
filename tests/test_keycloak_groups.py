@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 import httpx
 import pytest
 
-from app.services import keycloak_groups
+from app.services import cohort_sync, keycloak_groups
 from tests.keycloak_utils import CLIENT_SECRET, FakeKeycloak, group_id, set_setting
 
 _TREE = {
@@ -167,3 +168,64 @@ def test_list_is_cut_at_the_cap(monkeypatch):
 
     assert [g.path for g in groups] == ["/dsi", "/dsi/equipe-a", "/dsi/equipe-a/stagiaires"]
     assert truncated is True
+
+
+@pytest.mark.parametrize("mode, reads", [("admin", True), ("all", True), (" Admin ", True), ("api", False),
+                                         ("worker", False), ("llm", False), ("telemetry-relay", False)])
+def test_only_the_admin_roles_read_in_the_background(mode, reads):
+    assert cohort_sync.runs_here(mode) is reads
+
+
+@pytest.mark.parametrize("mode, configured", [("admin", False), ("api", True)])
+def test_no_thread_without_a_service_account_or_outside_the_admin(monkeypatch, mode, configured):
+    monkeypatch.setattr(cohort_sync, "run_cycle", lambda: pytest.fail("aucun cycle ne doit tourner"))
+    if configured:
+        FakeKeycloak(_TREE).install(monkeypatch)
+    else:
+        set_setting(monkeypatch, "keycloak_groups_client_secret", "")
+
+    assert cohort_sync.start_background(threading.Event(), mode) is None
+
+
+def test_admin_with_a_service_account_reads_until_stopped(monkeypatch):
+    FakeKeycloak(_TREE).install(monkeypatch)
+    cycles = threading.Semaphore(0)
+    monkeypatch.setattr(cohort_sync, "run_cycle", cycles.release)
+    monkeypatch.setattr(cohort_sync, "_FIRST_DELAY_SECONDS", 0)
+    stop = threading.Event()
+
+    thread = cohort_sync.start_background(stop, "admin")
+
+    try:
+        assert thread.name == "dm-cohort-sync" and thread.daemon
+        assert cycles.acquire(timeout=5), "un premier cycle tourne peu après le démarrage"
+        assert not cycles.acquire(timeout=0.2), "le suivant attend la période"
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_a_failing_cycle_is_logged_once_and_the_loop_goes_on(monkeypatch, caplog):
+    calls = threading.Semaphore(0)
+
+    def broken():
+        calls.release()
+        raise RuntimeError("base indisponible")
+
+    monkeypatch.setattr(cohort_sync, "run_cycle", broken)
+    monkeypatch.setattr(cohort_sync, "_FIRST_DELAY_SECONDS", 0)
+    monkeypatch.setattr(cohort_sync, "PERIOD_SECONDS", 0.01)
+    stop = threading.Event()
+    thread = threading.Thread(target=cohort_sync.background_loop, args=(stop,), daemon=True)
+
+    with caplog.at_level(logging.ERROR):
+        thread.start()
+        try:
+            for _ in range(3):
+                assert calls.acquire(timeout=5)
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
