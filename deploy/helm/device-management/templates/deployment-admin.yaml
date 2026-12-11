@@ -72,6 +72,17 @@ spec:
             # ADMIN_OIDC_REDIRECT_URI is intentionally not set: the callback
             # is derived dynamically from PUBLIC_BASE_URL (origin +
             # /admin/callback) in app/admin/auth.py.
+            # Compte de service qui lit les groupes Keycloak des cohortes (issue #181),
+            # facultatif. Ce composant est le seul à interroger Keycloak, donc le seul à
+            # en recevoir le secret : les pods de service lisent la liste rangée en base.
+            - name: DM_KEYCLOAK_GROUPS_CLIENT_ID
+              value: {{ .Values.config.keycloak.groupsClientId | quote }}
+            - name: DM_KEYCLOAK_GROUPS_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "device-management.secretName" . }}
+                  key: DM_KEYCLOAK_GROUPS_CLIENT_SECRET
+                  optional: true
             - name: ADMIN_SESSION_SECRET
               valueFrom:
                 secretKeyRef:

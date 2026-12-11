@@ -287,6 +287,12 @@ still controls the Secret's *name* (VSO's `destination.name` follows the
 same rule as everywhere else in the chart); leave it empty to use the
 chart-generated default name.
 
+**Optional key, read by the admin deployment only:**
+`DM_KEYCLOAK_GROUPS_CLIENT_SECRET`, the secret of the service account named
+by `config.keycloak.groupsClientId`. Add it to the Secret (whichever of the
+three paths owns it) to let the admin read Keycloak groups for the cohorts
+that follow them; without it those cohorts cannot be created.
+
 ## First install (empty database)
 
 No separate schema-bootstrap step is needed. The migration Job
@@ -461,6 +467,7 @@ sections.
 | `ingress` | Optional single Ingress for `api`/`admin`/`telemetryRelay`. Disabled by default. |
 | `config` | Non-secret `DM_*`/`KEYCLOAK_*`/`POSTGRES_*`/`AWS_*` application settings, rendered into one ConfigMap. |
 | `config.app.links` / `config.app.linksByApp` | Links the extensions show their users (search portal, beta community...), served resolved in `/config` as `config.links`; `linksByApp` refines per `device_type`. Hot-reloadable from the admin Config tab (`DM_LINKS`, `DM_LINKS_BY_APP`). |
+| `config.keycloak.groupsClientId` | Optional client id of the service account (roles `query-groups` and `view-users` of `realm-management`) that reads Keycloak groups for the cohorts that follow them. Given to `admin` only, with the Secret key `DM_KEYCLOAK_GROUPS_CLIENT_SECRET`. Empty = feature off. |
 | `contentTemplate` | Browser-extension/plugin substitution tokens (`PUBLIC_BASE_URL`, `LLM_BASE_URL`, `API_BASE`, ...) — content, not server config, but rides on the same ConfigMap. |
 | `secrets` | Sensitive values. `existingSecret` to reference a Secret managed outside Helm (recommended in production); `create`/`values` for a chart-managed Secret otherwise. |
 | `vault` | Optional: render a `VaultStaticSecret` CR (Vault Secrets Operator) instead, so VSO owns the runtime Secret. Overrides `secrets.create`. See "Secret provisioning" above. |
