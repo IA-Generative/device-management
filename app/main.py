@@ -1185,7 +1185,7 @@ def _resolve_device_cohorts(cur, *, email: str, client_uuid: str) -> list[int]:
     if not cohorts:
         return []
 
-    manual_ids = [row[0] for row in cohorts if row[1] == "manual"]
+    manual_ids = [row[0] for row in cohorts if row[1] in _cohort_rules.MEMBER_LIST_TYPES]
     manual_matched: set[int] = set()
     try:
         manual_matched = _cohort_rules.manual_cohorts_admitting(cur, manual_ids, email)

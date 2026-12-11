@@ -319,7 +319,7 @@ def test_reach_counts_nobody_for_a_keycloak_group_and_says_why(fixt, mod):
     reach = campaigns.campaign_reach(fixt.cur, fixt.campaign(artifact_id, target_cohort_id=cohort))
 
     assert reach["eligible"] == 0
-    assert any("pas encore évaluée" in note for note in reach["notes"])
+    assert any("pas encore été lus" in note for note in reach["notes"])
     for email, client_uuid in devices.items():
         assert cohort not in mod._resolve_device_cohorts(fixt.cur, email=email, client_uuid=client_uuid)
 

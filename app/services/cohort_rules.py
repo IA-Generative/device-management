@@ -25,6 +25,10 @@ from collections.abc import Callable
 # communication ou une expérimentation la vise encore) n'admet plus personne.
 RETIRED_TYPE = "percentage"
 
+# Les types dont la table des membres décide : la liste saisie à la main, et
+# celle qu'une lecture de Keycloak range en base (app.services.cohort_sync).
+MEMBER_LIST_TYPES = ("manual", "keycloak_group")
+
 # Une adresse membre tient en 255 caractères (cohort_members.identifier_value).
 PATTERN_MAX_LENGTH = 255
 
@@ -67,13 +71,8 @@ def membership(ctype: str, config) -> tuple[Callable[..., bool], str | None]:
     if ctype == RETIRED_TYPE:
         return _nobody, None
 
-    config = config or {}
-    if isinstance(config, str):
-        try:
-            config = json.loads(config)
-        except (ValueError, RecursionError):
-            pass
-    if not isinstance(config, dict):
+    config = _config_object(config)
+    if config is None:
         return _nobody, "config is not a JSON object"
 
     if ctype == "email_pattern":
@@ -86,13 +85,50 @@ def membership(ctype: str, config) -> tuple[Callable[..., bool], str | None]:
         return matches_pattern, None
 
     if ctype == "keycloak_group":
-        raw_group = config.get("group_name")
-        if raw_group is None or not str(raw_group):
+        groups, _ = keycloak_config(config)
+        if not groups:
             return _nobody, "group_name is missing"
-        # L'appartenance à un groupe Keycloak n'est pas encore évaluée.
-        return _nobody, None
+        return _manual, None
 
     return _nobody, None
+
+
+def _config_object(config) -> dict | None:
+    """La config en dictionnaire (lue du JSON s'il le faut), None si elle n'en est pas un."""
+    config = config or {}
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except (ValueError, RecursionError):
+            pass
+    return config if isinstance(config, dict) else None
+
+
+def keycloak_config(config) -> tuple[list[dict], bool]:
+    """(groupes suivis, sous-groupes inclus) d'une cohorte Keycloak.
+
+    Un groupe est {"id": son identifiant Keycloak ou None, "path": son chemin}.
+    L'ancienne config {"group_name": "pilotes"} désigne le groupe de premier
+    niveau /pilotes. Sans rien de lisible : ([], False).
+    """
+    config = _config_object(config)
+    if config is None:
+        return [], False
+    include_subgroups = config.get("include_subgroups") is True
+    if "groups" not in config:
+        name = config.get("group_name")
+        name = "" if name is None else str(name)
+        if not name:
+            return [], False
+        return [{"id": None, "path": name if name.startswith("/") else "/" + name}], include_subgroups
+    raw_groups = config["groups"]
+    groups = []
+    for entry in raw_groups if isinstance(raw_groups, list) else []:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"]:
+            group_id = entry.get("id")
+            groups.append({"id": group_id if isinstance(group_id, str) and group_id else None,
+                           "path": entry["path"]})
+    return groups, include_subgroups if groups else False
 
 
 def compile_pattern(pattern) -> tuple[Callable[[str], bool] | None, str | None]:
@@ -140,7 +176,7 @@ def incomplete_reason(ctype: str, config) -> str | None:
 
 
 def manual_cohorts_admitting(cur, cohort_ids: list[int], address: str) -> set[int]:
-    """Parmi les cohortes manuelles `cohort_ids`, celles dont `address` est membre."""
+    """Parmi les cohortes à liste de membres `cohort_ids`, celles dont `address` est membre."""
     address = normalize_address(address)
     if not cohort_ids or not address:
         return set()
@@ -158,7 +194,7 @@ def manual_cohorts_admitting(cur, cohort_ids: list[int], address: str) -> set[in
 
 
 def manual_member_addresses(cur, cohort_id: int) -> frozenset[str]:
-    """Adresses membres d'une cohorte manuelle, telles que normalize_address les rend."""
+    """Adresses membres d'une cohorte à liste de membres, telles que normalize_address les rend."""
     cur.execute(
         "SELECT identifier_value FROM cohort_members WHERE cohort_id = %s AND identifier_type = 'email'",
         (cohort_id,),
