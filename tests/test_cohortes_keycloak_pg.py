@@ -12,14 +12,16 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 
 import pytest
 
 from tests.keycloak_utils import FakeKeycloak, group_id
-from tests.test_cohortes_admin_pg import _insert
+from tests.test_cohortes_admin_pg import _audit, _detail, _htmx, _insert, _missing_id, _post, _row
 from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     _ALICE,
     _REPO_ROOT,
+    _add_members,
     _cohort,
     _load_migration,
     base,
@@ -92,6 +94,24 @@ def _state(site, cohort_id: int) -> tuple | None:
 def _config(site, cohort_id: int) -> dict:
     [(config,)] = site.sql("SELECT config FROM cohorts WHERE id = %s", (cohort_id,))
     return config
+
+
+def _excluded(site, cohort_id: int) -> dict:
+    """{adresse: origine au moment de l'exclusion} des adresses exclues de la cohorte."""
+    return dict(site.sql("SELECT address, source FROM cohort_exclusions WHERE cohort_id = %s", (cohort_id,)))
+
+
+def _read_cohort(site, conn, name: str = "it-cohortes-groupe") -> int:
+    """Une cohorte qui suit /pilotes, lue une fois : alice et bob en sont membres."""
+    from app.services import cohort_sync
+    cohort = _insert(site, name, "keycloak_group", _followed("/pilotes"))
+    assert cohort_sync.sync_cohort(conn, cohort)["status"] == "done"
+    return cohort
+
+
+def _reinstate(site, cohort_id: int, *addresses: str, htmx: bool = False):
+    send = _htmx if htmx else _post
+    return send(site, f"/admin/cohorts/{cohort_id}/exclusions/reinstate", {"selected": list(addresses)})
 
 
 def test_schema_sql_carries_the_statements_of_migration_018():
@@ -407,3 +427,173 @@ def test_state_tells_the_last_read_and_the_last_error(base, conn, keycloak):
     assert state["synced_at"] is not None and state["error_at"] > state["synced_at"]
     assert state["error"] == "Le compte de service n'a pas les droits de lecture (403)."
     assert state["missing_groups"] == ["/disparu"]
+
+
+def test_the_three_removals_exclude_on_a_keycloak_cohort(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _insert(base, "it-cohortes-groupe", "keycloak_group",
+                     _followed("/pilotes", "/dsi", include_subgroups=True))
+    cohort_sync.sync_cohort(conn, cohort)
+    members = f"/admin/cohorts/{cohort}/members"
+
+    assert _post(base, f"{members}/remove", {"mode": "addresses", "addresses": "ALICE@example.org"}).status_code == 303
+    preview = _htmx(base, f"{members}/preview", {"pattern": "bob@.*"})
+    assert "bob@example.org" in preview.text and _excluded(base, cohort) == {"alice@example.org": "keycloak"}
+    assert _post(base, f"{members}/remove", {"mode": "pattern", "pattern": "bob@.*"}).status_code == 303
+    assert _post(base, f"{members}/remove-selected", {"selected": ["email:chef@example.org"]}).status_code == 303
+
+    gone = {"alice@example.org": "keycloak", "bob@example.org": "keycloak", "chef@example.org": "keycloak"}
+    assert _members(base, cohort) == {"zoe@example.org": "keycloak"}
+    assert _excluded(base, cohort) == gone
+    assert _audit(base, "cohort.remove_members", cohort) == [
+        {"removed": 1, "mode": "addresses"}, {"removed": 1, "mode": "pattern"}, {"removed": 1, "mode": "selection"}]
+
+    result = cohort_sync.sync_cohort(conn, cohort)
+
+    assert (result["status"], result["entered"]) == ("done", 0)
+    assert _members(base, cohort) == {"zoe@example.org": "keycloak"}
+    listed, excluded = _page(base, f"/admin/cohorts/{cohort}").split("Exclus (3)")
+    for address in gone:
+        assert f"<code>{address}</code>" in excluded and f"<code>{address}</code>" not in listed
+    assert "<code>zoe@example.org</code>" in listed
+
+
+@pytest.mark.parametrize("type, config", [("manual", {}), ("email_pattern", {"pattern": ".*"})])
+def test_removal_on_another_type_writes_no_exclusion(base, type, config):
+    cohort = _insert(base, "it-cohortes-autre", type, config)
+    base.sql(_ADD_MEMBER, (cohort, _ALICE, "manual"))
+
+    res = _post(base, f"/admin/cohorts/{cohort}/members/remove", {"mode": "addresses", "addresses": _ALICE})
+
+    assert res.status_code == 303
+    assert _members(base, cohort) == {} and _excluded(base, cohort) == {}
+    assert "Exclus (" not in _page(base, f"/admin/cohorts/{cohort}")
+
+
+def test_reinstating_lifts_the_exclusion_and_reads_the_member_back(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    _post(base, f"/admin/cohorts/{cohort}/members/remove-selected", {"selected": ["email:alice@example.org"]})
+    assert "alice@example.org" not in _members(base, cohort)
+
+    res = _reinstate(base, cohort, "Alice@Example.org")
+
+    assert res.status_code == 303
+    assert _excluded(base, cohort) == {}
+    assert _members(base, cohort) == {"alice@example.org": "keycloak", "bob@example.org": "keycloak"}
+    assert _audit(base, "cohort.reinstate_members", cohort) == [{"reinstated": 1}]
+
+
+def test_reinstating_while_keycloak_is_down_waits_for_the_next_read(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _read_cohort(base, conn)
+    _post(base, f"/admin/cohorts/{cohort}/members/remove-selected", {"selected": ["email:alice@example.org"]})
+    keycloak.fail("/groups/", 503)
+
+    res = _reinstate(base, cohort, "alice@example.org", htmx=True)
+
+    assert res.status_code == 200 and 'id="cohort-members"' in res.text
+    assert "1 adresse réintégrée." in res.text and "Réponse inattendue de Keycloak (503)." in res.text
+    assert _excluded(base, cohort) == {} and "alice@example.org" not in _members(base, cohort)
+
+    keycloak.failures.clear()
+    cohort_sync.sync_cohort(conn, cohort)
+
+    assert _members(base, cohort)["alice@example.org"] == "keycloak"
+
+
+def test_reinstating_a_hand_added_address_makes_it_a_member_at_once(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    _page(base, "/admin/cohorts")
+    _add_members(base, cohort, "dora@example.org")
+    _post(base, f"/admin/cohorts/{cohort}/members/remove", {"mode": "addresses", "addresses": "dora@example.org"})
+    assert _excluded(base, cohort) == {"dora@example.org": "manual"}
+    keycloak.fail("/groups/", 503)
+
+    res = _reinstate(base, cohort, "dora@example.org", htmx=True)
+
+    assert res.status_code == 200 and "2 adresses" not in res.text
+    assert _excluded(base, cohort) == {}
+    assert _members(base, cohort)["dora@example.org"] == "manual"
+    assert _row(res.text, "dora@example.org")
+
+
+def test_empty_reinstatement_is_refused(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+
+    assert "Cochez" in _detail(_post(base, f"/admin/cohorts/{cohort}/exclusions/reinstate", {}), 400)
+    assert _reinstate(base, _missing_id(base), "alice@example.org").status_code == 404
+    assert _audit(base, "cohort.reinstate_members", cohort) == []
+
+
+def test_hand_addition_to_a_keycloak_cohort(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _read_cohort(base, conn)
+    _page(base, "/admin/cohorts")
+
+    res = _add_members(base, cohort, "dora@example.org")
+
+    assert res.status_code == 303
+    assert _audit(base, "cohort.add_members", cohort) == [{"added": 1}]
+    cohort_sync.sync_cohort(conn, cohort)
+    assert _members(base, cohort) == {"alice@example.org": "keycloak", "bob@example.org": "keycloak",
+                                      "dora@example.org": "manual"}
+
+
+def test_adding_an_excluded_address_lifts_its_exclusion(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _read_cohort(base, conn)
+    _post(base, f"/admin/cohorts/{cohort}/members/remove", {"mode": "addresses", "addresses": "bob@example.org"})
+    assert _excluded(base, cohort) == {"bob@example.org": "keycloak"}
+
+    res = _add_members(base, cohort, "Bob@Example.org")
+
+    assert res.status_code == 303
+    assert _excluded(base, cohort) == {}
+    cohort_sync.sync_cohort(conn, cohort)
+    assert _members(base, cohort) == {"alice@example.org": "keycloak", "Bob@Example.org": "manual"}
+
+
+def test_adding_by_hand_an_address_keycloak_lists_keeps_it_after_it_leaves_the_group(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _read_cohort(base, conn)
+    _page(base, "/admin/cohorts")
+
+    res = _add_members(base, cohort, "alice@example.org")
+
+    assert res.status_code == 303
+    assert _members(base, cohort) == {"alice@example.org": "manual", "bob@example.org": "keycloak"}
+    keycloak.set_tree({"pilotes": {"members": []}})
+    cohort_sync.sync_cohort(conn, cohort)
+    assert _members(base, cohort) == {"alice@example.org": "manual"}
+
+
+def test_members_page_tells_the_origin_and_lists_the_excluded(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    _page(base, "/admin/cohorts")
+    _add_members(base, cohort, "dora@example.org")
+    _post(base, f"/admin/cohorts/{cohort}/members/remove", {"mode": "addresses", "addresses": "bob@example.org"})
+
+    html = _page(base, f"/admin/cohorts/{cohort}")
+    listed, excluded = html.split("Exclus (1)")
+
+    assert "<th>Origine</th>" in listed
+    assert "Keycloak" in _row(listed, "alice@example.org") and "à la main" not in _row(listed, "alice@example.org")
+    assert "ajoutée à la main" in _row(listed, "dora@example.org")
+    assert 'name="members"' in listed
+    assert 'name="selected" value="bob@example.org"' in excluded
+    assert f'hx-post="/admin/cohorts/{cohort}/exclusions/reinstate"' in html
+
+    manual = _insert(base, "it-cohortes-manuelle", "manual", {})
+    base.sql(_ADD_MEMBER, (manual, _ALICE, "manual"))
+    assert "<th>Origine</th>" not in _page(base, f"/admin/cohorts/{manual}")
+
+
+def test_forms_of_a_keycloak_cohort_show_their_refusal(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    _post(base, f"/admin/cohorts/{cohort}/members/remove", {"mode": "addresses", "addresses": "bob@example.org"})
+
+    html = _page(base, f"/admin/cohorts/{cohort}")
+    forms = re.findall(r'<form\b[^>]*hx-(?:post|delete)="/admin/cohorts[^"]*"[^>]*>', html, re.S)
+
+    assert any("exclusions/reinstate" in form for form in forms)
+    assert all("data-refusal-alert" in form for form in forms), forms

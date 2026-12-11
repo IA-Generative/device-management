@@ -32,7 +32,10 @@ from ..services import api_keys as api_keys_svc
 from ..services import binaries as binaries_svc
 from ..services import (
     browser_variants,
+    cohort_rules,
+    cohort_sync,
     host_bounds,
+    keycloak_groups,
     package_bootstrap,
     package_config,
     package_import,
@@ -993,7 +996,9 @@ def _members_context(cur, cohort: dict, *, flash: str | None = None, open_form: 
     """Ce que la région des membres affiche : les lignes ignorées, puis les 100 adresses les plus récentes."""
     members = (cohorts_svc.get_ignored_members(cur, cohort["id"])
                + cohorts_svc.get_cohort_members(cur, cohort["id"]))
-    return {"cohort": cohort, "members": members, "flash": flash, "open_form": open_form}
+    exclusions = cohorts_svc.list_exclusions(cur, cohort["id"]) if cohort["type"] == "keycloak_group" else []
+    return {"cohort": cohort, "members": members, "exclusions": exclusions,
+            "flash": flash, "open_form": open_form}
 
 
 def _members_region(request: Request, cur, cohort_id: int, *, flash: str, open_form: str):
@@ -1059,9 +1064,9 @@ async def cohort_add_members(request: Request, cohort_id: int,
             cohort = cohorts_svc.get_cohort(cur, cohort_id)
             if cohort is None:
                 raise HTTPException(404, "Cohorte non trouvée")
-            # Seule une cohorte manuelle se décide par ses membres : ajoutés à une
-            # autre, ils n'admettraient personne (#187).
-            if cohort["type"] != "manual":
+            # Seule une cohorte à liste de membres se décide par eux : ajoutés à
+            # une autre, ils n'admettraient personne (#187).
+            if cohort["type"] not in cohort_rules.MEMBER_LIST_TYPES:
                 raise HTTPException(409, "Seule une cohorte manuelle reçoit des membres : celle-ci "
                                          "décide de ses membres par sa règle.")
             count = cohorts_svc.add_members(cur, cohort_id, parsed_members)
@@ -1169,6 +1174,47 @@ async def cohort_remove_selected(request: Request, cohort_id: int,
         removed = cohorts_svc.remove_selected(cur, cohort_id, selected)
         return removed, _removed(removed)
     return _remove_members(request, cohort_id, "selection", remove)
+
+
+@router.post("/cohorts/{cohort_id}/exclusions/reinstate")
+@require_admin
+async def cohort_reinstate(request: Request, cohort_id: int,
+                           selected: list[str] | None = Form(None)):
+    from starlette.concurrency import run_in_threadpool
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            if cohorts_svc.get_cohort(cur, cohort_id) is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            count = cohorts_svc.reinstate(cur, cohort_id, selected)
+            actor = getattr(request.state, "admin_session", {})
+            audit_log(cur, actor=actor, action="cohort.reinstate_members",
+                      resource_type="cohort", resource_id=str(cohort_id),
+                      payload={"reinstated": count},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+            flash = _plural(count, "adresse réintégrée.", "adresses réintégrées.")
+            # Une adresse que Keycloak apporte ne revient qu'à une lecture : la faire tout de suite.
+            if keycloak_groups.configured():
+                read = await run_in_threadpool(cohort_sync.sync_cohort, conn, cohort_id)
+                if read["status"] == "failed":
+                    flash += (" Les adresses que Keycloak apporte reviendront à la prochaine lecture : "
+                              + read["error"])
+            if _is_htmx(request):
+                return _members_region(request, cur, cohort_id, flash=flash, open_form="exclusions")
+        return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except cohorts_svc.CohortError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        conn.rollback()
+        logger.error("cohort reinstatement failed: %s", e)
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
 
 
 @router.delete("/cohorts/{cohort_id}")

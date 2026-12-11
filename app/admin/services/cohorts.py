@@ -48,7 +48,7 @@ def get_cohort_members(cur, cohort_id: int, limit: int = 100,
                        offset: int = 0) -> list[dict]:
     """Les adresses membres, de la plus récente à la plus ancienne."""
     cur.execute("""
-        SELECT identifier_type, identifier_value, added_at
+        SELECT identifier_type, identifier_value, added_at, source
         FROM cohort_members
         WHERE cohort_id = %s AND identifier_type = 'email'
         ORDER BY added_at DESC, identifier_value
@@ -188,15 +188,25 @@ def parse_member_lines(members: str) -> list[tuple[str, str]]:
 
 
 def add_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
-    """Add members to a cohort. members: list of (identifier_type, identifier_value)."""
+    """Add members to a cohort. members: list of (identifier_type, identifier_value).
+
+    Un ajout est fait à la main : une adresse que Keycloak avait apportée devient
+    « ajoutée à la main » et reste quoi que dise Keycloak, une adresse exclue
+    cesse de l'être.
+    """
     count = 0
     for id_type, id_value in members:
         cur.execute("""
             INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value)
             VALUES (%s, %s, %s)
-            ON CONFLICT DO NOTHING
+            ON CONFLICT (cohort_id, identifier_type, identifier_value) DO UPDATE
+            SET source = 'manual' WHERE cohort_members.source <> 'manual'
         """, (cohort_id, id_type, id_value.strip()))
         count += cur.rowcount
+    addresses = [cohort_rules.normalize_address(value) for id_type, value in members if id_type == "email"]
+    if addresses:
+        cur.execute("DELETE FROM cohort_exclusions WHERE cohort_id = %s AND address = ANY(%s)",
+                    (cohort_id, addresses))
     return count
 
 
@@ -210,14 +220,58 @@ def _email_members(cur, cohort_id: int) -> list[str]:
 
 
 def _delete_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
+    """Retire les lignes ; sur une cohorte Keycloak, chaque adresse retirée est exclue.
+
+    Sans exclusion, la lecture suivante de Keycloak la remettrait.
+    """
+    # Verrou partagé avec la lecture de Keycloak (cohort_sync.apply) : elle ne
+    # remet pas une adresse pendant qu'on l'exclut.
+    cur.execute("SELECT type FROM cohorts WHERE id = %s FOR UPDATE", (cohort_id,))
+    row = cur.fetchone()
+    excludes = bool(row) and row[0] == "keycloak_group"
     count = 0
     for id_type, id_value in members:
         cur.execute("""
             DELETE FROM cohort_members
             WHERE cohort_id = %s AND identifier_type = %s AND identifier_value = %s
+            RETURNING source
         """, (cohort_id, id_type, id_value))
-        count += cur.rowcount
+        deleted = cur.fetchone()
+        if deleted is None:
+            continue
+        count += 1
+        if excludes and id_type == "email":
+            # Deux écritures de la même adresse : l'exclusion retient qu'elle était ajoutée à la main.
+            cur.execute("""
+                INSERT INTO cohort_exclusions (cohort_id, address, source) VALUES (%s, %s, %s)
+                ON CONFLICT (cohort_id, address) DO UPDATE
+                SET source = 'manual' WHERE EXCLUDED.source = 'manual'
+            """, (cohort_id, cohort_rules.normalize_address(id_value), deleted[0]))
     return count
+
+
+def list_exclusions(cur, cohort_id: int) -> list[dict]:
+    """Les adresses exclues d'une cohorte Keycloak, par ordre d'adresse."""
+    cur.execute("SELECT address, source, excluded_at FROM cohort_exclusions "
+                "WHERE cohort_id = %s ORDER BY address", (cohort_id,))
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+
+
+def reinstate(cur, cohort_id: int, addresses: list[str]) -> int:
+    """Lève l'exclusion des adresses ; rend le nombre d'exclusions levées.
+
+    Une adresse que Keycloak apporte revient à la lecture suivante ; une adresse
+    qui était ajoutée à la main redevient membre aussitôt.
+    """
+    wanted = sorted({cohort_rules.normalize_address(a) for a in addresses or []} - {""})
+    if not wanted:
+        raise CohortError("Cochez au moins une adresse à réintégrer.")
+    cur.execute("DELETE FROM cohort_exclusions WHERE cohort_id = %s AND address = ANY(%s) "
+                "RETURNING address, source", (cohort_id, wanted))
+    lifted = cur.fetchall()
+    add_members(cur, cohort_id, [("email", address) for address, source in lifted if source == "manual"])
+    return len(lifted)
 
 
 def remove_addresses(cur, cohort_id: int, text: str) -> tuple[int, list[str]]:

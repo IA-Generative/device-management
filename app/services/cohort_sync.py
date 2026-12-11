@@ -88,9 +88,10 @@ def apply(cur, cohort_id: int, reading: Reading, *, expected_config) -> tuple[in
         cur.execute("DELETE FROM cohort_members WHERE cohort_id = %s AND identifier_type = 'email' "
                     "AND identifier_value = ANY(%s)", (cohort_id, leavers))
     if newcomers:
+        # ON CONFLICT : un ajout à la main de la même adresse peut s'être glissé depuis la lecture des lignes.
         cur.execute("INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value, source) "
-                    "SELECT %s, 'email', address, 'keycloak' FROM unnest(%s::text[]) AS address",
-                    (cohort_id, newcomers))
+                    "SELECT %s, 'email', address, 'keycloak' FROM unnest(%s::text[]) AS address "
+                    "ON CONFLICT DO NOTHING", (cohort_id, newcomers))
 
     cur.execute("""
         INSERT INTO cohort_keycloak_sync (cohort_id, synced_at, error, error_at, missing_groups)

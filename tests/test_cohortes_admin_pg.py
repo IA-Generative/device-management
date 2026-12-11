@@ -291,7 +291,6 @@ def test_htmx_creation_answers_the_list_only(base):
 
 
 @pytest.mark.parametrize("type, config", [("email_pattern", {"pattern": _PATTERN}),
-                                          ("keycloak_group", {"group_name": "pilotes"}),
                                           ("percentage", {"percentage": 10})])
 def test_adding_members_to_a_non_manual_cohort_is_refused(base, type, config):
     cohort_id = _insert(base, "it-cohortes-non-manuelle", type, config)
