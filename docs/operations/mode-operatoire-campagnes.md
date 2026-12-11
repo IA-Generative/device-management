@@ -142,7 +142,7 @@ change. Mettre `DM_GITHUB_POLL_INTERVAL=0` coupe le relevé périodique sur un s
 
 ## 2. Créer et gérer les cohortes
 
-L'écran « Cohortes » de l'administration crée deux types : la cohorte manuelle, qui est une liste d'adresses (§2.1), et la cohorte par motif d'adresse (§2.2). Chaque ligne d'une cohorte manuelle s'enregistre comme une adresse : une ligne sans `@` fait refuser toute la saisie. Les cohortes par groupe Keycloak se créent encore en SQL (§2.4). Le pourcentage n'est plus une cohorte : c'est un palier de la campagne (§2.3, §3.1), que pose l'assistant de déploiement.
+L'écran « Cohortes » de l'administration crée trois types : la cohorte manuelle, qui est une liste d'adresses (§2.1), la cohorte par motif d'adresse (§2.2) et la cohorte par groupes Keycloak, dont les membres sont lus dans Keycloak (§2.4). Chaque ligne d'une cohorte manuelle s'enregistre comme une adresse : une ligne sans `@` fait refuser toute la saisie. Le pourcentage n'est plus une cohorte : c'est un palier de la campagne (§2.3, §3.1), que pose l'assistant de déploiement.
 
 ### 2.1 Cohorte manuelle (liste d'adresses)
 
@@ -206,21 +206,57 @@ Le pourcentage s'exprime désormais comme palier fixe de la campagne : création
 
 ### 2.4 Cohorte groupe Keycloak
 
-```sql
-INSERT INTO cohorts (name, description, type, config)
-VALUES (
-    'direction-si',
-    'Groupe Keycloak direction-si',
-    'keycloak_group',
-    '{"group_name": "direction-si"}'
-);
--- L'appartenance à ce groupe n'est pas encore évaluée : aucun poste n'est servi.
-```
+**Créer.** Écran « Cohortes » : « + Créer une cohorte », type « Groupes Keycloak : les membres de groupes du realm ».
+La liste reprend les groupes du realm, en arborescence, avec le chemin de chacun ; le champ « Filtrer les groupes »
+aide à les trouver. Cochez un ou plusieurs groupes. La case « Inclure les sous-groupes des groupes cochés
+(toutes profondeurs) » vaut pour toute la cohorte et n'est pas cochée par défaut.
+
+La création est refusée si aucun groupe n'est coché (« Groupes Keycloak : cochez au moins un groupe. ») ou si un
+groupe coché n'existe pas dans Keycloak (« Groupe introuvable dans Keycloak : <chemin>. »). Sinon, les membres sont
+lus dans Keycloak aussitôt.
+
+**Qui est membre.** Un compte Keycloak activé, qui a une adresse e-mail et qui appartient à l'un des groupes suivis.
+L'adresse est comparée sans tenir compte de la casse, comme dans une cohorte manuelle. Une adresse n'a pas besoin
+d'être vérifiée dans Keycloak, et une personne présente dans plusieurs groupes ne compte qu'une fois.
+
+**Relecture.** Le processus d'administration relit chaque cohorte Keycloak toutes les 5 minutes, une cohorte à la fois. La liste lue est
+stockée en base : `/config` et les comptes de l'administration la lisent comme une cohorte manuelle, sans appeler
+Keycloak. Pour relire tout de suite, « Synchroniser maintenant », sur la page de la cohorte. Cette lecture est tracée
+(`cohort.sync`, avec le nombre d'adresses entrées et sorties, et les groupes introuvables). La page indique la date de
+la dernière lecture réussie (« Dernière lecture réussie de Keycloak : <date> »), ou « Jamais lue dans Keycloak :
+seules les adresses ajoutées à la main comptent. », et, après une lecture qui a échoué, « Dernière erreur
+(<date>) : <message> ».
+
+**Keycloak injoignable ou qui refuse la lecture.** La liste ne change pas : la dernière liste lue reste servie, sans
+limite d'âge. L'erreur est journalisée (WARNING `cohort <id> (<nom>): Keycloak read failed: <message>`) et affichée sur
+la page. Si un seul des groupes échoue, toute la lecture est abandonnée, sans mise à jour partielle.
+
+**Groupe supprimé dans Keycloak.** Il n'apporte plus personne, les autres groupes continuent de compter, et la cohorte
+est marquée « groupe introuvable : <chemin> » dans la liste et sur sa page.
+
+**Compte de service.** Les groupes sont lus avec un compte de service, à régler une fois dans Keycloak et dans le
+déploiement. Dans Keycloak, un client confidentiel dédié, avec « Service accounts » activé (client credentials), dont
+le compte de service porte les rôles `query-groups` et `view-users` du client `realm-management`. Les versions de
+Keycloak avant et à partir de la 23 sont prises en charge. Dans le déploiement, sur l'administration seulement :
+
+- `DM_KEYCLOAK_GROUPS_CLIENT_ID` : l'identifiant de ce client (chart : `config.keycloak.groupsClientId`) ;
+- `DM_KEYCLOAK_GROUPS_CLIENT_SECRET` : le secret de ce client, à mettre dans la clé de même nom du Secret de
+  l'application ;
+- `DM_KEYCLOAK_GROUPS_REALM_URL`, facultatif : l'URL du realm, par exemple `https://sso.example.invalid/realms/<realm>`.
+  Par défaut, c'est le realm qui sert déjà à la connexion à l'administration.
+
+Sans ces réglages, la fonction est désactivée. L'écran l'annonce (« Le compte de service Keycloak n'est pas configuré
+sur ce déploiement : les cohortes Keycloak ne peuvent pas être créées. ») et les cohortes existantes gardent leur
+dernière liste, sans être relues.
+
+**Anciennes cohortes.** Une cohorte créée en SQL avec `{"group_name": "pilotes"}` suit le groupe de premier niveau
+`/pilotes`, sans sous-groupes. Sa configuration prend la nouvelle forme à la première lecture réussie.
 
 > **Config illisible.** Une cohorte dont `config` ne se lit pas pour son type (`pattern` absent ou non
-> compilable, `group_name` absent ou vide) n'admet personne. L'écran la marque « incomplète : <raison> » dans la
-> liste et sur sa page (motif manquant, motif invalide, groupe manquant, configuration illisible). Le serveur la
-> laisse de côté, journalise un
+> compilable, aucun groupe pour une cohorte Keycloak, configuration illisible) n'admet personne. L'écran la marque
+> « incomplète : <raison> » dans la liste et sur sa page (motif manquant, motif invalide, groupe manquant,
+> configuration illisible) ; sur la page d'une cohorte Keycloak sans groupe, il est écrit « Cochez ses groupes
+> ci-dessous. ». Le serveur la laisse de côté, journalise un
 > WARNING `cohort <id> (<nom>, type <type>) ignored: <raison>` (au plus une fois toutes les 10 minutes par
 > cohorte, par raison et par processus) et évalue les autres cohortes normalement. Une cohorte `percentage`
 > n'est pas concernée : son type n'est plus lu, elle n'admet personne sans rien journaliser (§2.3).
@@ -228,12 +264,22 @@ VALUES (
 ### 2.5 Modifier, retirer des membres, supprimer
 
 **Modifier.** Page de la cohorte, « Modifier la cohorte » : le nom (unique, 100 caractères au plus), la
-description et, pour une cohorte par motif d'adresse, son motif. Le type ne change jamais. Une cohorte en
+description, pour une cohorte par motif d'adresse son motif, et pour une cohorte Keycloak ses groupes (même
+sélecteur qu'à la création, avec les groupes actuels cochés) et l'option des sous-groupes. La page affiche une
+ligne « Groupes » avec leurs chemins et « (sous-groupes inclus) ». Le type ne change jamais. Une cohorte en
 pourcentage ne se modifie pas, elle se supprime. Chaque modification est tracée (`cohort.update`, avec l'état
 avant et après).
 
-**Membres.** Seule une cohorte manuelle reçoit des membres : en ajouter à une autre répond 409. Le retrait se
-fait sur la page de la cohorte, dans « Retirer des membres » :
+Enregistrer un changement de groupes lit d'abord Keycloak : si Keycloak ne répond pas, le changement est refusé et
+rien n'est écrit. Renommer une cohorte Keycloak sans changer ses groupes n'appelle jamais Keycloak. Les exclusions
+sont conservées.
+
+**Membres.** Une cohorte manuelle et une cohorte Keycloak acceptent des adresses ajoutées à la main (« + Ajouter
+des membres », tracé `cohort.add_members`). Sur une cohorte Keycloak, une adresse ajoutée à la main reste membre
+quoi que dise Keycloak, et la colonne « Origine » de la table des membres indique « Keycloak » ou « ajoutée à la
+main ». Ajouter une adresse exclue lève son exclusion. Une cohorte par motif d'adresse, et une cohorte en
+pourcentage retirée, refusent l'ajout (409). Le retrait se fait sur la page de la cohorte, dans « Retirer des
+membres » :
 
 - « Adresses » : une adresse par ligne, sans tenir compte de la casse. Le retrait est immédiat ; le message
   donne le nombre d'adresses retirées et les adresses introuvables.
@@ -245,6 +291,12 @@ fait sur la page de la cohorte, dans « Retirer des membres » :
 
 Le retrait est possible sur tout type de cohorte qui a des membres, et tracé (`cohort.remove_members`, avec le
 nombre et le mode).
+
+Sur une cohorte Keycloak, le bloc s'appelle « Exclure des membres » et un retrait exclut : l'adresse, qu'elle
+vienne de Keycloak ou d'un ajout à la main, passe dans le bloc « Exclus (n) » de la page, et aucune lecture ne la
+ramène. « Réintégrer la sélection » lève l'exclusion (tracé `cohort.reinstate_members`) et relit Keycloak
+aussitôt : une adresse qu'un groupe suivi porte encore revient à cette lecture (à la suivante si Keycloak ne
+répond pas), et une adresse qui avait été ajoutée à la main redevient membre tout de suite.
 
 **Utilisée par.** La page de la cohorte liste les campagnes et communications qui la visent, avec leur statut,
 et les surcharges de flag, avec le flag et la valeur.

@@ -246,6 +246,17 @@ python3 scripts/faux_github.py --dir ./releases --port 8765   # <org>/<depot>/<t
 export DM_GITHUB_API_URL=http://localhost:8765
 ```
 
+### Cohortes suivant des groupes Keycloak
+
+À poser sur l'**admin** seulement : le compte de service lit les groupes du realm (mode opératoire :
+`mode-operatoire-campagnes.md`, § 2.4). Sans `DM_KEYCLOAK_GROUPS_CLIENT_ID`, la fonction est désactivée.
+
+| Variable | Défaut | Rôle |
+|----------|--------|------|
+| `DM_KEYCLOAK_GROUPS_CLIENT_ID` | *(vide)* | Identifiant du client confidentiel du compte de service (rôles `query-groups` et `view-users` de `realm-management`). Vide = fonction désactivée |
+| `DM_KEYCLOAK_GROUPS_CLIENT_SECRET` | *(vide)* | Secret de ce client (dans le chart : clé de même nom du Secret de l'application) |
+| `DM_KEYCLOAK_GROUPS_REALM_URL` | realm de la connexion à l'administration | URL du realm, ex. `https://sso.example.invalid/realms/<realm>` |
+
 ### LLM (catalogue IA)
 
 | Variable | Description |
