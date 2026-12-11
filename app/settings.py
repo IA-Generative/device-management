@@ -129,6 +129,15 @@ class Settings(BaseSettings):
     queue_retry_max_seconds: int = Field(default=300)
     queue_retry_jitter_seconds: float = Field(default=1.0)
     queue_admin_token: str = Field(default="")
+
+    # Compte de service qui lit les groupes Keycloak et leurs membres pour les
+    # cohortes (issue #181) : vide = fonction éteinte. Le realm est celui de la
+    # connexion à l'administration, sauf adresse donnée ici.
+    keycloak_groups_client_id: str = Field(default="")
+    keycloak_groups_client_secret: str = Field(default="")
+    keycloak_groups_realm_url: str = Field(
+        default_factory=lambda: _env_default("ADMIN_OIDC_ISSUER_URL", default="") or _keycloak_realm_url()
+    )
     metrics_enabled: bool = Field(default=True)
 
     # Relay auth (plugin -> relay -> DM authorize)
