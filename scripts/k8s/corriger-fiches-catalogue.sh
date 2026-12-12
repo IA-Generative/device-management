@@ -24,15 +24,18 @@
 # Environnement :
 #   KUBE_CONTEXT   contexte kubectl du cluster du DM (obligatoire : pas de valeur par défaut, pour ne jamais
 #                  écrire sur le mauvais DM par inadvertance)
-#   NAMESPACE      espace de noms du DM (défaut : bootstrap)
+#   NAMESPACE      espace de noms du DM (obligatoire, même raison)
 #   DM_API         déploiement de l'API du DM, qui porte DATABASE_URL (défaut : dm-device-management-api)
 #   DM_URL         adresse publique du DM, pour --campagne-generale et les relectures (obligatoire)
 #   ETAT_AVANT     fichier où ranger l'état d'avant
 #
 # Le jeton de service (DM_QUEUE_ADMIN_TOKEN) est lu dans le pod de l'API et n'est jamais affiché.
 #
+# Il faut pouvoir faire « kubectl exec » dans le pod de l'API : c'est le cas sur l'intégration, PAS en
+# production (voir docs/operations/corriger-fiches-catalogue.md, « Rejouer en production »).
+#
 # Exemple, intégration :
-#   KUBE_CONTEXT=<contexte> DM_URL=https://<dm> scripts/k8s/corriger-fiches-catalogue.sh \
+#   KUBE_CONTEXT=<contexte> NAMESPACE=<espace> DM_URL=https://<dm> scripts/k8s/corriger-fiches-catalogue.sh \
 #     --extension-id mirai-libreoffice=fr.gouv.interieur.mirai --type pablo=pablo --campagne-generale pablo
 set -euo pipefail
 
@@ -54,13 +57,13 @@ done
 [ $(( ${#OPS[@]} + ${#CAMPAGNES[@]} )) -gt 0 ] || { echo "Aucune opération demandée (voir --help)." >&2; exit 2; }
 : "${KUBE_CONTEXT:?KUBE_CONTEXT est obligatoire : le contexte kubectl du cluster du DM visé}"
 : "${DM_URL:?DM_URL est obligatoire : l adresse publique du DM visé}"
-NAMESPACE="${NAMESPACE:-bootstrap}"
+: "${NAMESPACE:?NAMESPACE est obligatoire : l espace de noms du DM visé}"
 DM_API="${DM_API:-dm-device-management-api}"
 DM_URL="${DM_URL%/}"
 ETAT_AVANT="${ETAT_AVANT:-$PWD/etat-avant-$(date +%Y%m%d-%H%M%S).json}"
 k() { kubectl --context "$KUBE_CONTEXT" -n "$NAMESPACE" "$@"; }
 # Dans le pod de l'API : même base et mêmes droits que le DM lui-même.
-dans_api() { k exec -i "deploy/$DM_API" -- python - "$@" < "$ICI/corriger_fiches_catalogue.py"; }
+dans_api() { k exec -i "deploy/$DM_API" -- python3 - "$@" < "$ICI/corriger_fiches_catalogue.py"; }
 
 echo "DM visé : $DM_URL  (contexte $KUBE_CONTEXT, espace $NAMESPACE)"
 [ "$APPLIQUER" = 1 ] && echo "MODE : écriture" || echo "MODE : lecture seule (ajouter --appliquer pour écrire)"
@@ -96,7 +99,8 @@ print(f['id'] if f else '')" "$slug")"
   JETON="$(k exec "deploy/$DM_API" -- printenv DM_QUEUE_ADMIN_TOKEN)"
   [ -n "$JETON" ] || { echo "Jeton de service absent du pod de l'API." >&2; exit 1; }
   # 303 = campagne créée (redirection vers la fiche). 400 = refus motivé (déjà couverte, pas de version générale).
-  CODE="$(curl -sS -m 30 -o /tmp/campagne-$$.txt -w '%{http_code}' -X POST -H "x-admin-token: $JETON" "$DM_URL/admin/catalog/$ID/general-campaign")"
+  # L'en-tête est passé par l'entrée standard : le jeton n'apparaît pas dans la liste des processus.
+  CODE="$(printf 'x-admin-token: %s\n' "$JETON" | curl -sS -m 30 -o /tmp/campagne-$$.txt -w '%{http_code}' -X POST -H @- "$DM_URL/admin/catalog/$ID/general-campaign")"
   unset JETON
   case "$CODE" in
     303) echo "Campagne créée pour $slug (fiche $ID)." ;;

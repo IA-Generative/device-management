@@ -30,6 +30,7 @@ dans une seule transaction, relit, et rappelle le retour arrière.
 
 ```bash
 export KUBE_CONTEXT=<contexte kubectl du DM visé>
+export NAMESPACE=<espace de noms du DM visé>
 export DM_URL=https://<adresse du DM visé>
 
 scripts/k8s/corriger-fiches-catalogue.sh \
@@ -43,18 +44,23 @@ scripts/k8s/corriger-fiches-catalogue.sh --appliquer \
   --campagne-generale pablo
 ```
 
-Garde-fous : `KUBE_CONTEXT` et `DM_URL` n'ont pas de valeur par défaut ; chaque écriture ne touche que la
+Garde-fous : `KUBE_CONTEXT`, `NAMESPACE` et `DM_URL` n'ont pas de valeur par défaut ; chaque écriture ne touche que la
 fiche nommée, vérifie la valeur d'avant et doit modifier exactement une fiche, sinon rien n'est écrit ;
 un type inconnu du DM est refusé ; rejouer le script ne change rien de plus. Le changement de type
-emmène les paquets de la fiche dans la même transaction, pour que fiche et paquets restent d'accord.
+emmène les paquets de la fiche dans la même transaction, pour que fiche et paquets restent d'accord
+(`plugins` et `artifacts` sont les deux seules tables qui portent le type ; campagnes, versions et
+installations sont rattachées par l'identifiant de la fiche). Si « 0 paquet » suit, c'est que les paquets
+portaient déjà le bon type : la lecture d'avant (`paquets_par_type`) le montre.
 
 Le script s'exécute avec les droits de l'API du DM (`kubectl exec` dans son pod) et lit le jeton de
-service dans ce pod, sans l'afficher.
+service dans ce pod, sans l'afficher. Il faut donc pouvoir faire `kubectl exec` : c'est le cas sur
+l'intégration, pas en production.
 
 ## Vérifier après
 
 Rejouer les trois lectures du début. Attendu : `update.xml` en 200 avec le bon `identifier` ; la fiche
-`pablo` en `device_type: pablo` ; une directive `update` pour un poste en rc.200 sous Thunderbird 31.8.0.
+`pablo` en `device_type: pablo` ; une directive `update` pour un poste en rc.200 sous Thunderbird 31.8.0
+(si l'artefact de la version générale porte des bornes d'hôte, la directive n'est servie qu'à l'intérieur).
 
 ## Ce que ces corrections ne font pas
 
@@ -64,13 +70,24 @@ le catalogue porte une version **plus récente que la sienne**, servie par une c
 - LibreOffice : le flux sans paramètre annonce la version générale. Un poste plus récent qu'elle ne se
   voit rien proposer. Il faut publier un `.oxt` plus récent et ouvrir une campagne (parc ou cohorte).
 - Thunderbird : un poste en avance sur la cible n'est jamais rétrogradé, sauf campagne avec retour arrière.
+  Au 13/12/2026, la campagne générale de `pablo` (rc.252) ne touche aucun poste réel de l'intégration :
+  tous sont à jour ou en avance.
 - Les bornes d'hôte de l'artefact filtrent : une campagne bornée [60,61[ ne sert pas un Thunderbird 78.
 
 ## Rejouer en production
 
-1. Faire les trois lectures sur le DM de production, avec ses propres slugs (ils diffèrent de l'intégration :
-   relever la liste par `/catalog/api/plugins`) et `?profile=prod`.
-2. Passer le script sans `--appliquer`, relire ce qu'il annonce avec le responsable du DM.
-3. Passer avec `--appliquer` pendant une fenêtre convenue ; garder le fichier d'état d'avant.
-4. Rejouer les lectures, puis le test de mise à jour de bout en bout du plug-in concerné
+La production n'offre pas `kubectl exec`, et les noms de la release y diffèrent : le script ne s'y lance
+pas tel quel. Les mêmes corrections s'y font par trois voies, une par correction.
+
+1. **Contrôler** : les trois lectures du début, avec les slugs de la production (les relever par
+   `/catalog/api/plugins`, ils diffèrent de l'intégration) et `?profile=prod`.
+2. **Identifiant d'extension** : dans l'admin de production, fiche du plug-in, onglet « Éditer ».
+3. **Type d'appareil** : aucune route ne le modifie. Lancer un Job ponctuel depuis la console du cluster,
+   avec l'image du DM et la `DATABASE_URL` du secret de la release, qui exécute
+   `scripts/k8s/corriger_fiches_catalogue.py` : d'abord `prevoir device_type:<slug>=<type>`, relire ce
+   qu'il annonce avec le responsable du DM, puis `appliquer` avec les mêmes arguments. Avant, relever
+   l'état par `lire <slug>` et le garder : c'est le retour arrière.
+4. **Campagne de la version générale** : bouton de la fiche dans l'admin, onglet Déploiements, ou
+   `POST /admin/catalog/<id>/general-campaign` avec le jeton de service.
+5. **Vérifier** : rejouer les lectures, puis le test de mise à jour de bout en bout du plug-in concerné
    (pour l'extension navigateur : `scripts/verif-installation/verifier-maj.sh` du dépôt IAssistant-Direct).

@@ -1,8 +1,10 @@
 """Partie de corriger-fiches-catalogue.sh qui tourne DANS le pod de l'API du DM (DATABASE_URL, psycopg2).
 
-    python - lire <slug> …                       état des fiches, en JSON
-    python - prevoir <colonne>:<slug>=<valeur> …  ce qui serait écrit, sans écrire
-    python - appliquer <colonne>:<slug>=<valeur> … écrit, dans une seule transaction
+    python3 - lire <slug> …                       état des fiches, en JSON
+    python3 - prevoir <colonne>:<slug>=<valeur> …  ce qui serait écrit, sans écrire
+    python3 - appliquer <colonne>:<slug>=<valeur> … écrit, dans une seule transaction
+
+Sans kubectl exec (production) : le même fichier se lance dans un Job qui porte la DATABASE_URL du DM.
 
 Colonnes admises : extension_id, device_type. Pour device_type, les paquets de la fiche suivent.
 """
@@ -13,8 +15,8 @@ import sys
 import psycopg2
 
 COLONNES = {"extension_id", "device_type"}
-# Types que le DM sait servir (app/admin/router.py, DEVICE_TYPES). Une faute de frappe ici rendrait la
-# fiche inutilisable : on refuse tout autre type.
+# Types portés par les fiches du DM (DEVICE_TYPES de app/admin/router.py, plus « word » dont le complément
+# est servi en ligne). Une faute de frappe ici rendrait la fiche inutilisable : on refuse tout autre type.
 TYPES = {"libreoffice", "matisse", "pablo", "firefox", "chrome", "edge", "word"}
 
 
