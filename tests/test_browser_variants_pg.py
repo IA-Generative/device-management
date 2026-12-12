@@ -137,6 +137,35 @@ def test_la_page_du_catalogue_propose_les_deux_fichiers(site):
     assert crx.status_code == 200
 
 
+def _marqueur(reponse) -> str:
+    with zipfile.ZipFile(io.BytesIO(reponse.content)) as zf:
+        return zf.read("marker.txt").decode()
+
+
+def test_l_ancien_nom_sans_cible_sert_le_binaire_de_son_extension(site, monkeypatch):
+    """Issue #268 : /catalog/{slug}/updates.xml annonce {slug}-{version}.crx ; ce nom
+    rendait l'artefact primaire, c'est-à-dire le dernier envoyé (ici le .xpi)."""
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://dm.exemple.test")
+    site.envoyer("1.2.6", "it-1.2.6.crx", platform_variant="chromium-it")
+    site.envoyer("1.2.6", "it-1.2.6.xpi", platform_variant="gecko-it")
+    site.rendre_generale("1.2.6")
+    xml = site.http.get(f"/catalog/{_SLUG}/updates.xml")
+    assert f"/catalog/{_SLUG}/download/{_SLUG}-1.2.6.crx" in xml.text
+    crx = site.http.get(f"/catalog/{_SLUG}/download/{_SLUG}-1.2.6.crx")
+    assert crx.status_code == 200 and _marqueur(crx) == "it-1.2.6.crx"
+    xpi = site.http.get(f"/catalog/{_SLUG}/download/{_SLUG}-1.2.6.xpi")
+    assert xpi.status_code == 200 and _marqueur(xpi) == "it-1.2.6.xpi"
+
+
+def test_l_ancien_nom_refuse_de_choisir_entre_deux_cibles(site):
+    for cible in ("int", "prod"):
+        site.envoyer("1.2.6", "it-1.2.6.crx", platform_variant=f"chromium-{cible}")
+    site.envoyer("1.2.6", "it-1.2.6.xpi", platform_variant="gecko-int")
+    site.rendre_generale("1.2.6")
+    res = site.http.get(f"/catalog/{_SLUG}/download/{_SLUG}-1.2.6.crx")
+    assert res.status_code == 404 and "/updates/" in res.text
+
+
 def test_la_page_nomme_la_cible_quand_il_y_en_a_plusieurs(site):
     for cible in ("int", "prod"):
         site.envoyer("1.2.6", "it-1.2.6.crx", platform_variant=f"chromium-{cible}")

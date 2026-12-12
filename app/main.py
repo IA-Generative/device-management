@@ -5148,11 +5148,46 @@ def catalog_index(request: Request, category: str | None = None):
             conn.close()
 
 
-def _serve_plugin_download(slug: str, version_filter: str | None = None, signature_only: bool = False):
+_BROWSER_PACKAGE_EXTS = (".crx", ".xpi")
+
+
+def _artifact_for_requested_ext(cur, plugin_id: int, version: str, artifact_id, requested_ext: str | None):
+    """Artefact à servir quand le nom demandé fixe l'extension (issue #268).
+
+    L'artefact primaire d'une version d'extension de navigateur est le dernier
+    binaire envoyé (.crx ou .xpi). Un nom en .crx ne doit jamais rendre le .xpi :
+    si le primaire n'a pas l'extension demandée, la seule variante de la version
+    qui l'a est servie ; plusieurs (une par cible) ou aucune → 404.
+    Renvoie l'id d'artefact à servir (inchangé hors de ce cas).
+    """
+    if requested_ext not in _BROWSER_PACKAGE_EXTS or not artifact_id:
+        return artifact_id
+    cur.execute("SELECT s3_path FROM artifacts WHERE id = %s", (artifact_id,))
+    row = cur.fetchone()
+    if row and str(row[0] or "").lower().endswith(requested_ext):
+        return artifact_id
+    cur.execute("""
+        SELECT a.id, a.s3_path FROM plugin_version_artifacts pva
+        JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
+        JOIN artifacts a ON a.id = pva.artifact_id
+        WHERE pv.plugin_id = %s AND pv.version = %s
+    """, (plugin_id, version))
+    matches = sorted({aid for aid, path in cur.fetchall() if str(path or "").lower().endswith(requested_ext)})
+    if len(matches) == 1:
+        return matches[0]
+    raise HTTPException(
+        404, f"Aucun binaire {requested_ext} unique pour la version {version} : "
+             "utilisez /updates/<slug>/<cible>.xml (Chrome, Edge) ou .json (Firefox).")
+
+
+def _serve_plugin_download(slug: str, version_filter: str | None = None, signature_only: bool = False,
+                           requested_ext: str | None = None):
     """Resolve and serve a plugin binary. version_filter=None → version générale.
 
     ``signature_only`` : sert l'enveloppe signée du paquet (ADR-0006) au lieu du
     binaire ; 404 si le paquet n'a pas été signé par ce DM.
+    ``requested_ext`` : extension du nom demandé (.crx, .xpi) ; le binaire servi
+    l'a toujours (issue #268).
     """
     db_url = _db_url_bootstrap() or _db_url()
     if not psycopg2 or not db_url:
@@ -5190,6 +5225,8 @@ def _serve_plugin_download(slug: str, version_filter: str | None = None, signatu
             if not vrow:
                 raise HTTPException(404, "Aucune version disponible")
             version, dist_mode, download_url, artifact_id = vrow
+            if dist_mode == "managed":
+                artifact_id = _artifact_for_requested_ext(cur, plugin_id, version, artifact_id, requested_ext)
 
             ext = _DEVICE_TYPE_EXT.get(device_type, "bin")
             filename = f"{slug}-{version}.{ext}"
@@ -5248,15 +5285,20 @@ def catalog_download_file(slug: str, filename: str):
             return served
     # Strip known extensions, then remove slug prefix to get version
     base = filename
+    requested_ext = None
     for ext in _CATALOG_KNOWN_EXT:
         if base.endswith(ext):
             base = base[:-len(ext)]
+            requested_ext = ext
             break
     version = base.removeprefix(f"{slug}-") if base.startswith(f"{slug}-") else base
     version_filter = version if version != filename else None
+    # Un nom en .crx / .xpi fixe le binaire attendu (issue #268) ; les autres
+    # extensions gardent l'appel historique.
+    extra = {"requested_ext": requested_ext} if requested_ext in _BROWSER_PACKAGE_EXTS else {}
     if signature_only:
-        return _serve_plugin_download(slug, version_filter=version_filter, signature_only=True)
-    return _serve_plugin_download(slug, version_filter=version_filter)
+        return _serve_plugin_download(slug, version_filter=version_filter, signature_only=True, **extra)
+    return _serve_plugin_download(slug, version_filter=version_filter, **extra)
 
 
 @app.get("/catalog/{slug}/download")
