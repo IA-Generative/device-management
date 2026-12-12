@@ -253,7 +253,7 @@ export DM_GITHUB_API_URL=http://localhost:8765
 
 | Variable | Défaut | Rôle |
 |----------|--------|------|
-| `DM_KEYCLOAK_GROUPS_CLIENT_ID` | *(vide)* | Identifiant du client confidentiel du compte de service (rôles `query-groups` et `view-users` de `realm-management`). Vide = fonction désactivée |
+| `DM_KEYCLOAK_GROUPS_CLIENT_ID` | *(vide)* | Identifiant du client confidentiel du compte de service (rôles `query-groups` et `view-users` de `realm-management` ; sur un Keycloak récent, portée de client `kc-admin-api`). Vide = fonction désactivée |
 | `DM_KEYCLOAK_GROUPS_CLIENT_SECRET` | *(vide)* | Secret de ce client (dans le chart : clé de même nom du Secret de l'application) |
 | `DM_KEYCLOAK_GROUPS_REALM_URL` | realm de la connexion à l'administration | URL du realm, ex. `https://sso.example.invalid/realms/<realm>` |
 

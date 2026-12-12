@@ -970,11 +970,12 @@ def test_sync_now_with_keycloak_down_keeps_the_members_and_shows_the_error_and_t
     first = _htmx(base, f"/admin/cohorts/{cohort}/sync", {})
     second = _htmx(base, f"/admin/cohorts/{cohort}/sync", {})
 
-    for res in (first, second):
+    # Le jeton gardé est refusé d'abord ; à la lecture suivante, c'est le compte qui l'est.
+    for res, refused in ((first, "le jeton du compte de service"), (second, "le compte de service")):
         assert res.status_code == 200, res.text
         state = _state_block(res.text)
         assert f"Dernière lecture réussie de Keycloak : {read_at.strftime('%d/%m/%Y %H:%M')}" in state
-        assert "Dernière erreur" in state and "Keycloak a refusé le compte de service (401)." in state
+        assert "Dernière erreur" in state and f"Keycloak a refusé {refused} (401)." in state
         assert "<code>alice@example.org</code>" in res.text and "<code>bob@example.org</code>" in res.text
         assert "Synchronisée" not in res.text
         assert CLIENT_SECRET not in res.text and "jeton-de-service" not in res.text

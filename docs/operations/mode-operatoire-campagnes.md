@@ -236,8 +236,12 @@ est marquée « groupe introuvable : <chemin> » dans la liste et sur sa page.
 
 **Compte de service.** Les groupes sont lus avec un compte de service, à régler une fois dans Keycloak et dans le
 déploiement. Dans Keycloak, un client confidentiel dédié, avec « Service accounts » activé (client credentials), dont
-le compte de service porte les rôles `query-groups` et `view-users` du client `realm-management`. Les versions de
-Keycloak avant et à partir de la 23 sont prises en charge. Dans le déploiement, sur l'administration seulement :
+le compte de service porte les rôles `query-groups` et `view-users` du client `realm-management`. Sur un Keycloak
+récent (constaté en 26.8), ce client doit aussi porter la portée de client `kc-admin-api`, en portée par défaut : elle
+ajoute au jeton le destinataire que l'API d'administration exige. Sans elle, Keycloak délivre le jeton puis refuse la
+lecture, et la page affiche « Keycloak a refusé le jeton du compte de service (401) ». Le message « Keycloak a refusé
+le compte de service (401) », sans le mot jeton, désigne lui l'identifiant ou le secret. Les versions de Keycloak
+avant et à partir de la 23 sont prises en charge. Dans le déploiement, sur l'administration seulement :
 
 - `DM_KEYCLOAK_GROUPS_CLIENT_ID` : l'identifiant de ce client (chart : `config.keycloak.groupsClientId`) ;
 - `DM_KEYCLOAK_GROUPS_CLIENT_SECRET` : le secret de ce client, à mettre dans la clé de même nom du Secret de

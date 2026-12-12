@@ -6,7 +6,9 @@ pour la synchronisation. Seul le processus d'administration l'appelle : `/config
 lit la liste rangée en base et n'interroge jamais Keycloak.
 
 Le compte de service est un client Keycloak dédié (`client_credentials`) qui
-porte les rôles `query-groups` et `view-users` de `realm-management`.
+porte les rôles `query-groups` et `view-users` de `realm-management` et, sur un
+Keycloak récent (constaté en 26.8), la portée de client `kc-admin-api` : elle
+ajoute au jeton le destinataire que l'API d'administration exige.
 
 La forme des sous-groupes a changé à la version 23 de Keycloak : avant, un
 groupe porte tout son arbre dans `subGroups` ; depuis, `subGroups` est vide,
@@ -151,7 +153,9 @@ class _Session:
         if resp.status_code == 401:
             with _token_lock:
                 _token = None
-            raise _unavailable("Keycloak a refusé le compte de service (401).")
+            # Jeton délivré puis refusé : pas le secret, mais ce que le jeton porte
+            # (sur un Keycloak récent, la portée de client kc-admin-api).
+            raise _unavailable("Keycloak a refusé le jeton du compte de service (401).")
         if resp.status_code == 403:
             raise _unavailable("Le compte de service n'a pas les droits de lecture (403).")
         if resp.status_code == 404:

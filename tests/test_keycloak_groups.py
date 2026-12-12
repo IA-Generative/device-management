@@ -152,6 +152,18 @@ def test_token_is_reused_then_renewed_after_a_401(monkeypatch):
     assert fake.token_requests == 2
 
 
+def test_a_refused_token_is_told_apart_from_a_refused_account(monkeypatch):
+    fake = FakeKeycloak(_TREE).install(monkeypatch)
+    keycloak_groups.list_groups()
+
+    fake.revoke_tokens()
+    with pytest.raises(keycloak_groups.Unavailable, match=r"a refusé le jeton du compte de service \(401\)"):
+        keycloak_groups.list_groups()
+    fake.token_status = 401
+    with pytest.raises(keycloak_groups.Unavailable, match=r"a refusé le compte de service \(401\)"):
+        keycloak_groups.list_groups()
+
+
 def test_no_secret_in_the_error_or_the_log(monkeypatch, caplog):
     fake = FakeKeycloak(_TREE).install(monkeypatch)
     keycloak_groups.list_groups()
