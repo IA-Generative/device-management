@@ -57,7 +57,7 @@ def chain(monkeypatch):
     monkeypatch.setenv("DM_PACKAGE_SIGNING_KEY", private_pem(dm))
     monkeypatch.setenv("DM_PACKAGE_TRUST_ROOTS", public_pem(root))
     monkeypatch.setenv("DM_PACKAGE_SIGNING_DELEGATION", json.dumps(delegation(root, dm, dm=HERE)))
-    monkeypatch.setenv("KEYCLOAK_CLIENT_ID", "client-de-l-instance")
+    monkeypatch.setenv("KEYCLOAK_REALM", "royaume-de-l-instance")
     return {"publisher": publisher, "root": root, "dm": dm}
 
 
@@ -92,7 +92,7 @@ def _verify_like_a_device(package: bytes, envelope: dict, version: str) -> dict:
 
 
 def test_e2e_neutral_signed_package_is_verified_adapted_signed_and_served(site, chain):
-    config = {"prod": {"keycloakClientId": "client-du-build"}, "local": {"x": 1}}
+    config = {"prod": {"keycloakRealm": "royaume-du-build"}, "local": {"x": 1}}
     res = _send(site, chain, "1.0.0", package=xpi("1.0.0", config=config))
     assert res.status_code == 303, res.text
 
@@ -100,7 +100,7 @@ def test_e2e_neutral_signed_package_is_verified_adapted_signed_and_served(site, 
     signature, provenance, bootstrap = _artifact(site, "1.0.0")
     assert provenance["build"]["status"] == "verified" and provenance["build"]["ref"] == "refs/heads/main"
     assert provenance["nature"] == "general" and provenance["trust_anchor"] is True
-    assert provenance["config"]["replaced"] == ["prod.keycloakClientId"]
+    assert provenance["config"]["replaced"] == ["prod.keycloakRealm"]
     assert bootstrap["status"] == "rewritten" and "signature" not in bootstrap
 
     # Ce qu'un poste reçoit et vérifie.
@@ -119,7 +119,7 @@ def test_e2e_neutral_signed_package_is_verified_adapted_signed_and_served(site, 
     # La configuration du plugin ne porte plus la valeur du build.
     template = site.sql("SELECT config_template FROM plugins WHERE id = %s", (site.plugin_id,))[0][0]
     template = json.loads(template) if isinstance(template, str) else template
-    assert template["prod"]["keycloakClientId"] == "${{KEYCLOAK_CLIENT_ID}}" and template["local"] == {"x": 1}
+    assert template["prod"]["keycloakRealm"] == "${{KEYCLOAK_REALM}}" and template["local"] == {"x": 1}
 
     # L'enveloppe est servie à côté du paquet, pour qui installe à la main.
     res = site.http.get(f"/catalog/{_SLUG}/download/{_SLUG}-1.0.0.xpi.sig.json")

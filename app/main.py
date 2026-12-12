@@ -5341,13 +5341,14 @@ def catalog_updates_xml(request: Request, slug: str):
             conn.autocommit = True
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT p.id, p.slug
+                SELECT p.id, p.slug, p.extension_id
                 FROM plugins p WHERE p.slug = %s AND p.status = 'active'
             """, (slug,))
             prow = cur.fetchone()
             if not prow:
                 raise HTTPException(404, "Plugin introuvable")
             plugin_id = prow[0]
+            extension_id = prow[2] if len(prow) > 2 else None
 
             # Version générale (issue #40) : Chrome installe sans demander, la
             # dernière publiée partirait sur tout le parc.
@@ -5359,9 +5360,10 @@ def catalog_updates_xml(request: Request, slug: str):
             base = _native_public_base("updates.xml", slug)
             codebase = f"{base}/catalog/{slug}/download/{slug}-{version}.crx"
 
-            # Read extension ID from artifact manifest if possible,
-            # otherwise use slug as appid (admin must match in policy config)
-            appid = slug
+            # Chrome ignore une réponse dont l'appid n'est pas l'identifiant de
+            # l'extension : celui de la fiche (lu dans le paquet à l'import, ou
+            # saisi), sinon le slug, comme /updates/{slug}/{cible}.xml.
+            appid = extension_id or slug
 
             xml = f"""<?xml version='1.0' encoding='UTF-8'?>
 <gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>
