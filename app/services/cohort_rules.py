@@ -183,12 +183,15 @@ def manual_cohorts_admitting(cur, cohort_ids: list[int], address: str) -> set[in
     placeholders = ",".join(["%s"] * len(cohort_ids))
     # La comparaison se fait ici et non par lower() de PostgreSQL : son résultat
     # dépend de la locale de la base, et l'administration compare en Python.
+    # Une ligne lue dans Keycloak est rangée déjà normalisée : PostgreSQL la
+    # trouve par égalité, sans ramener tout un annuaire à chaque appel.
     cur.execute(
         f"""
         SELECT cohort_id, identifier_value FROM cohort_members
         WHERE cohort_id IN ({placeholders}) AND identifier_type = 'email'
+          AND (source = 'manual' OR identifier_value = %s)
         """,
-        list(cohort_ids),
+        [*cohort_ids, address],
     )
     return {cohort_id for cohort_id, member in cur.fetchall() if normalize_address(member) == address}
 

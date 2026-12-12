@@ -200,10 +200,11 @@ def test_device_page_lists_the_keycloak_cohort_of_a_listed_address(base, device)
     member = _insert(base, "it-cohortes-groupe", "keycloak_group", _PILOTES)
     other = _insert(base, "it-cohortes-autre-groupe", "keycloak_group",
                     {"groups": [{"id": "g-dsi", "path": "/dsi"}], "include_subgroups": False})
-    base.sql(_ADD_MEMBER, (member, _ALICE.upper(), "keycloak"))
+    # Une lecture de Keycloak range l'adresse en minuscules ; le poste la présente comme il veut.
+    base.sql(_ADD_MEMBER, (member, _ALICE.lower(), "keycloak"))
     base.sql(_ADD_MEMBER, (other, "bob@example.org", "keycloak"))
     _connect(base, device)
-    _features(base, device, email=_ALICE)
+    _features(base, device, email=_ALICE.upper())
 
     block = _blocks(_page(base, f"/admin/devices/{device}"))[_SLUG]
 
