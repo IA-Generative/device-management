@@ -1,7 +1,8 @@
 <script>
 // Le sélecteur des groupes Keycloak se charge quand son bloc s'affiche, une seule fois.
 function loadGroupPicker(block) {
-  if (block.dataset.groupsRequested) return;
+  // htmx se charge en différé : un bloc affiché avant lui attend son événement htmx:load.
+  if (block.dataset.groupsRequested || !window.htmx) return;
   block.dataset.groupsRequested = '1';
   htmx.ajax('GET', block.getAttribute('data-groups-url'), {target: block, swap: 'innerHTML'});
 }
@@ -26,5 +27,5 @@ document.addEventListener('toggle', function (e) {
   if (e.target.matches && e.target.matches('details[open]')) loadShownGroupPickers(e.target);
 }, true);
 // Un <details> déjà ouvert à l'affichage, ou revenu ouvert d'un échange htmx.
-htmx.onLoad(loadShownGroupPickers);
+document.addEventListener('htmx:load', function (e) { loadShownGroupPickers(e.detail.elt); });
 </script>
