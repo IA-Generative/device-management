@@ -261,24 +261,31 @@ def _delete_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
     cur.execute("SELECT type FROM cohorts WHERE id = %s FOR UPDATE", (cohort_id,))
     row = cur.fetchone()
     excludes = bool(row) and row[0] == "keycloak_group"
+    # Exclure une adresse retire toutes ses écritures : `/config` les compare sans
+    # la casse, une seule laissée servirait encore la personne exclue.
+    spellings: dict[str, list[str]] = {}
+    if excludes:
+        for value in _email_members(cur, cohort_id):
+            spellings.setdefault(cohort_rules.normalize_address(value), []).append(value)
     count = 0
     for id_type, id_value in members:
+        excluded = excludes and id_type == "email"
+        values = spellings.pop(cohort_rules.normalize_address(id_value), []) if excluded else [id_value]
         cur.execute("""
             DELETE FROM cohort_members
-            WHERE cohort_id = %s AND identifier_type = %s AND identifier_value = %s
+            WHERE cohort_id = %s AND identifier_type = %s AND identifier_value = ANY(%s)
             RETURNING source
-        """, (cohort_id, id_type, id_value))
-        deleted = cur.fetchone()
-        if deleted is None:
-            continue
-        count += 1
-        if excludes and id_type == "email":
-            # Deux écritures de la même adresse : l'exclusion retient qu'elle était ajoutée à la main.
+        """, (cohort_id, id_type, values))
+        sources = {source for (source,) in cur.fetchall()}
+        count += cur.rowcount
+        if excluded and sources:
+            # L'exclusion retient qu'une des écritures était ajoutée à la main.
             cur.execute("""
                 INSERT INTO cohort_exclusions (cohort_id, address, source) VALUES (%s, %s, %s)
                 ON CONFLICT (cohort_id, address) DO UPDATE
                 SET source = 'manual' WHERE EXCLUDED.source = 'manual'
-            """, (cohort_id, cohort_rules.normalize_address(id_value), deleted[0]))
+            """, (cohort_id, cohort_rules.normalize_address(id_value),
+                  "manual" if "manual" in sources else "keycloak"))
     return count
 
 

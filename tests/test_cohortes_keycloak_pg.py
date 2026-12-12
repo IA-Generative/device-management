@@ -471,6 +471,19 @@ def test_the_three_removals_exclude_on_a_keycloak_cohort(base, conn, keycloak):
     assert "<code>zoe@example.org</code>" in listed
 
 
+def test_excluding_one_spelling_of_an_address_takes_the_others_out_too(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    _page(base, "/admin/cohorts")
+    _add_members(base, cohort, "Alice@Example.org")
+    assert set(_members(base, cohort)) == {"alice@example.org", "Alice@Example.org", "bob@example.org"}
+
+    res = _post(base, f"/admin/cohorts/{cohort}/members/remove-selected", {"selected": ["email:alice@example.org"]})
+
+    assert res.status_code == 303
+    assert _members(base, cohort) == {"bob@example.org": "keycloak"}
+    assert _excluded(base, cohort) == {"alice@example.org": "manual"}
+
+
 @pytest.mark.parametrize("type, config", [("manual", {}), ("email_pattern", {"pattern": ".*"})])
 def test_removal_on_another_type_writes_no_exclusion(base, type, config):
     cohort = _insert(base, "it-cohortes-autre", type, config)
