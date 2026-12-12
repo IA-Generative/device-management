@@ -1101,7 +1101,11 @@ async def cohort_update(request: Request, cohort_id: int, name: str = Form(""),
             # Sans le sélecteur dans le formulaire (groups_loaded), les groupes restent ceux de la cohorte.
             if cohort is not None and cohort["type"] == "keycloak_group":
                 ticked = cohorts_svc.groups_config(groups, bool(include_subgroups))
-                if cohort_rules.keycloak_config(ticked) != (cohort["groups"], cohort["include_subgroups"]):
+                ticked_groups, ticked_subgroups = cohort_rules.keycloak_config(ticked)
+                # Sans l'ordre : le sélecteur range en tête les groupes que Keycloak ne liste plus.
+                same_groups = ({(g["id"], g["path"]) for g in ticked_groups}
+                               == {(g["id"], g["path"]) for g in cohort["groups"]})
+                if not same_groups or ticked_subgroups != cohort["include_subgroups"]:
                     reading, failure = await _read_ticked_groups(ticked)
                     if failure is not None:
                         # Enregistrés sans lecture, les nouveaux groupes laisseraient
