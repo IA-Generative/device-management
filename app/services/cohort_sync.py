@@ -172,6 +172,10 @@ def sync_cohort(conn, cohort_id: int) -> dict:
     conn.commit()
     if counts is None:
         return _result("skipped")
+    if any(counts) or reading.missing:
+        # La trace de ce qu'une lecture a changé : sans elle, rien ne dit quand des membres sont sortis.
+        logger.info("cohort %s (%s): Keycloak read: %s entered, %s left, groups not found: %s",
+                    cohort_id, name, counts[0], counts[1], ", ".join(reading.missing) or "none")
     return _result("done", entered=counts[0], left=counts[1], missing=reading.missing)
 
 

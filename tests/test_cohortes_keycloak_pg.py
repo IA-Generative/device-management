@@ -230,6 +230,18 @@ def test_read_brings_new_members_in_and_takes_leavers_out(base, conn, keycloak):
     assert _members(base, cohort) == {"alice@example.org": "keycloak", "carl@example.org": "keycloak"}
 
 
+def test_read_that_changes_the_members_leaves_one_log_line_with_its_counts(base, conn, keycloak, caplog):
+    from app.services import cohort_sync
+    cohort = _insert(base, "it-cohortes-groupe", "keycloak_group", _followed("/pilotes"))
+
+    with caplog.at_level(logging.INFO):
+        cohort_sync.sync_cohort(conn, cohort)
+        cohort_sync.sync_cohort(conn, cohort)
+
+    lines = [r.getMessage() for r in caplog.records if "it-cohortes-groupe" in r.getMessage()]
+    assert len(lines) == 1 and "2 entered, 0 left" in lines[0]
+
+
 @pytest.mark.parametrize("include_subgroups, expected", [
     (True, ["alice@example.org", "bob@example.org", "chef@example.org", "zoe@example.org"]),
     (False, ["alice@example.org", "bob@example.org", "chef@example.org"]),
