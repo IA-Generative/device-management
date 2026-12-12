@@ -634,6 +634,17 @@ def test_members_page_tells_the_origin_and_lists_the_excluded(base, conn, keyclo
     assert "<th>Origine</th>" not in _page(base, f"/admin/cohorts/{manual}")
 
 
+def test_page_counts_every_member_beyond_the_addresses_it_lists(base, conn, keycloak):
+    keycloak.set_tree({"pilotes": {"members": [f"agent{n:03d}@example.org" for n in range(120)]}})
+    cohort = _read_cohort(base, conn)
+
+    html = _page(base, f"/admin/cohorts/{cohort}")
+
+    assert "Membres (120)" in html
+    assert html.count('name="selected" value="email:') == 100
+    assert "Seules les adresses les plus récentes sont affichées." in html
+
+
 def test_forms_of_a_keycloak_cohort_show_their_refusal(base, conn, keycloak):
     cohort = _read_cohort(base, conn)
     _post(base, f"/admin/cohorts/{cohort}/members/remove", {"mode": "addresses", "addresses": "bob@example.org"})

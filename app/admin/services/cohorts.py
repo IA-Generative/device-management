@@ -45,6 +45,7 @@ def list_targetable_cohorts(cur) -> list[dict]:
 def get_cohort(cur, cohort_id: int) -> dict | None:
     cur.execute("""
         SELECT id, name, description, type, config, created_at, updated_at,
+               (SELECT count(*) FROM cohort_members m WHERE m.cohort_id = cohorts.id) AS member_count,
                (SELECT s.missing_groups FROM cohort_keycloak_sync s WHERE s.cohort_id = cohorts.id) AS missing_groups
         FROM cohorts WHERE id = %s
     """, (cohort_id,))
