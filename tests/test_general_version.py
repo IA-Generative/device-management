@@ -145,6 +145,22 @@ def test_update_xml_nothing_to_announce_is_404(mod):
 
 # ── Manifestes navigateur ────────────────────────────────────────────────
 
+def test_chrome_catalog_manifest_names_the_extension_by_its_id(mod):
+    with patch.object(mod, "_general_version", return_value="2.1.0"):
+        res, _ = _client_get(mod, "/catalog/iassistant/updates.xml",
+                             {"FROM plugins p WHERE p.slug": [(3, "iassistant", "cjaokgcdmdeakhkplbifninjcdklhokf")]})
+    assert res.status_code == 200, res.text
+    assert "appid='cjaokgcdmdeakhkplbifninjcdklhokf'" in res.text
+
+
+def test_chrome_catalog_manifest_falls_back_to_the_slug_without_an_id(mod):
+    with patch.object(mod, "_general_version", return_value="2.1.0"):
+        res, _ = _client_get(mod, "/catalog/iassistant/updates.xml",
+                             {"FROM plugins p WHERE p.slug": [(3, "iassistant", None)]})
+    assert res.status_code == 200, res.text
+    assert "appid='iassistant'" in res.text
+
+
 def test_chrome_catalog_manifest_serves_the_general_version(mod):
     with patch.object(mod, "_general_version", return_value="2.1.0"):
         res, _ = _client_get(mod, "/catalog/iassistant/updates.xml",

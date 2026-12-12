@@ -265,36 +265,55 @@ def test_governed_values_are_replaced_by_the_instance_placeholders(monkeypatch):
     monkeypatch.delenv("KEYCLOAK_REALM", raising=False)
     template, report = package_config.adapt(_template())
     prod = template["prod"]
-    assert prod["keycloakClientId"] == "${{KEYCLOAK_CLIENT_ID}}" and prod["llm_api_tokens"] == "${{LLM_API_TOKEN}}"
+    assert prod["llm_api_tokens"] == "${{LLM_API_TOKEN}}"
     assert prod["keycloakRealm"] == "royaume-du-build", "le DM n'a rien à y mettre : la remplacer viderait le réglage"
     assert prod["prompt"] == "métier" and prod["keycloakIssuerUrl"] == "${{KEYCLOAK_ISSUER_URL}}"
     assert template["default"]["keycloakClientId"] == "ne-pas-toucher" and template["local"]["keycloakClientId"] == "local"
     states = {e["key"]: e for e in report}
-    assert states["keycloakClientId"]["state"] == package_config.REPLACED
-    assert states["keycloakClientId"]["package_value"] == "client-du-build"
+    assert states["llm_api_tokens"]["state"] == package_config.REPLACED
     assert states["llm_api_tokens"]["package_value"] == "(valeur masquée)", "un jeton ne s'affiche jamais"
     assert states["keycloakRealm"]["state"] == package_config.KEPT_UNKNOWN
     assert states["llm_base_urls"]["state"] == package_config.PLACEHOLDER
     assert states["keycloakIssuerUrl"]["state"] == package_config.COMPLETED
     digest = package_config.summary(report)
-    assert digest["replaced"] == ["prod.llm_api_tokens", "prod.keycloakClientId"] or \
-        set(digest["replaced"]) == {"prod.llm_api_tokens", "prod.keycloakClientId"}
+    assert digest["replaced"] == ["prod.llm_api_tokens"]
     assert digest["kept_unknown"] == ["prod.keycloakRealm"] and len(digest["messages"]) == 2
 
 
-def test_an_identical_hard_value_is_replaced_without_being_reported_as_a_change(monkeypatch):
-    monkeypatch.setenv("KEYCLOAK_CLIENT_ID", "client-du-build")
+def test_the_plugin_keycloak_client_is_never_replaced_by_the_instance_one(monkeypatch):
+    """device-management#52 : le client du DM (bootstrap-iassistant) n'accepte pas les
+    adresses de retour d'une extension ; l'imposer casse la connexion."""
+    monkeypatch.setenv("KEYCLOAK_CLIENT_ID", "client-de-l-instance")
     template, report = package_config.adapt(_template())
+    assert template["prod"]["keycloakClientId"] == "client-du-build"
+    entry = next(e for e in report if e["key"] == "keycloakClientId")
+    assert entry["state"] == package_config.OWNED and entry["package_value"] == "client-du-build"
+    digest = package_config.summary(report)
+    assert "prod.keycloakClientId" not in digest["replaced"] + digest["kept"] + digest["kept_unknown"]
+
+
+def test_an_absent_plugin_keycloak_client_still_gets_the_placeholder(monkeypatch):
+    monkeypatch.setenv("KEYCLOAK_CLIENT_ID", "client-de-l-instance")
+    template = _template()
+    del template["prod"]["keycloakClientId"]
+    template, report = package_config.adapt(template)
     assert template["prod"]["keycloakClientId"] == "${{KEYCLOAK_CLIENT_ID}}"
-    assert next(e for e in report if e["key"] == "keycloakClientId")["state"] == package_config.IDENTICAL
+    assert next(e for e in report if e["key"] == "keycloakClientId")["state"] == package_config.COMPLETED
+
+
+def test_an_identical_hard_value_is_replaced_without_being_reported_as_a_change(monkeypatch):
+    monkeypatch.setenv("LLM_API_TOKEN", "jeton-en-dur")
+    template, report = package_config.adapt(_template())
+    assert template["prod"]["llm_api_tokens"] == "${{LLM_API_TOKEN}}"
+    assert next(e for e in report if e["key"] == "llm_api_tokens")["state"] == package_config.IDENTICAL
 
 
 def test_declining_the_adaptation_keeps_the_package_values_and_says_so(monkeypatch):
-    monkeypatch.setenv("KEYCLOAK_CLIENT_ID", "client-de-l-instance")
+    monkeypatch.setenv("LLM_API_TOKEN", "jeton-de-l-instance")
     template, report = package_config.adapt(_template(), replace=False)
-    assert template["prod"]["keycloakClientId"] == "client-du-build"
+    assert template["prod"]["llm_api_tokens"] == "jeton-en-dur"
     assert template["prod"]["keycloakIssuerUrl"] == "${{KEYCLOAK_ISSUER_URL}}", "les clés absentes restent complétées"
-    assert "prod.keycloakClientId" in package_config.summary(report)["kept"]
+    assert "prod.llm_api_tokens" in package_config.summary(report)["kept"]
 
 
 # ─── Constats de relecture : archives ambiguës, chemins sans nom de plugin ───
