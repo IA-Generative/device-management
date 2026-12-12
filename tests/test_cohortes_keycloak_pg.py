@@ -565,6 +565,26 @@ def test_hand_addition_to_a_keycloak_cohort(base, conn, keycloak):
                                       "dora@example.org": "manual"}
 
 
+def test_hand_addition_waits_for_the_read_that_holds_the_cohort(base, conn, keycloak, _db_url):
+    import psycopg2
+
+    from app.admin.services import cohorts as cohorts_svc
+    cohort = _read_cohort(base, conn)
+    with conn.cursor() as reading:
+        # Ce que fait cohort_sync.apply le temps de ranger une lecture.
+        reading.execute("SELECT 1 FROM cohorts WHERE id = %s FOR UPDATE", (cohort,))
+    admin = psycopg2.connect(_db_url)
+    try:
+        with admin.cursor() as cur:
+            cur.execute("SET lock_timeout = '200ms'")
+            with pytest.raises(psycopg2.OperationalError, match="lock timeout"):
+                # alice vient de Keycloak : l'ajout en ferait une adresse « ajoutée à la main ».
+                cohorts_svc.add_members(cur, cohort, [("email", "alice@example.org")])
+    finally:
+        admin.close()
+        conn.rollback()
+
+
 def test_adding_an_excluded_address_lifts_its_exclusion(base, conn, keycloak):
     from app.services import cohort_sync
     cohort = _read_cohort(base, conn)

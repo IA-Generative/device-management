@@ -226,6 +226,9 @@ def add_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
     « ajoutée à la main » et reste quoi que dise Keycloak, une adresse exclue
     cesse de l'être.
     """
+    # Verrou partagé avec la lecture de Keycloak (cohort_sync.apply) : elle ne
+    # retire pas une adresse pendant qu'on la reprend à la main.
+    cur.execute("SELECT 1 FROM cohorts WHERE id = %s FOR UPDATE", (cohort_id,))
     count = 0
     for id_type, id_value in members:
         cur.execute("""

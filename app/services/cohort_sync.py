@@ -98,7 +98,7 @@ def apply(cur, cohort_id: int, reading: Reading, *, expected_config) -> tuple[in
     newcomers = sorted(wanted - {cohort_rules.normalize_address(value) for value, _ in rows})
     if leavers:
         cur.execute("DELETE FROM cohort_members WHERE cohort_id = %s AND identifier_type = 'email' "
-                    "AND identifier_value = ANY(%s)", (cohort_id, leavers))
+                    "AND source = 'keycloak' AND identifier_value = ANY(%s)", (cohort_id, leavers))
     if newcomers:
         # ON CONFLICT : un ajout à la main de la même adresse peut s'être glissé depuis la lecture des lignes.
         cur.execute("INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value, source) "
