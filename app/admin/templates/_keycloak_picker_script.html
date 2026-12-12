@@ -10,8 +10,10 @@ function filterGroups(input) {
   var wanted = input.value.trim().toLowerCase();
   input.parentNode.querySelectorAll('[data-group]').forEach(function (label) {
     // Un groupe coché reste visible : ce que le formulaire enverra ne se cache pas.
-    label.hidden = wanted !== '' && label.textContent.toLowerCase().indexOf(wanted) === -1
+    var out = wanted !== '' && label.textContent.toLowerCase().indexOf(wanted) === -1
       && !label.querySelector('input').checked;
+    // Par le style : l'attribut hidden ne l'emporte pas sur le display: block de la ligne.
+    label.style.display = out ? 'none' : 'block';
   });
 }
 document.addEventListener('input', function (e) {
