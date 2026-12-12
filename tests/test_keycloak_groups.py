@@ -110,6 +110,16 @@ def test_failures_mean_unavailable(monkeypatch, fragment, how):
         keycloak_groups.member_addresses(group_id("/pilotes"), include_subgroups=False)
 
 
+def test_a_404_that_does_not_come_from_the_realm_is_unavailable_not_a_vanished_group(monkeypatch):
+    fake = FakeKeycloak(_TREE).install(monkeypatch)
+    fake.fail("/admin/", (404, "default backend - 404"))
+
+    with pytest.raises(keycloak_groups.Unavailable):
+        keycloak_groups.find_group(group_id=group_id("/pilotes"), path="/pilotes")
+    with pytest.raises(keycloak_groups.Unavailable):
+        keycloak_groups.find_group(group_id=None, path="/pilotes")
+
+
 def test_a_realm_keycloak_does_not_know_is_unavailable_not_an_empty_list(monkeypatch):
     FakeKeycloak(_TREE).install(monkeypatch)
     set_setting(monkeypatch, "keycloak_groups_realm_url", "http://keycloak.test/realms/autre")

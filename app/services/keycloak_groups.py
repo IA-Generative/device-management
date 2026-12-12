@@ -160,6 +160,17 @@ class _Session:
             raise _unavailable(f"Réponse inattendue de Keycloak ({resp.status_code}).")
         return _json(resp, expected)
 
+    def check_realm_answers(self) -> None:
+        """Après un 404 sur un groupe : lève Unavailable si le realm lui-même ne répond plus.
+
+        Une route coupée ou un proxy rendent aussi 404 ; pris pour une
+        disparition, il viderait la cohorte au lieu de garder sa liste.
+        """
+        try:
+            self.get("/groups", list, first=0, max=1)
+        except GroupNotFound as exc:
+            raise _unavailable("Réponse inattendue de Keycloak (404).") from exc
+
     def pages(self, path: str, **params):
         first = 0
         while True:
@@ -220,10 +231,14 @@ def list_groups() -> tuple[list[Group], bool]:
 def find_group(*, group_id: str | None, path: str) -> Group:
     """Le groupe tel que Keycloak le connaît : par son identifiant s'il est donné, sinon par son chemin."""
     with _Session() as session:
-        if group_id:
-            node = session.get(f"/groups/{quote(str(group_id), safe='')}", dict)
-        else:
-            node = session.get(f"/group-by-path/{quote(str(path).strip('/'), safe='/')}", dict)
+        try:
+            if group_id:
+                node = session.get(f"/groups/{quote(str(group_id), safe='')}", dict)
+            else:
+                node = session.get(f"/group-by-path/{quote(str(path).strip('/'), safe='/')}", dict)
+        except GroupNotFound:
+            session.check_realm_answers()
+            raise
     return _as_group(_checked(node))
 
 

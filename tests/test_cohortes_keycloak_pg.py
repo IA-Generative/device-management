@@ -352,6 +352,19 @@ def test_missing_group_brings_nobody_and_is_recorded_while_others_count(base, co
     assert _state(base, cohort)[3] == []
 
 
+def test_admin_api_that_answers_404_everywhere_keeps_the_list(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _read_cohort(base, conn)
+    keycloak.fail("/admin/", (404, "default backend - 404"))
+
+    result = cohort_sync.sync_cohort(conn, cohort)
+
+    assert result["status"] == "failed"
+    assert _members(base, cohort) == {"alice@example.org": "keycloak", "bob@example.org": "keycloak"}
+    _, error, _, missing = _state(base, cohort)
+    assert error and missing == []
+
+
 @pytest.mark.parametrize("body", ["<html>maintenance</html>", '{"membres": []}'])
 def test_unexpected_answer_keeps_the_list(base, conn, keycloak, body):
     from app.services import cohort_sync
