@@ -138,6 +138,41 @@ def test_without_settings_nothing_is_called(monkeypatch):
     assert fake.requests == []
 
 
+_REALM_ENV = ("DM_KEYCLOAK_GROUPS_REALM_URL", "ADMIN_OIDC_ISSUER_URL", "KEYCLOAK_ISSUER_URL", "KEYCLOAK_REALM")
+
+
+def _settings_with(monkeypatch, env: dict):
+    from app.settings import Settings
+    for name in _REALM_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    return Settings()
+
+
+@pytest.mark.parametrize("env, realm_url", [
+    ({"ADMIN_OIDC_ISSUER_URL": "https://sso.example.invalid/realms/a"},
+     "https://sso.example.invalid/realms/a"),
+    ({"KEYCLOAK_ISSUER_URL": "https://sso.example.invalid", "KEYCLOAK_REALM": "a"},
+     "https://sso.example.invalid/realms/a"),
+    ({"KEYCLOAK_ISSUER_URL": "https://sso.example.invalid/", "KEYCLOAK_REALM": "a"},
+     "https://sso.example.invalid/realms/a"),
+    ({"ADMIN_OIDC_ISSUER_URL": "https://sso.example.invalid/realms/a",
+      "KEYCLOAK_ISSUER_URL": "https://autre.example.invalid", "KEYCLOAK_REALM": "b"},
+     "https://sso.example.invalid/realms/a"),
+], ids=["adresse-admin", "issuer-et-realm", "issuer-avec-barre", "adresse-admin-prioritaire"])
+def test_realm_url_is_derived_from_the_admin_issuer_then_from_the_keycloak_issuer(monkeypatch, env, realm_url):
+    assert _settings_with(monkeypatch, env).keycloak_groups_realm_url == realm_url
+
+
+def test_explicit_realm_url_wins_over_the_derived_one(monkeypatch):
+    settings = _settings_with(monkeypatch, {
+        "DM_KEYCLOAK_GROUPS_REALM_URL": "https://sso.example.invalid/realms/explicite",
+        "ADMIN_OIDC_ISSUER_URL": "https://sso.example.invalid/realms/a"})
+
+    assert settings.keycloak_groups_realm_url == "https://sso.example.invalid/realms/explicite"
+
+
 def test_token_is_reused_then_renewed_after_a_401(monkeypatch):
     fake = FakeKeycloak(_TREE).install(monkeypatch)
 
@@ -148,6 +183,21 @@ def test_token_is_reused_then_renewed_after_a_401(monkeypatch):
     fake.revoke_tokens()
     with pytest.raises(keycloak_groups.Unavailable, match="401"):
         keycloak_groups.list_groups()
+    assert len(keycloak_groups.list_groups()[0]) == 5
+    assert fake.token_requests == 2
+
+
+def test_token_is_renewed_once_its_lifetime_minus_the_margin_has_passed(monkeypatch):
+    fake = FakeKeycloak(_TREE).install(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(keycloak_groups.time, "monotonic", lambda: clock[0])
+
+    keycloak_groups.list_groups()
+    clock[0] = 1269.0
+    keycloak_groups.list_groups()
+    assert fake.token_requests == 1
+
+    clock[0] = 1271.0
     assert len(keycloak_groups.list_groups()[0]) == 5
     assert fake.token_requests == 2
 

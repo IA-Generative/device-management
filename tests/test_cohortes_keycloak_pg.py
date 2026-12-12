@@ -11,7 +11,6 @@ Marqué `integration`. Même montage que tests/test_cohortes_pg.py.
 from __future__ import annotations
 
 import logging
-import os
 import re
 
 import httpx
@@ -21,13 +20,14 @@ from tests.keycloak_utils import CLIENT_SECRET, FakeKeycloak, group_id, set_sett
 from tests.test_cohortes_admin_pg import _audit, _detail, _edit, _htmx, _insert, _missing_id, _post, _row
 from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     _ALICE,
-    _REPO_ROOT,
     _add_members,
+    _campaign_form,
     _cohort,
     _cohort_id,
     _create_cohort,
     _load_migration,
     base,
+    targets,
 )
 from tests.test_deploy_guidance_pg import (  # noqa: F401 — fixtures pytest
     _SLUG,
@@ -127,13 +127,44 @@ def _reinstate(site, cohort_id: int, *addresses: str, htmx: bool = False):
     return send(site, f"/admin/cohorts/{cohort_id}/exclusions/reinstate", {"selected": list(addresses)})
 
 
-def test_schema_sql_carries_the_statements_of_migration_018():
-    migration = _load_migration("018_cohortes_keycloak.py", None)
-    with open(os.path.join(_REPO_ROOT, "db", "schema.sql"), encoding="utf-8") as f:
-        schema = " ".join(f.read().split())
-    assert len(migration._STATEMENTS) == 3
-    for statement in migration._STATEMENTS:
-        assert " ".join(statement.split()) + ";" in schema
+def _shape(cur) -> dict:
+    """Colonnes et contraintes des objets de la migration 018, tels que la base les porte."""
+    cur.execute("""
+        SELECT table_name, column_name, data_type, character_maximum_length, is_nullable, column_default
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND (table_name IN ('cohort_exclusions', 'cohort_keycloak_sync')
+               OR (table_name = 'cohort_members' AND column_name = 'source'))
+        ORDER BY table_name, column_name
+    """)
+    columns = cur.fetchall()
+    cur.execute("""
+        SELECT conrelid::regclass::text, conname, contype, pg_get_constraintdef(oid)
+        FROM pg_constraint
+        WHERE conrelid IN ('cohort_exclusions'::regclass, 'cohort_keycloak_sync'::regclass)
+           OR (conrelid = 'cohort_members'::regclass AND conkey @> ARRAY[
+                 (SELECT attnum FROM pg_attribute WHERE attrelid = 'cohort_members'::regclass AND attname = 'source')])
+        ORDER BY 1, 2
+    """)
+    return {"columns": columns, "constraints": cur.fetchall()}
+
+
+def test_a_base_built_by_migration_018_has_the_tables_of_one_built_from_schema_sql(conn):
+    try:
+        with conn.cursor() as cur:
+            from_schema = _shape(cur)
+            cur.execute("DROP TABLE cohort_exclusions")
+            cur.execute("DROP TABLE cohort_keycloak_sync")
+            cur.execute("ALTER TABLE cohort_members DROP COLUMN source")
+            migration = _load_migration("018_cohortes_keycloak.py", cur)
+            for statement in migration._STATEMENTS:
+                cur.execute(statement)
+            from_migration = _shape(cur)
+    finally:
+        conn.rollback()
+
+    assert from_schema["columns"] and from_schema["constraints"]
+    assert from_migration == from_schema
 
 
 def test_member_rows_are_manual_by_default(base):
@@ -322,6 +353,29 @@ def test_unavailable_keeps_the_list_and_records_the_error(base, conn, keycloak, 
     synced_at, error, error_at, _ = _state(base, cohort)
     assert synced_at > read_at and error is None and error_at is None
     assert sorted(_members(base, cohort)) == ["nouveau@example.org", "nouvelle@example.org"]
+
+
+@pytest.mark.parametrize("path, include_subgroups, vanished", [
+    ("/pilotes", False, "/groups/g-pilotes/members"),
+    ("/dsi", True, "/groups/g-dsi-equipe-a/members"),
+], ids=["groupe-disparu", "sous-groupe-disparu"])
+def test_group_vanished_during_the_read_keeps_the_list_and_records_the_error(base, conn, keycloak, path,
+                                                                            include_subgroups, vanished):
+    from app.services import cohort_sync
+    cohort = _insert(base, "it-cohortes-groupe", "keycloak_group",
+                     _followed(path, include_subgroups=include_subgroups))
+    assert cohort_sync.sync_cohort(conn, cohort)["status"] == "done"
+    before = _members(base, cohort)
+    read_at = _state(base, cohort)[0]
+
+    keycloak.fail(vanished, 404)
+    result = cohort_sync.sync_cohort(conn, cohort)
+
+    message = "Un groupe Keycloak a changé pendant la lecture."
+    assert result == {"status": "failed", "entered": 0, "left": 0, "missing": [], "error": message}
+    assert _members(base, cohort) == before
+    synced_at, error, error_at, missing = _state(base, cohort)
+    assert synced_at == read_at and error == message and error_at is not None and missing == []
 
 
 def test_failure_before_any_read_is_recorded_too(base, conn, keycloak):
@@ -786,10 +840,15 @@ def test_creation_survives_keycloak_being_down(base, keycloak):
     assert synced_at is None and error == "Réponse inattendue de Keycloak (503)." and error_at is not None
 
 
-def test_campaign_form_no_longer_sends_to_sql_for_a_keycloak_cohort(base):
-    html = _page(base, "/admin/campaigns/new")
+def test_campaign_form_offers_a_keycloak_cohort_and_a_campaign_targets_it(targets):
+    cohort = _insert(targets, "it-cohortes-groupe", "keycloak_group", _followed("/pilotes"))
+    targets.targets["keycloak"] = cohort
 
-    assert "SQL" not in html and "groupes Keycloak" in html
+    select = _page(targets, "/admin/campaigns/new").split('name="target_cohort_id"')[1].split("</select>")[0]
+    assert f'<option value="{cohort}">it-cohortes-groupe (keycloak_group, ' in select
+
+    assert _campaign_form(targets, "keycloak").status_code == 303
+    assert targets.sql("SELECT target_cohort_id FROM campaigns WHERE target_cohort_id = %s", (cohort,)) == [(cohort,)]
 
 
 def _picker(site, cohort_id: int) -> dict:
