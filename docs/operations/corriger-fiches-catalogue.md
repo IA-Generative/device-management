@@ -1,0 +1,76 @@
+# Corriger une fiche du catalogue et ouvrir la campagne de la version générale
+
+Trois défauts de données empêchent un plug-in de se mettre à jour, sans que le code soit en cause.
+Ils ont été relevés sur le DM d'intégration le 13/12/2026 ; le même contrôle est à faire sur chaque DM,
+production comprise, avant d'annoncer qu'un plug-in « se met à jour tout seul ».
+
+| Symptôme | Cause | Correction |
+|---|---|---|
+| `GET /catalog/<slug>/update.xml` répond 404 « Identifiant d'extension non renseigné » ; LibreOffice ne trouve jamais de mise à jour par son gestionnaire d'extensions | `extension_id` vide sur la fiche | `--extension-id <slug>=<identifiant>` |
+| La fiche d'un paquet Thunderbird 31 est rangée `libreoffice` : hôte affiché « LibreOffice », extension `.oxt` proposée au téléchargement, réponse parasite au flux LibreOffice | `device_type` faux, qu'aucune route ne modifie | `--type <slug>=pablo` |
+| `/config/<slug>/config.json` rend `update: null` à un poste en retard, alors que la fiche a une version générale | aucune campagne active : la version générale n'alimente que les flux natifs | `--campagne-generale <slug>` |
+
+## Contrôler, sans rien écrire
+
+Ces lectures suffisent à savoir si un DM est touché. `DM` est l'adresse publique du DM.
+
+```bash
+curl -s "$DM/catalog/api/plugins" | python3 -m json.tool | grep -E '"slug"|"device_type"|"latest_version"|"general_version"'
+curl -s -o /dev/null -w '%{http_code}\n' "$DM/catalog/mirai-libreoffice/update.xml"
+curl -s "$DM/config/pablo/config.json?profile=int" -H 'X-Plugin-Version: 0.24.0-rc.200' -H 'X-Platform-Type: thunderbird' -H 'X-Platform-Version: 31.8.0' | python3 -c "import json,sys; print(json.load(sys.stdin).get('update'))"
+```
+
+Ne pas envoyer `X-Client-UUID` dans ces lectures : le DM inscrirait un poste fantôme.
+
+## Corriger
+
+`scripts/k8s/corriger-fiches-catalogue.sh` fait les trois corrections. Sans `--appliquer`, il n'écrit rien :
+il relève l'état et dit ce qu'il ferait. Avec `--appliquer`, il range l'état d'avant dans un fichier, écrit
+dans une seule transaction, relit, et rappelle le retour arrière.
+
+```bash
+export KUBE_CONTEXT=<contexte kubectl du DM visé>
+export DM_URL=https://<adresse du DM visé>
+
+scripts/k8s/corriger-fiches-catalogue.sh \
+  --extension-id mirai-libreoffice=fr.gouv.interieur.mirai \
+  --type pablo=pablo \
+  --campagne-generale pablo
+
+scripts/k8s/corriger-fiches-catalogue.sh --appliquer \
+  --extension-id mirai-libreoffice=fr.gouv.interieur.mirai \
+  --type pablo=pablo \
+  --campagne-generale pablo
+```
+
+Garde-fous : `KUBE_CONTEXT` et `DM_URL` n'ont pas de valeur par défaut ; chaque écriture ne touche que la
+fiche nommée, vérifie la valeur d'avant et doit modifier exactement une fiche, sinon rien n'est écrit ;
+un type inconnu du DM est refusé ; rejouer le script ne change rien de plus. Le changement de type
+emmène les paquets de la fiche dans la même transaction, pour que fiche et paquets restent d'accord.
+
+Le script s'exécute avec les droits de l'API du DM (`kubectl exec` dans son pod) et lit le jeton de
+service dans ce pod, sans l'afficher.
+
+## Vérifier après
+
+Rejouer les trois lectures du début. Attendu : `update.xml` en 200 avec le bon `identifier` ; la fiche
+`pablo` en `device_type: pablo` ; une directive `update` pour un poste en rc.200 sous Thunderbird 31.8.0.
+
+## Ce que ces corrections ne font pas
+
+Elles rendent le chemin sain, elles ne créent pas de mise à jour. Un poste ne reçoit quelque chose que si
+le catalogue porte une version **plus récente que la sienne**, servie par une campagne qui le touche :
+
+- LibreOffice : le flux sans paramètre annonce la version générale. Un poste plus récent qu'elle ne se
+  voit rien proposer. Il faut publier un `.oxt` plus récent et ouvrir une campagne (parc ou cohorte).
+- Thunderbird : un poste en avance sur la cible n'est jamais rétrogradé, sauf campagne avec retour arrière.
+- Les bornes d'hôte de l'artefact filtrent : une campagne bornée [60,61[ ne sert pas un Thunderbird 78.
+
+## Rejouer en production
+
+1. Faire les trois lectures sur le DM de production, avec ses propres slugs (ils diffèrent de l'intégration :
+   relever la liste par `/catalog/api/plugins`) et `?profile=prod`.
+2. Passer le script sans `--appliquer`, relire ce qu'il annonce avec le responsable du DM.
+3. Passer avec `--appliquer` pendant une fenêtre convenue ; garder le fichier d'état d'avant.
+4. Rejouer les lectures, puis le test de mise à jour de bout en bout du plug-in concerné
+   (pour l'extension navigateur : `scripts/verif-installation/verifier-maj.sh` du dépôt IAssistant-Direct).
