@@ -209,10 +209,28 @@ def test_an_anchor_shipped_inside_the_package_never_wins(signing):
 
 
 def test_an_archive_with_an_embedded_signature_is_left_untouched_but_still_signed(signing):
-    data = xpi("1.0.0", urls=HERE, extra={"META-INF/mozilla.rsa": "signature"})
+    data = xpi("1.0.0", urls=HERE, config={"prod": {}}, extra={"META-INF/mozilla.rsa": "signature"})
     served, info = package_import.import_package(data, slug="p", version="1.0.0")
     assert ps.TRUST_FILE not in _names(served) and info["trust_anchor"] is False
     assert info["signature"] is not None
+    # Issue #265 : octet pour octet, dm-config.json compris, et la signature du DM
+    # porte sur ces octets-là.
+    assert served == data and "dm-config.json" in _names(served)
+    assert info["changed_files"] == []
+    import hashlib
+    statement = statement_of(info["signature"])
+    assert statement["sha256"] == hashlib.sha256(data).hexdigest() == statement["upstream"]["sha256"]
+    assert statement["changed_files"] == []
+
+
+def test_a_signed_crx_is_served_byte_for_byte(signing):
+    import hashlib
+    header = b"Cr24" + (3).to_bytes(4, "little") + (8).to_bytes(4, "little") + b"signatur"
+    data = header + xpi("1.0.0", urls=HERE)
+    served, info = package_import.import_package(data, slug="p", version="1.0.0", keep_bootstrap=True)
+    assert served == data and served[:4] == b"Cr24"
+    assert info["changed_files"] == [] and info["trust_anchor"] is False
+    assert statement_of(info["signature"])["sha256"] == hashlib.sha256(data).hexdigest()
 
 
 def test_a_component_without_the_key_refuses_when_signing_is_required(monkeypatch):
