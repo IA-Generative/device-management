@@ -204,6 +204,25 @@ def test_config_and_admin_counts_admit_the_listed_address_of_a_keycloak_cohort(f
     assert not any("Keycloak" in note for note in reach["notes"])
 
 
+def test_config_and_admin_counts_never_call_keycloak(base, conn, keycloak):
+    from app.admin.services import campaigns
+    cohort = _read_cohort(base, conn)
+    # La lecture a atteint le double : sans cet appel, les comptes ci-dessous ne prouveraient rien.
+    assert keycloak.requests
+    assert base.upload("1.0.0", target_mode="existing", cohort_id=str(cohort)).status_code == 303
+    calls, tokens = len(keycloak.requests), keycloak.token_requests
+
+    member = base.config_update("0.9.0", email="Alice@Example.org")
+    outsider = base.config_update("0.9.0", email="chef@example.org")
+    [(campaign_id,)] = base.sql("SELECT id FROM campaigns WHERE plugin_id = %s", (base.plugin_id,))
+    with conn.cursor() as cur:
+        reach = campaigns.campaign_reach(cur, campaign_id)
+
+    assert member["target_version"] == "1.0.0" and outsider is None
+    assert reach["eligible"] == 1
+    assert (len(keycloak.requests), keycloak.token_requests) == (calls, tokens)
+
+
 def test_keycloak_cohort_never_read_admits_nobody_and_says_so(fixt, mod):
     from app.admin.services import campaigns
     _, artifact_id = fixt.version("1.0.0")
@@ -645,21 +664,29 @@ def test_hand_addition_to_a_keycloak_cohort(base, conn, keycloak):
                                       "dora@example.org": "manual"}
 
 
-def test_hand_addition_waits_for_the_read_that_holds_the_cohort(base, conn, keycloak, _db_url):
+@pytest.mark.parametrize("function, argument", [
+    # alice vient de Keycloak : l'ajouter à la main en ferait une adresse « ajoutée à la main ».
+    ("add_members", [("email", "alice@example.org")]),
+    ("remove_addresses", "alice@example.org"),
+    # Pas de membre à exclure : aucune exclusion n'est écrite, seul le verrou peut bloquer.
+    ("remove_addresses", "dora@example.org"),
+], ids=["ajout-a-la-main", "exclusion", "retrait-sans-membre"])
+def test_hand_change_waits_for_the_read_that_holds_the_cohort(base, conn, keycloak, _db_url, function, argument):
     import psycopg2
 
     from app.admin.services import cohorts as cohorts_svc
+    from app.services import cohort_sync
     cohort = _read_cohort(base, conn)
-    with conn.cursor() as reading:
-        # Ce que fait cohort_sync.apply le temps de ranger une lecture.
-        reading.execute("SELECT 1 FROM cohorts WHERE id = %s FOR UPDATE", (cohort,))
     admin = psycopg2.connect(_db_url)
     try:
+        with conn.cursor() as reading:
+            applied = cohort_sync.apply(reading, cohort, cohort_sync.read_groups(_followed("/pilotes")),
+                                        expected_config=_followed("/pilotes"))
+        assert applied == (0, 0)
         with admin.cursor() as cur:
             cur.execute("SET lock_timeout = '200ms'")
             with pytest.raises(psycopg2.OperationalError, match="lock timeout"):
-                # alice vient de Keycloak : l'ajout en ferait une adresse « ajoutée à la main ».
-                cohorts_svc.add_members(cur, cohort, [("email", "alice@example.org")])
+                getattr(cohorts_svc, function)(cur, cohort, argument)
     finally:
         admin.close()
         conn.rollback()
