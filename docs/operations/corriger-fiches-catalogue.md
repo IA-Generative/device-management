@@ -90,6 +90,20 @@ le catalogue porte une version **plus récente que la sienne**, servie par une c
   tous sont à jour ou en avance.
 - Les bornes d'hôte de l'artefact filtrent : une campagne bornée [60,61[ ne sert pas un Thunderbird 78.
 
+### Un paquet sans bornes d'hôte est servi à tout hôte
+
+Les bornes d'hôte ne sont pas lues dans le paquet (`install.rdf`, manifeste) : elles se saisissent à
+l'envoi, dans le formulaire de l'admin ou par `/admin/catalog/{id}/versions/upload`, champs
+`min_host_version` et `max_host_version`. Aucune route ne les modifie ensuite, et ce script non plus.
+
+Un paquet réservé à une version d'hôte doit donc être envoyé avec ses bornes. Sinon `/config` le sert à
+tout hôte qui se présente sous ce slug. Contrôle en lecture : rejouer `/config` avec un
+`X-Platform-Version` hors plage ; la réponse attendue est `update: null`.
+
+Au 13/12/2026, l'artefact rc.252 de `pablo` n'a pas de bornes sur l'intégration : il est servi aussi sous
+`X-Platform-Version: 60.9.1`. Le risque est faible, le slug `pablo` n'étant porté que par le paquet
+Thunderbird 31. À corriger au prochain envoi : `min_host_version=31`, `max_host_version=32`.
+
 ## Rejouer en production
 
 La production n'offre pas `kubectl exec`, et les noms de la release y diffèrent : le script ne s'y lance
