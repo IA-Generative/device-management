@@ -948,6 +948,21 @@ def test_edit_that_leaves_the_picker_untouched_saves_whatever_the_order_of_its_b
     assert len(keycloak.requests) == calls
 
 
+def test_edit_keeps_an_old_style_group_that_keycloak_does_not_list(base, keycloak):
+    config = {"group_name": "direction-si"}
+    cohort = _insert(base, "it-cohortes-groupe", "keycloak_group", config)
+    boxes, _ = _picker(base, cohort)
+    ticked = [value for value, checked in boxes.items() if checked]
+    calls = len(keycloak.requests)
+
+    res = _edit(base, cohort, name="it-cohortes-groupe", description="la DSI", groups_loaded="1", groups=ticked)
+
+    assert ticked == ["|/direction-si"]
+    assert res.status_code == 303, res.text
+    assert base.sql("SELECT description, config FROM cohorts WHERE id = %s", (cohort,)) == [("la DSI", config)]
+    assert len(keycloak.requests) == calls
+
+
 @pytest.mark.parametrize("fields, down, refusal", [
     ({}, False, "cochez au moins un groupe"),
     ({"groups": ["g-disparu|/disparu", "g-dsi|/dsi"]}, False, "Groupe introuvable dans Keycloak : /disparu."),

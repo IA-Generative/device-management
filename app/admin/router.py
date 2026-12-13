@@ -955,10 +955,12 @@ async def cohorts_keycloak_groups(request: Request, cohort_id: int | None = None
         context["message"] = f"Les groupes n'ont pas pu être lus : {e} Réessayez plus tard."
         return templates.TemplateResponse(request, "_keycloak_groups.html", context)
     listed_ids = {group.id for group in context["groups"]}
+    listed_paths = {group.path for group in context["groups"]}
     # Une ancienne config nomme son groupe par son seul chemin.
     context["selected_ids"] = {group["id"] for group in followed if group["id"]}
     context["selected_paths"] = {group["path"] for group in followed if not group["id"]}
-    context["unlisted"] = [group for group in followed if group["id"] and group["id"] not in listed_ids]
+    context["unlisted"] = [group for group in followed
+                           if (group["id"] not in listed_ids if group["id"] else group["path"] not in listed_paths)]
     return templates.TemplateResponse(request, "_keycloak_groups.html", context)
 
 
@@ -1100,7 +1102,9 @@ async def cohort_update(request: Request, cohort_id: int, name: str = Form(""),
             conn.rollback()
             # Sans le sélecteur dans le formulaire (groups_loaded), les groupes restent ceux de la cohorte.
             if cohort is not None and cohort["type"] == "keycloak_group":
-                ticked = cohorts_svc.groups_config(groups, bool(include_subgroups))
+                ticked = cohorts_svc.groups_config(
+                    groups, bool(include_subgroups),
+                    followed_by_path={g["path"] for g in cohort["groups"] if not g["id"]})
                 ticked_groups, ticked_subgroups = cohort_rules.keycloak_config(ticked)
                 # Sans l'ordre : le sélecteur range en tête les groupes que Keycloak ne liste plus.
                 same_groups = ({(g["id"], g["path"]) for g in ticked_groups}

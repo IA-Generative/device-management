@@ -115,18 +115,21 @@ def pattern_config(pattern) -> dict:
     return {"pattern": str(pattern).strip()}
 
 
-def groups_config(selected: list[str], include_subgroups: bool) -> dict:
+def groups_config(selected: list[str], include_subgroups: bool, *, followed_by_path=()) -> dict:
     """La config d'une cohorte Keycloak, depuis les cases cochées du sélecteur (« identifiant|chemin »).
 
     CohortError si aucune case ne désigne un groupe. Le chemin n'est qu'un
     libellé : la lecture de Keycloak retrouve le groupe par son identifiant.
+    Une case sans identifiant n'est gardée que pour un chemin de
+    `followed_by_path` : un groupe que l'ancienne config de la cohorte nomme
+    par son seul chemin, et qui reste cherché ainsi.
     """
     groups: dict[str, dict] = {}
     for value in selected or []:
         group_id, _, path = str(value).partition("|")
         group_id, path = group_id.strip(), path.strip()
-        if group_id and path.startswith("/"):
-            groups.setdefault(group_id, {"id": group_id, "path": path})
+        if path.startswith("/") and (group_id or path in followed_by_path):
+            groups.setdefault(group_id or path, {"id": group_id or None, "path": path})
     if not groups:
         raise CohortError("Groupes Keycloak : cochez au moins un groupe.")
     return {"groups": list(groups.values()), "include_subgroups": bool(include_subgroups)}
