@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 
 import httpx
 import pytest
@@ -608,6 +609,22 @@ def test_reinstating_lifts_the_exclusion_and_reads_the_member_back(base, conn, k
     assert _audit(base, "cohort.reinstate_members", cohort) == [{"reinstated": 1}]
 
 
+def test_reinstating_one_address_leaves_the_other_exclusions_in_place(base, conn, keycloak):
+    from app.services import cohort_sync
+    cohort = _read_cohort(base, conn)
+    _post(base, f"/admin/cohorts/{cohort}/members/remove-selected",
+          {"selected": ["email:alice@example.org", "email:bob@example.org"]})
+    assert _excluded(base, cohort) == {"alice@example.org": "keycloak", "bob@example.org": "keycloak"}
+
+    res = _reinstate(base, cohort, "alice@example.org")
+
+    assert res.status_code == 303
+    assert _excluded(base, cohort) == {"bob@example.org": "keycloak"}
+    assert _audit(base, "cohort.reinstate_members", cohort) == [{"reinstated": 1}]
+    cohort_sync.sync_cohort(conn, cohort)
+    assert _members(base, cohort) == {"alice@example.org": "keycloak"}
+
+
 def test_reinstating_while_keycloak_is_down_waits_for_the_next_read(base, conn, keycloak):
     from app.services import cohort_sync
     cohort = _read_cohort(base, conn)
@@ -758,9 +775,23 @@ def test_members_page_tells_the_origin_and_lists_the_excluded(base, conn, keyclo
     assert "<th>Origine</th>" not in _page(base, f"/admin/cohorts/{manual}")
 
 
-def test_page_counts_every_member_beyond_the_addresses_it_lists(base, conn, keycloak):
-    keycloak.set_tree({"pilotes": {"members": [f"agent{n:03d}@example.org" for n in range(120)]}})
-    cohort = _read_cohort(base, conn)
+_AGENTS = [f"agent{n:03d}@example.org" for n in range(120)]
+
+
+def _keycloak_cohort_of_120(site, conn, keycloak) -> int:
+    keycloak.set_tree({"pilotes": {"members": _AGENTS}})
+    return _read_cohort(site, conn)
+
+
+def _manual_cohort_of_120(site, conn, keycloak) -> int:
+    _create_cohort(site, "it-cohortes-manuelle", type="manual", members="\n".join(_AGENTS))
+    return _cohort_id(site, "it-cohortes-manuelle")
+
+
+@pytest.mark.parametrize("crowded", [_keycloak_cohort_of_120, _manual_cohort_of_120],
+                         ids=["keycloak", "manual"])
+def test_page_counts_every_member_beyond_the_addresses_it_lists(base, conn, keycloak, crowded):
+    cohort = crowded(base, conn, keycloak)
 
     html = _page(base, f"/admin/cohorts/{cohort}")
 
@@ -1191,3 +1222,21 @@ def test_cycle_does_nothing_while_another_holds_the_lock(base, conn, keycloak):
         conn.commit()
 
     assert cohort_sync.run_cycle()["cohorts"][cohort] == "done"
+
+
+def test_startup_hook_starts_the_background_read_and_shutdown_stops_it(mod, keycloak, monkeypatch):
+    from app.services import cohort_sync
+    cycles = threading.Semaphore(0)
+    monkeypatch.setattr(cohort_sync, "run_cycle", cycles.release)
+    monkeypatch.setattr(cohort_sync, "_FIRST_DELAY_SECONDS", 0)
+    monkeypatch.setattr(mod, "_RUNTIME_MODE", "admin")
+    assert mod._startup_cohort_sync in mod.app.router.on_startup
+
+    try:
+        mod._startup_cohort_sync()
+        assert cycles.acquire(timeout=5), "la lecture tourne dès le démarrage de l'application"
+        [thread] = [t for t in threading.enumerate() if t.name == "dm-cohort-sync"]
+        assert thread.is_alive()
+    finally:
+        mod._shutdown_cohort_sync()
+    assert not thread.is_alive()
