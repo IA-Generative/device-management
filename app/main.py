@@ -5571,9 +5571,18 @@ def catalog_libreoffice_update_xml(slug: str, version: str | None = None):
     ``?version=X`` : le plugin réécrit l'adresse du feed dans son
     description.xml avec sa cible (directive de /config) ou sa version
     installée ; le feed confirme alors exactement X si elle est servable
-    (`published`, `experimental` ou `deprecated`), sinon 404. Chaque poste ne
-    voit ainsi que sa propre cible, ni le clic « Vérifier les mises à jour »
-    ni la vérification hebdomadaire de LibreOffice ne diffusent autre chose.
+    (`published`, `experimental` ou `deprecated`). Chaque poste ne voit ainsi
+    que sa propre cible, ni le clic « Vérifier les mises à jour » ni la
+    vérification hebdomadaire de LibreOffice ne diffusent autre chose.
+
+    X lisible mais pas servable ici (poste en avance, paquet installé hors du
+    DM, version retirée) : 200, le feed annonce X lui-même SANS
+    <update-download> (issue #273). Un 404 s'affichait chez l'agent en boîte
+    « Erreur … n'existe pas » ; à version égale, LibreOffice conclut « aucune
+    mise à jour », et sans lien de téléchargement il ne peut rien installer
+    d'autre que ce qu'il a. Restent en 404 les vraies erreurs de configuration
+    (plugin inconnu ou non LibreOffice, identifiant OXT vide), en 400 un
+    paramètre illisible.
 
     URL bâtie sur PUBLIC_BASE_URL uniquement (_native_public_base).
     """
@@ -5597,14 +5606,24 @@ def catalog_libreoffice_update_xml(slug: str, version: str | None = None):
             raise HTTPException(404, "Identifiant d'extension non renseigné")
         if version is not None:
             announced = _servable_version(cur, plugin_id, version, _REQUESTABLE_STATUSES)
+            if announced is None:
+                # Rien à annoncer pour ce poste : sa propre version, sans binaire.
+                return str(extension_id), version, False
         else:
             announced = _general_version(cur, plugin_id)
         if announced is None:
             raise HTTPException(404, "Aucune version à annoncer")
-        return str(extension_id), announced
+        return str(extension_id), announced, True
 
-    extension_id, announced = _with_bootstrap_cursor(_q)
-    download = f"{base}/catalog/{slug}/download/{slug}-{quote(announced, safe='')}.oxt"
+    extension_id, announced, servable = _with_bootstrap_cursor(_q)
+    download_block = ""
+    if servable:
+        download = f"{base}/catalog/{slug}/download/{slug}-{quote(announced, safe='')}.oxt"
+        download_block = (
+            "  <update-download>\n"
+            f"    <src xlink:href={_xml_attr(download)}/>\n"
+            "  </update-download>\n"
+        )
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<description xmlns="{_LO_UPDATE_NS}"\n'
@@ -5613,9 +5632,7 @@ def catalog_libreoffice_update_xml(slug: str, version: str | None = None):
         # Écriture numérique d'une pré-version : LibreOffice rangerait « X.Y.Z-rc.N »
         # après « X.Y.Z » et la reproposerait sans fin. Le fichier garde le numéro du DM.
         f"  <version value={_xml_attr(_libreoffice_numeric_version(announced) or announced)}/>\n"
-        "  <update-download>\n"
-        f"    <src xlink:href={_xml_attr(download)}/>\n"
-        "  </update-download>\n"
+        f"{download_block}"
         "</description>\n"
     )
     return Response(

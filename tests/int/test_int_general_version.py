@@ -138,7 +138,10 @@ def test_catalog_page_shows_the_general_version(published):
 def test_feed_confirms_exactly_the_requested_version(published):
     assert _feed_version(f"?version={V2}") == V2
     assert _feed_version(f"?version={V1}") == V1
-    assert _feed_version("?version=0.0.0.404") == 404
+    # Version absente du catalogue : elle s'annonce elle-même, sans binaire (#273).
+    assert _feed_version("?version=0.0.0.404") == "0.0.0.404"
+    r = _get(f"/catalog/{SLUG}/update.xml?version=0.0.0.404")
+    assert ET.fromstring(r.content).find("u:update-download", LO_NS) is None
     assert _feed_version('?version=1"><x') == 400
 
 
