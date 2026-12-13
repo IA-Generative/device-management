@@ -3299,7 +3299,8 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
             cohort_list = cohorts_svc.list_targetable_cohorts(cur2)
             # Deployments for this plugin
             cur2.execute("""
-                SELECT c.*, pv.version, co.name AS cohort_name, co.type AS cohort_type
+                SELECT c.*, pv.version, co.name AS cohort_name, co.type AS cohort_type,
+                       co.config AS cohort_config
                 FROM campaigns c
                 LEFT JOIN plugin_versions pv ON pv.id = c.version_id
                 LEFT JOIN cohorts co ON co.id = c.target_cohort_id
@@ -3320,6 +3321,8 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
                         "cohort_id": d.get("target_cohort_id"), "cohort_name": d.get("cohort_name"),
                         "cohort_type": d.get("cohort_type"),
                         "cohort_lists_members": d.get("cohort_type") in cohort_rules.MEMBER_LIST_TYPES,
+                        "cohort_incomplete": cohort_rules.incomplete_reason(d.get("cohort_type"),
+                                                                            d.get("cohort_config")),
                         "fixed_percent": update_rules.fixed_stage_percent(d.get("rollout_config")),
                     })
             # Add progress_pct
@@ -3655,7 +3658,7 @@ async def catalog_version_invite(request: Request, plugin_id: int, version_id: i
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT c.id, c.target_cohort_id, co.type
+                SELECT c.id, c.target_cohort_id, co.type, co.config
                 FROM campaigns c JOIN cohorts co ON co.id = c.target_cohort_id
                 WHERE c.plugin_id = %s AND c.version_id = %s AND c.status = 'active'
                   AND COALESCE(c.is_experiment, false)
@@ -3665,7 +3668,7 @@ async def catalog_version_invite(request: Request, plugin_id: int, version_id: i
             if not row:
                 raise HTTPException(409, "Cette version n'a pas de campagne d'essai active sur une cohorte : "
                                          "créez-la d'abord, ou envoyez le lien d'essai.")
-            campaign_id, cohort_id, cohort_type = row
+            campaign_id, cohort_id, cohort_type, cohort_config = row
             # Seules les cohortes manuelles et Keycloak se lisent dans la liste de
             # leurs membres. Y ajouter quelqu'un pour un autre type (pourcentage,
             # motif d'adresse) n'aurait aucun effet, et l'écran dirait le contraire.
@@ -3673,6 +3676,10 @@ async def catalog_version_invite(request: Request, plugin_id: int, version_id: i
                 raise HTTPException(409, "La cohorte de cet essai n'est pas une liste de personnes "
                                          f"(type « {cohort_type} ») : on n'y ajoute personne nommément. "
                                          "Envoyez le lien d'essai, ou changez la règle de la cohorte.")
+            incomplete = cohort_rules.incomplete_reason(cohort_type, cohort_config)
+            if incomplete:
+                raise HTTPException(409, f"La cohorte de cet essai est incomplète ({incomplete}) : elle n'admet "
+                                         "personne. Complétez-la sur l'écran Cohortes, ou envoyez le lien d'essai.")
             added = cohorts_svc.add_members(cur, cohort_id, [("email", e) for e in addresses])
             audit_log(cur, actor=getattr(request.state, "admin_session", {}),
                       action="version.invite", resource_type="plugin_version",
