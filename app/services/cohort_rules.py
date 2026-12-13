@@ -183,8 +183,9 @@ def manual_cohorts_admitting(cur, cohort_ids: list[int], address: str) -> set[in
     placeholders = ",".join(["%s"] * len(cohort_ids))
     # La comparaison se fait ici et non par lower() de PostgreSQL : son résultat
     # dépend de la locale de la base, et l'administration compare en Python.
-    # Une ligne lue dans Keycloak est rangée déjà normalisée : PostgreSQL la
-    # trouve par égalité, sans ramener tout un annuaire à chaque appel.
+    # Une ligne lue dans Keycloak est rangée déjà normalisée : PostgreSQL ne
+    # renvoie que celle de l'adresse, pas tout un annuaire à chaque appel. Il
+    # parcourt encore les lignes de ces cohortes, faute d'index sur l'origine.
     cur.execute(
         f"""
         SELECT cohort_id, identifier_value FROM cohort_members
