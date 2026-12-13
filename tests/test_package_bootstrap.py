@@ -225,6 +225,53 @@ def test_signed_package_with_the_right_list_passes():
     assert info["status"] == pb.ALIGNED and info["signed"] is True
 
 
+# Issue #265 : un paquet signé est servi octet pour octet. En-tête CRX3 réduit :
+# magie, version 3, longueur d'en-tête, en-tête (les octets d'une vraie signature
+# n'importent pas ici : seul compte qu'ils survivent).
+_CRX_HEADER = b"Cr24" + (3).to_bytes(4, "little") + (8).to_bytes(4, "little") + b"signatur"
+_DM_FILES = {"dm-config.json": '{"prod": {}}', "dm-manifest.json": '{"name": "x"}'}
+
+
+def _crx(urls: str) -> bytes:
+    config = {"activeProfile": "prod", "prod": {"bootstrap_urls": [urls]}}
+    return _CRX_HEADER + _browser(config, **_DM_FILES)
+
+
+@pytest.mark.parametrize("package", [
+    _crx(ELSEWHERE),
+    _xpi(ELSEWHERE, **{"META-INF/mozilla.rsa": "sig", "META-INF/manifest.mf": "x"}, **_DM_FILES),
+], ids=["crx", "xpi-mozilla-rsa"])
+def test_a_kept_signed_package_comes_out_byte_for_byte(package):
+    data, info = pb.prepare(package, instance=[HERE], keep=True, extra_files={"dm-trust.json": b"{}"})
+    assert info["status"] == pb.KEPT
+    assert data == package, "ni retrait, ni ajout, ni réécriture : la signature doit survivre"
+    assert info["changed_files"] == []
+    assert any("octet pour octet" in n for n in info["notes"])
+
+
+def test_an_aligned_signed_crx_keeps_its_header_and_dm_files():
+    package = _crx(HERE)
+    data, info = pb.prepare(package, instance=[HERE], extra_files={"dm-trust.json": b"{}"})
+    assert info["status"] == pb.ALIGNED and data == package and data[:4] == b"Cr24"
+    assert info["changed_files"] == []
+
+
+def test_a_signed_package_with_another_list_is_still_refused_without_keep():
+    with pytest.raises(pb.SignedPackageMismatch):
+        pb.prepare(_crx(ELSEWHERE), instance=[HERE])
+
+
+def test_an_unsigned_package_is_still_rewritten_and_stripped():
+    package = _xpi(ELSEWHERE, **_DM_FILES)
+    data, info = pb.prepare(package, instance=[HERE], extra_files={"dm-trust.json": b"{}"})
+    assert info["status"] == pb.REWRITTEN and data != package
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        names = set(zf.namelist())
+    assert "dm-config.json" not in names and "dm-manifest.json" not in names and "dm-trust.json" in names
+    assert set(info["changed_files"]) == {"dm-config.json", "dm-manifest.json", "dm-trust.json",
+                                          "defaults/preferences/prefs.js"}
+
+
 def test_crx_header_counts_as_a_signature():
     assert pb.is_signed(b"Cr24" + b"\x03\x00\x00\x00")
     assert not pb.is_signed(_oxt({"enabled": True}))

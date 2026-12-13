@@ -28,6 +28,12 @@ GOVERNED = {
     "keycloak_redirect_uri": "${{KEYCLOAK_REDIRECT_URI}}",
     "keycloak_allowed_redirect_uri": "${{KEYCLOAK_ALLOWED_REDIRECT_URI}}",
 }
+# Clés gouvernées qui désignent le plugin lui-même et non l'instance : le client
+# Keycloak d'une extension (mirai-extension) a ses propres adresses de retour,
+# il n'est pas celui du DM (KEYCLOAK_CLIENT_ID, bootstrap-iassistant). Absente
+# ou vide, la clé reçoit le repère comme les autres ; écrite en dur dans le
+# paquet, elle n'est jamais remplacée (device-management#52).
+PLUGIN_OWNED = frozenset({"keycloakClientId"})
 LOCAL_PROFILES = frozenset({"local"})
 _NON_PROFILES = frozenset({"configVersion", "default"})
 _PLACEHOLDER_RE = re.compile(r"\$\{\{([A-Z0-9_]+)\}\}|\$\{([A-Z0-9_]+)\}")
@@ -40,6 +46,7 @@ REPLACED = "replaced"          # valeur en dur remplacée par le repère
 IDENTICAL = "identical"        # valeur en dur égale à celle du DM : remplacée, sans effet
 KEPT_UNKNOWN = "kept_unknown"  # le DM n'a pas de valeur pour ce repère : valeur du paquet gardée
 KEPT = "kept"                  # adaptation refusée par l'administrateur : valeur du paquet gardée
+OWNED = "plugin_owned"         # clé propre au plugin (PLUGIN_OWNED) : valeur du paquet gardée
 
 
 def _is_placeholder(value) -> bool:
@@ -88,6 +95,8 @@ def adapt(template: dict, *, replace: bool = True) -> tuple[dict, list[dict]]:
                 state = COMPLETED
             elif _is_placeholder(value):
                 state = PLACEHOLDER
+            elif key in PLUGIN_OWNED:
+                state = OWNED
             else:
                 known = _instance_value(placeholder)
                 if not replace:
@@ -98,7 +107,7 @@ def adapt(template: dict, *, replace: bool = True) -> tuple[dict, list[dict]]:
                     state = IDENTICAL if str(value).strip() == known else REPLACED
                     section[key] = placeholder
             entry = {"profile": profile, "key": key, "state": state}
-            if state in (REPLACED, IDENTICAL, KEPT, KEPT_UNKNOWN):
+            if state in (REPLACED, IDENTICAL, KEPT, KEPT_UNKNOWN, OWNED):
                 entry["package_value"] = _shown(key, value)
             report.append(entry)
     return template, report

@@ -774,6 +774,21 @@ ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS renewed_at TIMESTAMPTZ;
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS renewed_by TEXT;
 CREATE INDEX IF NOT EXISTS api_keys_owner_idx ON api_keys (owner_email);
 
+-- Aiguillage (issue #272) : pages « extension absente » servies et accusés de l'extension.
+-- Repère n : 8 hexadécimaux tirés au sort par lien ; aucun identifiant de poste. Purge à 30 jours.
+CREATE TABLE IF NOT EXISTS aiguillage_evenements (
+    id BIGSERIAL PRIMARY KEY,
+    evenement VARCHAR(8) NOT NULL CHECK (evenement IN ('page', 'recu')),
+    route VARCHAR(16) NOT NULL,
+    n CHAR(8),
+    etat VARCHAR(16),
+    version VARCHAR(60),
+    navigateur VARCHAR(40),
+    cree_le TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS aiguillage_evenements_n_idx ON aiguillage_evenements (n, evenement);
+CREATE INDEX IF NOT EXISTS aiguillage_evenements_cree_le_idx ON aiguillage_evenements (cree_le);
+
 -- Un artefact appartient à un plugin (issue #62). Sans cette colonne, deux plugins
 -- du catalogue de même device_type publiant le même numéro se disputaient un seul
 -- artefact. Ajoutée ICI, après campaigns, parce que l'initialisation lit les tables

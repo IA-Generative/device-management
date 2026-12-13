@@ -204,6 +204,12 @@ from .addins import router as _addins_router  # noqa: E402
 
 app.include_router(_addins_router)
 
+# ---- Aiguillage (issue #272) : page « extension absente » sans script, accusé de l'extension.
+from .aiguillage import PREFIX as _AIGUILLAGE_PREFIX  # noqa: E402
+from .aiguillage import router as _aiguillage_router  # noqa: E402
+
+app.include_router(_aiguillage_router)
+
 # ---- Admin UI router (Jinja2 + HTMX, no external JS build)
 if _RUNTIME_MODE in ("admin", "all"):
     from fastapi.staticfiles import StaticFiles
@@ -309,7 +315,9 @@ async def security_headers(request: Request, call_next):
     if not request.url.path.startswith(_ADDIN_WORD_PREFIX):
         response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    # Page d'aiguillage : elle pose elle-même `no-referrer`, à ne pas affaiblir ici.
+    if not request.url.path.startswith(_AIGUILLAGE_PREFIX):
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     if request.url.path.startswith("/admin"):
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
@@ -2911,6 +2919,16 @@ def metrics():
     except Exception:
         logger.debug("llm metrics render failed", exc_info=True)
 
+    # Aiguillage (issue #272) : pages, accusés, échecs sur 24 h (calculés en base).
+    try:
+        from . import aiguillage as _aiguillage
+
+        aiguillage_text = _aiguillage.render().strip()
+        if aiguillage_text:
+            lines.append(aiguillage_text)
+    except Exception:
+        logger.debug("aiguillage metrics render failed", exc_info=True)
+
     return Response(
         content="\n".join(lines) + "\n",
         media_type="text/plain; version=0.0.4; charset=utf-8",
@@ -5148,11 +5166,46 @@ def catalog_index(request: Request, category: str | None = None):
             conn.close()
 
 
-def _serve_plugin_download(slug: str, version_filter: str | None = None, signature_only: bool = False):
+_BROWSER_PACKAGE_EXTS = (".crx", ".xpi")
+
+
+def _artifact_for_requested_ext(cur, plugin_id: int, version: str, artifact_id, requested_ext: str | None):
+    """Artefact à servir quand le nom demandé fixe l'extension (issue #268).
+
+    L'artefact primaire d'une version d'extension de navigateur est le dernier
+    binaire envoyé (.crx ou .xpi). Un nom en .crx ne doit jamais rendre le .xpi :
+    si le primaire n'a pas l'extension demandée, la seule variante de la version
+    qui l'a est servie ; plusieurs (une par cible) ou aucune → 404.
+    Renvoie l'id d'artefact à servir (inchangé hors de ce cas).
+    """
+    if requested_ext not in _BROWSER_PACKAGE_EXTS or not artifact_id:
+        return artifact_id
+    cur.execute("SELECT s3_path FROM artifacts WHERE id = %s", (artifact_id,))
+    row = cur.fetchone()
+    if row and str(row[0] or "").lower().endswith(requested_ext):
+        return artifact_id
+    cur.execute("""
+        SELECT a.id, a.s3_path FROM plugin_version_artifacts pva
+        JOIN plugin_versions pv ON pv.id = pva.plugin_version_id
+        JOIN artifacts a ON a.id = pva.artifact_id
+        WHERE pv.plugin_id = %s AND pv.version = %s
+    """, (plugin_id, version))
+    matches = sorted({aid for aid, path in cur.fetchall() if str(path or "").lower().endswith(requested_ext)})
+    if len(matches) == 1:
+        return matches[0]
+    raise HTTPException(
+        404, f"Aucun binaire {requested_ext} unique pour la version {version} : "
+             "utilisez /updates/<slug>/<cible>.xml (Chrome, Edge) ou .json (Firefox).")
+
+
+def _serve_plugin_download(slug: str, version_filter: str | None = None, signature_only: bool = False,
+                           requested_ext: str | None = None):
     """Resolve and serve a plugin binary. version_filter=None → version générale.
 
     ``signature_only`` : sert l'enveloppe signée du paquet (ADR-0006) au lieu du
     binaire ; 404 si le paquet n'a pas été signé par ce DM.
+    ``requested_ext`` : extension du nom demandé (.crx, .xpi) ; le binaire servi
+    l'a toujours (issue #268).
     """
     db_url = _db_url_bootstrap() or _db_url()
     if not psycopg2 or not db_url:
@@ -5190,6 +5243,8 @@ def _serve_plugin_download(slug: str, version_filter: str | None = None, signatu
             if not vrow:
                 raise HTTPException(404, "Aucune version disponible")
             version, dist_mode, download_url, artifact_id = vrow
+            if dist_mode == "managed":
+                artifact_id = _artifact_for_requested_ext(cur, plugin_id, version, artifact_id, requested_ext)
 
             ext = _DEVICE_TYPE_EXT.get(device_type, "bin")
             filename = f"{slug}-{version}.{ext}"
@@ -5248,15 +5303,20 @@ def catalog_download_file(slug: str, filename: str):
             return served
     # Strip known extensions, then remove slug prefix to get version
     base = filename
+    requested_ext = None
     for ext in _CATALOG_KNOWN_EXT:
         if base.endswith(ext):
             base = base[:-len(ext)]
+            requested_ext = ext
             break
     version = base.removeprefix(f"{slug}-") if base.startswith(f"{slug}-") else base
     version_filter = version if version != filename else None
+    # Un nom en .crx / .xpi fixe le binaire attendu (issue #268) ; les autres
+    # extensions gardent l'appel historique.
+    extra = {"requested_ext": requested_ext} if requested_ext in _BROWSER_PACKAGE_EXTS else {}
     if signature_only:
-        return _serve_plugin_download(slug, version_filter=version_filter, signature_only=True)
-    return _serve_plugin_download(slug, version_filter=version_filter)
+        return _serve_plugin_download(slug, version_filter=version_filter, signature_only=True, **extra)
+    return _serve_plugin_download(slug, version_filter=version_filter, **extra)
 
 
 @app.get("/catalog/{slug}/download")
@@ -5341,13 +5401,14 @@ def catalog_updates_xml(request: Request, slug: str):
             conn.autocommit = True
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT p.id, p.slug
+                SELECT p.id, p.slug, p.extension_id
                 FROM plugins p WHERE p.slug = %s AND p.status = 'active'
             """, (slug,))
             prow = cur.fetchone()
             if not prow:
                 raise HTTPException(404, "Plugin introuvable")
             plugin_id = prow[0]
+            extension_id = prow[2] if len(prow) > 2 else None
 
             # Version générale (issue #40) : Chrome installe sans demander, la
             # dernière publiée partirait sur tout le parc.
@@ -5359,9 +5420,10 @@ def catalog_updates_xml(request: Request, slug: str):
             base = _native_public_base("updates.xml", slug)
             codebase = f"{base}/catalog/{slug}/download/{slug}-{version}.crx"
 
-            # Read extension ID from artifact manifest if possible,
-            # otherwise use slug as appid (admin must match in policy config)
-            appid = slug
+            # Chrome ignore une réponse dont l'appid n'est pas l'identifiant de
+            # l'extension : celui de la fiche (lu dans le paquet à l'import, ou
+            # saisi), sinon le slug, comme /updates/{slug}/{cible}.xml.
+            appid = extension_id or slug
 
             xml = f"""<?xml version='1.0' encoding='UTF-8'?>
 <gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>
@@ -5527,9 +5589,18 @@ def catalog_libreoffice_update_xml(slug: str, version: str | None = None):
     ``?version=X`` : le plugin réécrit l'adresse du feed dans son
     description.xml avec sa cible (directive de /config) ou sa version
     installée ; le feed confirme alors exactement X si elle est servable
-    (`published`, `experimental` ou `deprecated`), sinon 404. Chaque poste ne
-    voit ainsi que sa propre cible, ni le clic « Vérifier les mises à jour »
-    ni la vérification hebdomadaire de LibreOffice ne diffusent autre chose.
+    (`published`, `experimental` ou `deprecated`). Chaque poste ne voit ainsi
+    que sa propre cible, ni le clic « Vérifier les mises à jour » ni la
+    vérification hebdomadaire de LibreOffice ne diffusent autre chose.
+
+    X lisible mais pas servable ici (poste en avance, paquet installé hors du
+    DM, version retirée) : 200, le feed annonce X lui-même SANS
+    <update-download> (issue #273). Un 404 s'affichait chez l'agent en boîte
+    « Erreur … n'existe pas » ; à version égale, LibreOffice conclut « aucune
+    mise à jour », et sans lien de téléchargement il ne peut rien installer
+    d'autre que ce qu'il a. Restent en 404 les vraies erreurs de configuration
+    (plugin inconnu ou non LibreOffice, identifiant OXT vide), en 400 un
+    paramètre illisible.
 
     URL bâtie sur PUBLIC_BASE_URL uniquement (_native_public_base).
     """
@@ -5553,14 +5624,24 @@ def catalog_libreoffice_update_xml(slug: str, version: str | None = None):
             raise HTTPException(404, "Identifiant d'extension non renseigné")
         if version is not None:
             announced = _servable_version(cur, plugin_id, version, _REQUESTABLE_STATUSES)
+            if announced is None:
+                # Rien à annoncer pour ce poste : sa propre version, sans binaire.
+                return str(extension_id), version, False
         else:
             announced = _general_version(cur, plugin_id)
         if announced is None:
             raise HTTPException(404, "Aucune version à annoncer")
-        return str(extension_id), announced
+        return str(extension_id), announced, True
 
-    extension_id, announced = _with_bootstrap_cursor(_q)
-    download = f"{base}/catalog/{slug}/download/{slug}-{quote(announced, safe='')}.oxt"
+    extension_id, announced, servable = _with_bootstrap_cursor(_q)
+    download_block = ""
+    if servable:
+        download = f"{base}/catalog/{slug}/download/{slug}-{quote(announced, safe='')}.oxt"
+        download_block = (
+            "  <update-download>\n"
+            f"    <src xlink:href={_xml_attr(download)}/>\n"
+            "  </update-download>\n"
+        )
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<description xmlns="{_LO_UPDATE_NS}"\n'
@@ -5569,9 +5650,7 @@ def catalog_libreoffice_update_xml(slug: str, version: str | None = None):
         # Écriture numérique d'une pré-version : LibreOffice rangerait « X.Y.Z-rc.N »
         # après « X.Y.Z » et la reproposerait sans fin. Le fichier garde le numéro du DM.
         f"  <version value={_xml_attr(_libreoffice_numeric_version(announced) or announced)}/>\n"
-        "  <update-download>\n"
-        f"    <src xlink:href={_xml_attr(download)}/>\n"
-        "  </update-download>\n"
+        f"{download_block}"
         "</description>\n"
     )
     return Response(

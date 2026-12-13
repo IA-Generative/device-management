@@ -25,7 +25,10 @@ réécrit (la signature ne survivrait pas) : il est refusé si sa liste diffère
 sauf conservation demandée explicitement (``keep=True``).
 
 Le même passage retire ``dm-config.json`` et ``dm-manifest.json`` de l'archive,
-comme avant : une seule réécriture du ZIP.
+comme avant : une seule réécriture du ZIP. Un paquet à signature embarquée (en-tête
+Cr24 d'un .crx, signature META-INF d'un .xpi) n'est jamais réécrit : il est stocké
+et servi octet pour octet, ces deux fichiers compris (issue #265). Le DM les lit
+dans le paquet reçu, avant ce passage, pour alimenter le catalogue.
 """
 from __future__ import annotations
 
@@ -351,7 +354,8 @@ def prepare(data: bytes, *, keep: bool = False, instance: list[str] | None = Non
     """Paquet tel qu'il sera stocké et servi, et relevé de sa liste de DM.
 
     Retire dm-config.json / dm-manifest.json, puis inscrit la liste de
-    l'instance si celle du paquet diffère. Lève ``zipfile.BadZipFile`` si
+    l'instance si celle du paquet diffère. Un paquet signé est rendu tel quel
+    (mêmes octets, ``changed_files`` vide). Lève ``zipfile.BadZipFile`` si
     l'archive est illisible, ``SignedPackageMismatch`` pour un paquet signé
     dont la liste diffère (sauf ``keep``).
 
@@ -414,7 +418,15 @@ def prepare(data: bytes, *, keep: bool = False, instance: list[str] | None = Non
         info["message"] = (
             f"Le paquet envoyé nommait {_join(package_urls)}. Sa liste de DM a été réécrite : le "
             f"paquet servi envoie les postes vers {_join(instance)}.")
-    extra = {} if signed else dict(extra_files or {})
+    if signed:
+        # Issue #265 : réécrire l'archive ferait perdre au .crx son en-tête Cr24 et à
+        # un .xpi la validité de sa signature (fichiers retirés). Rien n'est retiré,
+        # remplacé ni ajouté, ancre de confiance comprise : les octets servis sont
+        # ceux reçus.
+        info["changed_files"] = []
+        info["notes"].append("Paquet signé : stocké et servi octet pour octet, sans aucune modification.")
+        return data, info
+    extra = dict(extra_files or {})
     stripped = [n for n in src.namelist() if n.lower() in STRIP_NAMES]
     info["changed_files"] = sorted(set(stripped) | set(replacements) | set(extra))
     return _rebuild(src, replacements, extra), info
