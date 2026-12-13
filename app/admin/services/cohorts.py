@@ -11,19 +11,29 @@ def list_cohorts(cur) -> list[dict]:
     cur.execute("""
         SELECT c.id, c.name, c.description, c.type, c.config,
                c.created_at, c.updated_at,
-               COUNT(cm.identifier_value) AS member_count
+               COUNT(cm.identifier_value) AS member_count,
+               (SELECT s.missing_groups FROM cohort_keycloak_sync s WHERE s.cohort_id = c.id) AS missing_groups
         FROM cohorts c
         LEFT JOIN cohort_members cm ON cm.cohort_id = c.id
         GROUP BY c.id
         ORDER BY c.name
     """)
     cols = [d[0] for d in cur.description]
-    return [_with_incomplete(dict(zip(cols, row, strict=False))) for row in cur.fetchall()]
+    return [_described(dict(zip(cols, row, strict=False))) for row in cur.fetchall()]
 
 
-def _with_incomplete(cohort: dict) -> dict:
-    """La cohorte, avec `incomplete` : pourquoi elle n'admet personne faute de config lisible, ou None."""
+def _described(cohort: dict) -> dict:
+    """La cohorte, avec ce que les écrans en disent.
+
+    `incomplete` : pourquoi elle n'admet personne faute de config lisible, ou
+    None. Pour une cohorte Keycloak, `groups` et `include_subgroups` : ce
+    qu'elle suit ; `missing_groups` : les chemins que la dernière lecture n'a
+    pas trouvés dans Keycloak.
+    """
     cohort["incomplete"] = cohort_rules.incomplete_reason(cohort["type"], cohort["config"])
+    cohort["missing_groups"] = cohort.get("missing_groups") or []
+    if cohort["type"] == "keycloak_group":
+        cohort["groups"], cohort["include_subgroups"] = cohort_rules.keycloak_config(cohort["config"])
     return cohort
 
 
@@ -34,21 +44,23 @@ def list_targetable_cohorts(cur) -> list[dict]:
 
 def get_cohort(cur, cohort_id: int) -> dict | None:
     cur.execute("""
-        SELECT id, name, description, type, config, created_at, updated_at
+        SELECT id, name, description, type, config, created_at, updated_at,
+               (SELECT count(*) FROM cohort_members m WHERE m.cohort_id = cohorts.id) AS member_count,
+               (SELECT s.missing_groups FROM cohort_keycloak_sync s WHERE s.cohort_id = cohorts.id) AS missing_groups
         FROM cohorts WHERE id = %s
     """, (cohort_id,))
     row = cur.fetchone()
     if not row:
         return None
     cols = [d[0] for d in cur.description]
-    return _with_incomplete(dict(zip(cols, row, strict=False)))
+    return _described(dict(zip(cols, row, strict=False)))
 
 
 def get_cohort_members(cur, cohort_id: int, limit: int = 100,
                        offset: int = 0) -> list[dict]:
     """Les adresses membres, de la plus récente à la plus ancienne."""
     cur.execute("""
-        SELECT identifier_type, identifier_value, added_at
+        SELECT identifier_type, identifier_value, added_at, source
         FROM cohort_members
         WHERE cohort_id = %s AND identifier_type = 'email'
         ORDER BY added_at DESC, identifier_value
@@ -73,9 +85,10 @@ def get_ignored_members(cur, cohort_id: int) -> list[dict]:
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
 
 
-# Types qu'un formulaire de l'écran Cohortes crée : le groupe Keycloak attend
-# l'issue #181, le pourcentage est retiré.
-CREATABLE_TYPES = ("manual", "email_pattern")
+# Types qu'un formulaire de l'écran Cohortes crée : le pourcentage est retiré.
+CREATABLE_TYPES = ("manual", "email_pattern", "keycloak_group")
+KEYCLOAK_NOT_CONFIGURED = ("Le compte de service Keycloak n'est pas configuré sur ce déploiement : "
+                           "les cohortes Keycloak ne peuvent pas être créées.")
 NAME_MAX_LENGTH = 100
 _UNIQUE_VIOLATION = "23505"
 
@@ -102,6 +115,26 @@ def pattern_config(pattern) -> dict:
     return {"pattern": str(pattern).strip()}
 
 
+def groups_config(selected: list[str], include_subgroups: bool, *, followed_by_path=()) -> dict:
+    """La config d'une cohorte Keycloak, depuis les cases cochées du sélecteur (« identifiant|chemin »).
+
+    CohortError si aucune case ne désigne un groupe. Le chemin n'est qu'un
+    libellé : la lecture de Keycloak retrouve le groupe par son identifiant.
+    Une case sans identifiant n'est gardée que pour un chemin de
+    `followed_by_path` : un groupe que l'ancienne config de la cohorte nomme
+    par son seul chemin, et qui reste cherché ainsi.
+    """
+    groups: dict[str, dict] = {}
+    for value in selected or []:
+        group_id, _, path = str(value).partition("|")
+        group_id, path = group_id.strip(), path.strip()
+        if path.startswith("/") and (group_id or path in followed_by_path):
+            groups.setdefault(group_id or path, {"id": group_id or None, "path": path})
+    if not groups:
+        raise CohortError("Groupes Keycloak : cochez au moins un groupe.")
+    return {"groups": list(groups.values()), "include_subgroups": bool(include_subgroups)}
+
+
 def _taken_name(error: Exception, name: str) -> CohortError | None:
     if getattr(error, "pgcode", None) == _UNIQUE_VIOLATION:
         return CohortError(f"Une cohorte porte déjà ce nom : {name}.")
@@ -125,10 +158,11 @@ def create_cohort(cur, *, name: str, description: str, type: str,
 
 
 def update_cohort(cur, cohort_id: int, *, name: str, description: str,
-                  pattern: str | None = None) -> tuple[dict, dict] | None:
-    """Renomme une cohorte, change sa description et, par motif d'adresse, son motif.
+                  pattern: str | None = None, groups_config: dict | None = None) -> tuple[dict, dict] | None:
+    """Renomme une cohorte, change sa description et, selon son type, son motif ou ses groupes.
 
-    Le type ne change jamais. Renvoie (avant, après) — nom, description,
+    `groups_config` (voir groups_config) remplace les groupes d'une cohorte
+    Keycloak ; None les garde. Le type ne change jamais. Renvoie (avant, après) — nom, description,
     config —, ou None si la cohorte n'existe pas. CohortError pour une
     cohorte retirée, un motif sur une cohorte qui n'en a pas, un motif ou un
     nom refusé.
@@ -147,6 +181,8 @@ def update_cohort(cur, cohort_id: int, *, name: str, description: str,
         config = pattern_config(pattern)
     elif pattern is not None and str(pattern).strip():
         raise CohortError("Seule une cohorte par motif d'adresse a un motif.")
+    elif ctype == "keycloak_group" and groups_config is not None:
+        config = groups_config
     else:
         config = old_config
     try:
@@ -188,15 +224,28 @@ def parse_member_lines(members: str) -> list[tuple[str, str]]:
 
 
 def add_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
-    """Add members to a cohort. members: list of (identifier_type, identifier_value)."""
+    """Add members to a cohort. members: list of (identifier_type, identifier_value).
+
+    Un ajout est fait à la main : une adresse que Keycloak avait apportée devient
+    « ajoutée à la main » et reste quoi que dise Keycloak, une adresse exclue
+    cesse de l'être.
+    """
+    # Verrou partagé avec la lecture de Keycloak (cohort_sync.apply) : elle ne
+    # retire pas une adresse pendant qu'on la reprend à la main.
+    cur.execute("SELECT 1 FROM cohorts WHERE id = %s FOR UPDATE", (cohort_id,))
     count = 0
     for id_type, id_value in members:
         cur.execute("""
             INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value)
             VALUES (%s, %s, %s)
-            ON CONFLICT DO NOTHING
+            ON CONFLICT (cohort_id, identifier_type, identifier_value) DO UPDATE
+            SET source = 'manual' WHERE cohort_members.source <> 'manual'
         """, (cohort_id, id_type, id_value.strip()))
         count += cur.rowcount
+    addresses = [cohort_rules.normalize_address(value) for id_type, value in members if id_type == "email"]
+    if addresses:
+        cur.execute("DELETE FROM cohort_exclusions WHERE cohort_id = %s AND address = ANY(%s)",
+                    (cohort_id, addresses))
     return count
 
 
@@ -210,14 +259,65 @@ def _email_members(cur, cohort_id: int) -> list[str]:
 
 
 def _delete_members(cur, cohort_id: int, members: list[tuple[str, str]]) -> int:
+    """Retire les lignes ; sur une cohorte Keycloak, chaque adresse retirée est exclue.
+
+    Sans exclusion, la lecture suivante de Keycloak la remettrait.
+    """
+    # Verrou partagé avec la lecture de Keycloak (cohort_sync.apply) : elle ne
+    # remet pas une adresse pendant qu'on l'exclut.
+    cur.execute("SELECT type FROM cohorts WHERE id = %s FOR UPDATE", (cohort_id,))
+    row = cur.fetchone()
+    excludes = bool(row) and row[0] == "keycloak_group"
+    # Exclure une adresse retire toutes ses écritures : `/config` les compare sans
+    # la casse, une seule laissée servirait encore la personne exclue.
+    spellings: dict[str, list[str]] = {}
+    if excludes:
+        for value in _email_members(cur, cohort_id):
+            spellings.setdefault(cohort_rules.normalize_address(value), []).append(value)
     count = 0
     for id_type, id_value in members:
+        excluded = excludes and id_type == "email"
+        values = spellings.pop(cohort_rules.normalize_address(id_value), []) if excluded else [id_value]
         cur.execute("""
             DELETE FROM cohort_members
-            WHERE cohort_id = %s AND identifier_type = %s AND identifier_value = %s
-        """, (cohort_id, id_type, id_value))
+            WHERE cohort_id = %s AND identifier_type = %s AND identifier_value = ANY(%s)
+            RETURNING source
+        """, (cohort_id, id_type, values))
+        sources = {source for (source,) in cur.fetchall()}
         count += cur.rowcount
+        if excluded and sources:
+            # L'exclusion retient qu'une des écritures était ajoutée à la main.
+            cur.execute("""
+                INSERT INTO cohort_exclusions (cohort_id, address, source) VALUES (%s, %s, %s)
+                ON CONFLICT (cohort_id, address) DO UPDATE
+                SET source = 'manual' WHERE EXCLUDED.source = 'manual'
+            """, (cohort_id, cohort_rules.normalize_address(id_value),
+                  "manual" if "manual" in sources else "keycloak"))
     return count
+
+
+def list_exclusions(cur, cohort_id: int) -> list[dict]:
+    """Les adresses exclues d'une cohorte Keycloak, par ordre d'adresse."""
+    cur.execute("SELECT address, source, excluded_at FROM cohort_exclusions "
+                "WHERE cohort_id = %s ORDER BY address", (cohort_id,))
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+
+
+def reinstate(cur, cohort_id: int, addresses: list[str]) -> int:
+    """Lève l'exclusion des adresses ; rend le nombre d'exclusions levées.
+
+    Une adresse que Keycloak apporte revient à la lecture suivante ; une adresse
+    qui était ajoutée à la main redevient membre aussitôt.
+    """
+    wanted = sorted({cohort_rules.normalize_address(a) for a in addresses or []} - {""})
+    if not wanted:
+        raise CohortError("Cochez au moins une adresse à réintégrer.")
+    cur.execute("DELETE FROM cohort_exclusions WHERE cohort_id = %s AND address = ANY(%s) "
+                "RETURNING address, source", (cohort_id, wanted))
+    lifted = cur.fetchall()
+    add_members(cur, cohort_id, [("email", address) for address, source in lifted if source == "manual"])
+    return len(lifted)
 
 
 def remove_addresses(cur, cohort_id: int, text: str) -> tuple[int, list[str]]:

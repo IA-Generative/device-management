@@ -1,0 +1,33 @@
+<script>
+// Le sélecteur des groupes Keycloak se charge quand son bloc s'affiche, une seule fois.
+function loadGroupPicker(block) {
+  // htmx se charge en différé : un bloc affiché avant lui attend son événement htmx:load.
+  if (block.dataset.groupsRequested || !window.htmx) return;
+  block.dataset.groupsRequested = '1';
+  htmx.ajax('GET', block.getAttribute('data-groups-url'), {target: block, swap: 'innerHTML'});
+}
+function filterGroups(input) {
+  var wanted = input.value.trim().toLowerCase();
+  input.parentNode.querySelectorAll('[data-group]').forEach(function (label) {
+    // Un groupe coché reste visible : ce que le formulaire enverra ne se cache pas.
+    var out = wanted !== '' && label.textContent.toLowerCase().indexOf(wanted) === -1
+      && !label.querySelector('input').checked;
+    // Par le style : l'attribut hidden ne l'emporte pas sur le display: block de la ligne.
+    label.style.display = out ? 'none' : 'block';
+  });
+}
+document.addEventListener('input', function (e) {
+  if (e.target.matches('[data-group-filter]')) filterGroups(e.target);
+});
+// Dans un <details> : au moment où il s'ouvre. « toggle » ne remonte pas, d'où la capture.
+function loadShownGroupPickers(root) {
+  root.querySelectorAll('[data-groups-url]').forEach(function (block) {
+    if (!block.closest('[hidden]') && block.closest('details[open]')) loadGroupPicker(block);
+  });
+}
+document.addEventListener('toggle', function (e) {
+  if (e.target.matches && e.target.matches('details[open]')) loadShownGroupPickers(e.target);
+}, true);
+// Un <details> déjà ouvert à l'affichage, ou revenu ouvert d'un échange htmx.
+document.addEventListener('htmx:load', function (e) { loadShownGroupPickers(e.detail.elt); });
+</script>

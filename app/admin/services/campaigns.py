@@ -328,17 +328,26 @@ def _cohort_matcher(cur, cohort_id, cohort_type, cohort_config):
     admits, reason = cohort_rules.membership(cohort_type, cohort_config)
     manual_members = frozenset()
     note = None
-    if cohort_type == "manual":
+    if cohort_type in cohort_rules.MEMBER_LIST_TYPES:
         manual_members = cohort_rules.manual_member_addresses(cur, cohort_id)
-    elif cohort_type == cohort_rules.RETIRED_TYPE:
+    if cohort_type == cohort_rules.RETIRED_TYPE:
         note = "La cohorte en pourcentage visée est retirée : elle ne contient plus personne."
     elif cohort_type == "email_pattern":
         if reason:
             note = "Le motif d'adresse de la cohorte visée est vide ou invalide."
     elif cohort_type == "keycloak_group":
-        note = ("Cohorte de type groupe Keycloak : l'appartenance n'est pas encore évaluée, "
-                "aucun poste n'est servi.")
+        if reason:
+            note = "La cohorte Keycloak visée n'a pas de groupe : elle ne contient personne."
+        elif not _keycloak_groups_read(cur, cohort_id):
+            note = ("Les groupes Keycloak de la cohorte visée n'ont pas encore été lus : "
+                    "seules les adresses ajoutées à la main comptent.")
     return _matcher(admits, manual_members), note
+
+
+def _keycloak_groups_read(cur, cohort_id) -> bool:
+    cur.execute("SELECT 1 FROM cohort_keycloak_sync WHERE cohort_id = %s AND synced_at IS NOT NULL",
+                (cohort_id,))
+    return cur.fetchone() is not None
 
 
 def _plugin_devices(cur, plugin_id, device_type=None) -> list:

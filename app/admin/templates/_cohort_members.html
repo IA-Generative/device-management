@@ -1,7 +1,25 @@
 {# Région rafraîchie par htmx après un ajout ou un retrait de membres. #}
-<div id="cohort-members">
+{% set keycloak = cohort.type == 'keycloak_group' %}
+<div id="cohort-members"{% if members_oob %} hx-swap-oob="true"{% endif %}>
 {% if flash %}<div class="dm-flash dm-flash--success" style="margin-top: 2rem;">{{ flash }}</div>{% endif %}
-<h2 style="font-size: 1.125rem; margin-top: 2rem;">Membres ({{ members | length }})</h2>
+<h2 style="font-size: 1.125rem; margin-top: 2rem;">Membres ({{ cohort.member_count }})</h2>
+{% if cohort.member_count > members | length %}<p style="font-size: 0.85rem; color: #666;">Seules les adresses les plus récentes sont affichées.</p>{% endif %}
+{% if keycloak %}
+<div data-keycloak-state style="font-size: 0.9rem; margin-bottom: 0.75rem;">
+  <p style="margin: 0 0 0.35rem 0;">{% if sync and sync.synced_at %}Dernière lecture réussie de Keycloak : {{ sync.synced_at.strftime('%d/%m/%Y %H:%M') }}.{% else %}Jamais lue dans Keycloak : seules les adresses ajoutées à la main comptent.{% endif %}</p>
+  {% if sync and sync.error %}<p class="dm-flash dm-flash--warning" style="margin: 0 0 0.35rem 0;">Dernière erreur{% if sync.error_at %} ({{ sync.error_at.strftime('%d/%m/%Y %H:%M') }}){% endif %} : {{ sync.error }} La dernière liste lue reste servie.</p>{% endif %}
+  {% if sync and sync.missing_groups %}<p class="dm-flash dm-flash--warning" style="margin: 0 0 0.35rem 0;">Groupe introuvable dans Keycloak : {{ sync.missing_groups | join(', ') }}. Il n'apporte personne ; les autres groupes comptent.</p>{% endif %}
+  {% if keycloak_configured %}
+  <form hx-post="/admin/cohorts/{{ cohort.id }}/sync" hx-target="#cohort-members" hx-swap="outerHTML"
+        data-refusal-alert>
+    <button type="submit" class="dm-btn dm-btn--secondary dm-btn--sm">Synchroniser maintenant</button>
+    <span style="color: #666;">Les groupes sont relus toutes les 5 minutes.</span>
+  </form>
+  {% else %}
+  <p style="margin: 0; color: #666;">Le compte de service Keycloak n'est pas configuré sur ce déploiement : cette cohorte n'est pas relue dans Keycloak.</p>
+  {% endif %}
+</div>
+{% endif %}
 {% if members %}
 <form hx-post="/admin/cohorts/{{ cohort.id }}/members/remove-selected"
       hx-target="#cohort-members" hx-swap="outerHTML"
@@ -9,7 +27,7 @@
       data-refusal-alert>
 <table class="dm-table-compact">
   <thead>
-    <tr><th>Type</th><th>Identifiant</th><th>Ajoute le</th>
+    <tr><th>Type</th><th>Identifiant</th><th>Ajoute le</th>{% if keycloak %}<th>Origine</th>{% endif %}
       <th><input type="checkbox" data-check-all aria-label="Tout cocher" title="Tout cocher"></th></tr>
   </thead>
   <tbody>
@@ -20,6 +38,7 @@
               title="Un identifiant d'installation ne désigne personne : ajoutez l'adresse de la personne.">ignoré</span>{% endif %}</td>
       <td><code>{{ m.identifier_value }}</code></td>
       <td>{{ m.added_at.strftime('%d/%m/%Y %H:%M') if m.added_at else '-' }}</td>
+      {% if keycloak %}<td>{% if m.identifier_type != 'email' %}-{% elif m.source == 'manual' %}ajoutée à la main{% else %}Keycloak{% endif %}</td>{% endif %}
       <td><input type="checkbox" name="selected" value="{{ m.identifier_type }}:{{ m.identifier_value }}"
                  data-member-check aria-label="Cocher {{ m.identifier_value }}"></td>
     </tr>
@@ -34,7 +53,7 @@
 {% endif %}
 
 <!-- Add members -->
-{% if cohort.type == 'manual' %}
+{% if cohort.type == 'manual' or keycloak %}
 <details style="margin-top: 1rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;"
          {% if open_form == 'add' %}open{% endif %}>
   <summary style="cursor: pointer; font-weight: 600;">+ Ajouter des membres</summary>
@@ -45,6 +64,9 @@
     <div class="dm-form-row">
       <textarea class="dm-input" name="members" rows="3"
                 placeholder="Une adresse par ligne"></textarea>
+      {% if keycloak %}<p class="dm-help" style="font-size: 0.85rem; color: #666; margin-top: 0.35rem;">
+        Une adresse ajoutée à la main reste membre, quoi que dise Keycloak. Ajouter une adresse exclue lève son exclusion.
+      </p>{% endif %}
     </div>
     <button type="submit" class="dm-btn dm-btn--primary dm-btn--sm">Ajouter</button>
   </form>
@@ -54,7 +76,10 @@
 {% if members %}
 <details style="margin-top: 1rem; border: 1px solid #e5e5e5; border-radius: 4px; padding: 1rem;"
          {% if open_form in ('addresses', 'pattern') %}open{% endif %}>
-  <summary style="cursor: pointer; font-weight: 600;">− Retirer des membres</summary>
+  <summary style="cursor: pointer; font-weight: 600;">− {{ 'Exclure' if keycloak else 'Retirer' }} des membres</summary>
+  {% if keycloak %}<p style="font-size: 0.85rem; color: #666; margin: 0.5rem 0 0 0;">
+    Une adresse retirée est exclue : aucune lecture de Keycloak ne la remet, jusqu'à sa réintégration.
+  </p>{% endif %}
   <div class="dm-form-row" style="margin-top: 0.5rem;">
     <label><input type="radio" name="removal-mode" value="addresses" data-removal-mode
                   {% if open_form != 'pattern' %}checked{% endif %}> Adresses</label>
@@ -87,5 +112,30 @@
   </form>
   <div id="removal-preview"></div>
 </details>
+{% endif %}
+
+{% if exclusions %}
+<h2 style="font-size: 1.125rem; margin-top: 2rem;">Exclus ({{ exclusions | length }})</h2>
+<p style="font-size: 0.85rem; color: #666;">Ces adresses restent hors de la cohorte, même si un groupe suivi les porte.</p>
+<form hx-post="/admin/cohorts/{{ cohort.id }}/exclusions/reinstate"
+      hx-target="#cohort-members" hx-swap="outerHTML"
+      data-refusal-alert>
+<table class="dm-table-compact">
+  <thead>
+    <tr><th>Adresse</th><th>Exclue le</th><th>Origine</th><th></th></tr>
+  </thead>
+  <tbody>
+    {% for e in exclusions %}
+    <tr>
+      <td><code>{{ e.address }}</code></td>
+      <td>{{ e.excluded_at.strftime('%d/%m/%Y %H:%M') if e.excluded_at else '-' }}</td>
+      <td>{{ 'ajoutée à la main' if e.source == 'manual' else 'Keycloak' }}</td>
+      <td><input type="checkbox" name="selected" value="{{ e.address }}" aria-label="Cocher {{ e.address }}"></td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<button type="submit" class="dm-btn dm-btn--secondary dm-btn--sm" style="margin-top: 0.5rem;">Réintégrer la sélection</button>
+</form>
 {% endif %}
 </div>

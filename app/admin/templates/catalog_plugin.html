@@ -842,7 +842,9 @@ Tu recevras ensuite la version generale a sa sortie, sans rien faire.</textarea>
             <div>
               <strong>Ajouter a la cohorte de l'essai</strong>
               <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0.5rem 0;">Le plugin de la personne passe sur cette version a son prochain demarrage, sans rien installer. Convient pour un essai suivi.</p>
-              {% if trial and trial.cohort_type == 'manual' %}
+              {% if trial and trial.cohort_incomplete %}
+              <p style="font-size:0.85rem;">La cohorte « {{ trial.cohort_name }} » de cet essai est incomplète ({{ trial.cohort_incomplete }}) : elle n'admet personne. Complétez-la sur l'écran Cohortes, ou envoyez le lien.</p>
+              {% elif trial and trial.cohort_lists_members %}
               <form method="post" action="/admin/catalog/{{ plugin.id }}/versions/{{ v.id }}/invite">
                 <label class="dm-label" for="invite-emails-{{ v.id }}">Adresses, une par ligne ou separees par des virgules</label>
                 <textarea name="emails" id="invite-emails-{{ v.id }}" class="dm-input" rows="3" required placeholder="prenom.nom@exemple.fr"></textarea>

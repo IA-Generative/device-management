@@ -14,13 +14,17 @@
     <table class="dm-table-compact">
       <tr><th style="width:30%;">Type</th><td><span class="dm-badge dm-badge--info">{{ cohort.type }}</span>
         {% if cohort.incomplete %}<span class="dm-badge dm-badge--warning">incomplète : {{ cohort.incomplete }}</span>
-        <p style="font-size:0.85rem;color:#666;margin:0.35rem 0 0 0;">Cette cohorte n'admet personne tant que sa configuration manque.{% if cohort.type == 'email_pattern' %} Saisissez son motif ci-dessous.{% elif cohort.type == 'keycloak_group' %} Le ciblage par groupe Keycloak n'est pas encore évalué (#181).{% endif %}</p>{% endif %}
+        <p style="font-size:0.85rem;color:#666;margin:0.35rem 0 0 0;">Cette cohorte n'admet personne tant que sa configuration manque.{% if cohort.type == 'email_pattern' %} Saisissez son motif ci-dessous.{% elif cohort.type == 'keycloak_group' %} Cochez ses groupes ci-dessous.{% endif %}</p>{% endif %}
+        {% for path in cohort.missing_groups %}<span class="dm-badge dm-badge--warning" title="Keycloak ne connaît plus ce groupe : il n'apporte personne">groupe introuvable : {{ path }}</span>
+        {% endfor %}
         {% if cohort.type == 'percentage' %}<span class="dm-badge dm-badge--neutral">retirée</span>
         <p style="font-size:0.85rem;color:#666;margin:0.35rem 0 0 0;">Le type pourcentage est retiré : cette cohorte n'admet plus personne. Les flags, communications et expérimentations qui la visent ne s'appliquent plus. Pour viser un pourcentage des comptes, déployez avec la cible « pourcentage » : c'est un palier fixe de la campagne.</p>{% endif %}</td></tr>
       <tr><th>Description</th><td>{{ cohort.description or '-' }}</td></tr>
       <tr><th>Creee le</th><td>{{ cohort.created_at.strftime('%d/%m/%Y %H:%M') if cohort.created_at else '-' }}</td></tr>
       {% if cohort.type == 'email_pattern' %}
       <tr><th>Motif</th><td>{% if cohort.config and cohort.config.pattern %}<code>{{ cohort.config.pattern }}</code> (adresse entière, sans tenir compte de la casse){% else %}-{% endif %}</td></tr>
+      {% elif cohort.type == 'keycloak_group' %}
+      <tr><th>Groupes</th><td>{% for g in cohort.groups %}<code>{{ g.path }}</code>{{ ', ' if not loop.last }}{% else %}-{% endfor %}{% if cohort.include_subgroups %} (sous-groupes inclus){% endif %}</td></tr>
       {% else %}
       <tr><th>Config</th><td><code>{{ cohort.config }}</code></td></tr>
       {% endif %}
@@ -52,9 +56,16 @@
       </p>
     </div>
     {% endif %}
+    {% if cohort.type == 'keycloak_group' %}
+    <div class="dm-form-row">
+      <span class="dm-label">Groupes Keycloak</span>
+      <div data-groups-url="/admin/cohorts/keycloak-groups?cohort_id={{ cohort.id }}"></div>
+    </div>
+    {% endif %}
     <button type="submit" class="dm-btn dm-btn--primary dm-btn--sm">Enregistrer</button>
   </form>
 </details>
 {% endif %}
 {% if flash %}<div class="dm-flash dm-flash--success" style="margin-top: 1rem;">{{ flash }}</div>{% endif %}
 </div>
+{% if members_oob %}{% with flash = none %}{% include "_cohort_members.html" %}{% endwith %}{% endif %}

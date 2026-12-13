@@ -938,3 +938,25 @@ SELECT 'migration', 'alembic-017', 'cohort.percentage_retired', 'cohort',
     OR EXISTS (SELECT 1 FROM moved) OR EXISTS (SELECT 1 FROM deleted)
 RETURNING (payload->>'moved')::int, (payload->>'deleted')::int,
           (payload->>'kept')::int, (payload->>'experiments')::int;
+
+-- Cohortes qui suivent des groupes Keycloak (#181, migration 018) : origine des
+-- membres, adresses exclues à la main, état de la dernière lecture.
+ALTER TABLE cohort_members
+    ADD COLUMN IF NOT EXISTS source VARCHAR(20) NOT NULL DEFAULT 'manual'
+    CHECK (source IN ('manual','keycloak'));
+
+CREATE TABLE IF NOT EXISTS cohort_exclusions (
+    cohort_id INT NOT NULL REFERENCES cohorts(id) ON DELETE CASCADE,
+    address VARCHAR(255) NOT NULL,
+    source VARCHAR(20) NOT NULL DEFAULT 'keycloak' CHECK (source IN ('manual','keycloak')),
+    excluded_at TIMESTAMPTZ DEFAULT now(),
+    PRIMARY KEY (cohort_id, address)
+);
+
+CREATE TABLE IF NOT EXISTS cohort_keycloak_sync (
+    cohort_id INT PRIMARY KEY REFERENCES cohorts(id) ON DELETE CASCADE,
+    synced_at TIMESTAMPTZ,
+    error TEXT,
+    error_at TIMESTAMPTZ,
+    missing_groups JSONB NOT NULL DEFAULT '[]'::jsonb
+);

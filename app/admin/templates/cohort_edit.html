@@ -49,6 +49,7 @@
     <button type="submit" class="dm-btn dm-btn--danger dm-btn--sm">Supprimer la cohorte</button>
   </form>
 </div>
+{% include "_keycloak_picker_script.html" %}
 <script>
 // Écouté sur document : htmx remplace la région des membres après chaque geste.
 document.addEventListener('change', function (e) {

@@ -72,3 +72,39 @@ def test_a_usable_pattern_is_not_refused(pattern):
 ])
 def test_incomplete_reason(ctype, config, reason):
     assert cohort_rules.incomplete_reason(ctype, config) == reason
+
+
+@pytest.mark.parametrize("config, expected", [
+    ({"groups": [{"id": "g1", "path": "/dsi"}, {"id": "g2", "path": "/dsi/equipe-a"}], "include_subgroups": True},
+     ([{"id": "g1", "path": "/dsi"}, {"id": "g2", "path": "/dsi/equipe-a"}], True)),
+    ({"groups": [{"id": "g1", "path": "/dsi"}]}, ([{"id": "g1", "path": "/dsi"}], False)),
+    ('{"groups": [{"id": "g1", "path": "/dsi"}], "include_subgroups": true}', ([{"id": "g1", "path": "/dsi"}], True)),
+    ({"groups": [{"path": "/dsi"}, {"id": "g2"}, "dsi", {"id": 3, "path": "/rh"}], "include_subgroups": "oui"},
+     ([{"id": None, "path": "/dsi"}, {"id": None, "path": "/rh"}], False)),
+    ({"group_name": "pilotes"}, ([{"id": None, "path": "/pilotes"}], False)),
+    ({"group_name": "/dsi/equipe-a"}, ([{"id": None, "path": "/dsi/equipe-a"}], False)),
+    ({"group_name": ""}, ([], False)),
+    ({"groups": "dsi"}, ([], False)),
+    ({}, ([], False)),
+    (None, ([], False)),
+    ("pas un objet", ([], False)),
+])
+def test_keycloak_config_reads_both_shapes(config, expected):
+    assert cohort_rules.keycloak_config(config) == expected
+
+
+def test_keycloak_cohort_is_decided_by_its_member_list():
+    admits, reason = cohort_rules.membership("keycloak_group", {"groups": [{"id": "g1", "path": "/pilotes"}]})
+
+    assert reason is None
+    assert admits(address="alice@x.fr", client_uuid="u", manual_member=True)
+    assert not admits(address="alice@x.fr", client_uuid="u", manual_member=False)
+    assert not admits(address="", client_uuid="u", manual_member=True)
+    assert "keycloak_group" in cohort_rules.MEMBER_LIST_TYPES
+
+
+def test_keycloak_cohort_without_group_admits_nobody():
+    admits, reason = cohort_rules.membership("keycloak_group", {"groups": []})
+
+    assert reason == "group_name is missing"
+    assert not admits(address="alice@x.fr", client_uuid="u", manual_member=True)

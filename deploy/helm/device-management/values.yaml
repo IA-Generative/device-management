@@ -855,6 +855,15 @@ config:
     adminOidcIssuerUrl: ""
     # ADMIN_OIDC_PUBLIC_ISSUER_URL. Optional, default "".
     adminOidcPublicIssuerUrl: ""
+    # DM_KEYCLOAK_GROUPS_CLIENT_ID. Optional, default "". Client id of the
+    # service account that reads the realm's groups and their members, for
+    # the cohorts that follow Keycloak groups: a confidential client with
+    # service accounts enabled and the roles query-groups and view-users of
+    # realm-management (on recent Keycloak versions, also the client scope
+    # kc-admin-api). Empty = those cohorts cannot be created and are not
+    # read. Its secret is not set here: key DM_KEYCLOAK_GROUPS_CLIENT_SECRET
+    # of the application Secret. Both are given to the admin deployment only.
+    groupsClientId: ""
 
   # PKCE/OIDC access-token verification (bearer tokens presented to the API).
   auth:

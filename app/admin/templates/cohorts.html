@@ -18,6 +18,7 @@
       <select class="dm-input" id="type" name="type" data-cohort-type>
         <option value="manual">Manuelle : une liste d'adresses</option>
         <option value="email_pattern">Motif d'adresse : une expression régulière</option>
+        <option value="keycloak_group">Groupes Keycloak : les membres de groupes du realm</option>
       </select>
     </div>
     <div class="dm-form-row">
@@ -37,6 +38,7 @@
         Expression régulière qui doit couvrir l'adresse entière, sans tenir compte de la casse.
       </p>
     </div>
+    <div class="dm-form-row" data-for-type="keycloak_group" data-groups-url="/admin/cohorts/keycloak-groups" hidden></div>
     <div class="dm-form-actions">
       <button type="submit" class="dm-btn dm-btn--primary">Creer</button>
     </div>
@@ -45,6 +47,7 @@
 
 <!-- Cohort list -->
 {% include "_cohort_list.html" %}
+{% include "_keycloak_picker_script.html" %}
 <script>
 function syncCohortType(select) {
   select.form.querySelectorAll('[data-for-type]').forEach(function (row) {
@@ -52,6 +55,7 @@ function syncCohortType(select) {
     row.hidden = !shown;
     // Désactivé, un champ masqué n'est pas envoyé : le serveur refuserait une saisie que l'admin ne voit plus.
     row.querySelectorAll('input, textarea').forEach(function (field) { field.disabled = !shown; });
+    if (shown && row.hasAttribute('data-groups-url')) loadGroupPicker(row);
   });
 }
 document.addEventListener('change', function (e) {
@@ -67,6 +71,7 @@ document.addEventListener('htmx:afterRequest', function (e) {
   var form = e.detail.elt;
   if (!e.detail.successful || !form.matches('[data-cohort-create]')) return;
   form.reset();
+  form.querySelectorAll('[data-group-filter]').forEach(filterGroups);
   syncCohortType(form.querySelector('[data-cohort-type]'));
 });
 </script>

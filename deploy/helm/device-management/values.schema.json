@@ -179,7 +179,8 @@
           "properties": {
             "issuerUrl": { "type": "string", "minLength": 1 },
             "realm": { "type": "string", "minLength": 1 },
-            "clientId": { "type": "string", "minLength": 1 }
+            "clientId": { "type": "string", "minLength": 1 },
+            "groupsClientId": { "type": "string" }
           }
         },
         "storage": {

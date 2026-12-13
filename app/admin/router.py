@@ -32,7 +32,10 @@ from ..services import api_keys as api_keys_svc
 from ..services import binaries as binaries_svc
 from ..services import (
     browser_variants,
+    cohort_rules,
+    cohort_sync,
     host_bounds,
+    keycloak_groups,
     package_bootstrap,
     package_config,
     package_import,
@@ -921,24 +924,92 @@ async def cohorts_list(request: Request):
         conn.close()
 
 
+@router.get("/cohorts/keycloak-groups", response_class=HTMLResponse)
+@require_admin
+async def cohorts_keycloak_groups(request: Request, cohort_id: int | None = None):
+    """Le sélecteur des groupes du realm, pour un formulaire de cohorte. Toujours 200 : il dit ce qui manque.
+
+    Avec `cohort_id`, les groupes que la cohorte suit sont cochés ; ceux que la
+    liste ne porte pas (disparus de Keycloak, ou au-delà de la troncature)
+    restent proposés, pour qu'un enregistrement ne les retire pas en silence.
+    """
+    from starlette.concurrency import run_in_threadpool
+    context = {"request": request, "message": None, "groups": [], "truncated": False,
+               "selected_ids": set(), "selected_paths": set(), "unlisted": [], "include_subgroups": False}
+    if not keycloak_groups.configured():
+        context["message"] = cohorts_svc.KEYCLOAK_NOT_CONFIGURED
+        return templates.TemplateResponse(request, "_keycloak_groups.html", context)
+    followed = []
+    if cohort_id is not None:
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cohort = cohorts_svc.get_cohort(cur, cohort_id)
+        finally:
+            conn.close()
+        if cohort is not None and cohort["type"] == "keycloak_group":
+            followed, context["include_subgroups"] = cohort["groups"], cohort["include_subgroups"]
+    try:
+        context["groups"], context["truncated"] = await run_in_threadpool(keycloak_groups.list_groups)
+    except keycloak_groups.Unavailable as e:
+        context["message"] = f"Les groupes n'ont pas pu être lus : {e} Réessayez plus tard."
+        return templates.TemplateResponse(request, "_keycloak_groups.html", context)
+    listed_ids = {group.id for group in context["groups"]}
+    listed_paths = {group.path for group in context["groups"]}
+    # Une ancienne config nomme son groupe par son seul chemin.
+    context["selected_ids"] = {group["id"] for group in followed if group["id"]}
+    context["selected_paths"] = {group["path"] for group in followed if not group["id"]}
+    context["unlisted"] = [group for group in followed
+                           if (group["id"] not in listed_ids if group["id"] else group["path"] not in listed_paths)]
+    return templates.TemplateResponse(request, "_keycloak_groups.html", context)
+
+
+async def _read_ticked_groups(config: dict) -> tuple[cohort_sync.Reading | None, str | None]:
+    """(lecture, panne) des groupes cochés dans un formulaire, avant d'écrire quoi que ce soit.
+
+    Un groupe que Keycloak ne connaît pas refuse la saisie (400). Keycloak en
+    panne ne la refuse pas : la cohorte est enregistrée, jamais lue, et la
+    panne est notée sur sa page.
+    """
+    from starlette.concurrency import run_in_threadpool
+    try:
+        reading = await run_in_threadpool(cohort_sync.read_groups, config)
+    except keycloak_groups.Unavailable as e:
+        return None, str(e)
+    if reading.missing:
+        raise HTTPException(400, f"Groupe introuvable dans Keycloak : {', '.join(reading.missing)}.")
+    return reading, None
+
+
 @router.post("/cohorts")
 @require_admin
 async def cohorts_create(request: Request, name: str = Form(...),
                          type: str = Form("manual"), description: str = Form(""),
-                         members: str = Form(""), pattern: str = Form("")):
-    # Le groupe Keycloak exige une configuration que cet écran ne saisit pas
-    # encore (#181) : créé ici, il n'admettrait personne.
+                         members: str = Form(""), pattern: str = Form(""),
+                         groups: list[str] = Form([]), include_subgroups: str = Form("")):
     if type not in cohorts_svc.CREATABLE_TYPES:
-        raise HTTPException(400, "Cet écran crée des cohortes manuelles ou par motif d'adresse.")
+        raise HTTPException(400, "Cet écran crée des cohortes manuelles, par motif d'adresse "
+                                 "ou par groupes Keycloak.")
     try:
         name = cohorts_svc.clean_name(name)
-        config = cohorts_svc.pattern_config(pattern) if type == "email_pattern" else None
+        config = None
+        if type == "email_pattern":
+            config = cohorts_svc.pattern_config(pattern)
+        elif type == "keycloak_group":
+            if not keycloak_groups.configured():
+                raise cohorts_svc.CohortError(cohorts_svc.KEYCLOAK_NOT_CONFIGURED)
+            config = cohorts_svc.groups_config(groups, bool(include_subgroups))
         parsed_members = cohorts_svc.parse_member_lines(members)
     except (cohorts_svc.CohortError, cohorts_svc.MemberError) as e:
         raise HTTPException(400, str(e)) from e
+    if parsed_members and type == "keycloak_group":
+        raise HTTPException(400, "Une cohorte Keycloak se crée sans membres : ajoutez-les ensuite sur sa page.")
     if parsed_members and type != "manual":
         raise HTTPException(400, "Une cohorte par motif d'adresse n'a pas de membres : "
                                  "le motif décide qui en fait partie.")
+    reading = failure = None
+    if type == "keycloak_group":
+        reading, failure = await _read_ticked_groups(config)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -946,6 +1017,10 @@ async def cohorts_create(request: Request, name: str = Form(...),
                 cur, name=name, description=description, type=type, config=config,
             )
             cohorts_svc.add_members(cur, cohort_id, parsed_members)
+            if reading is not None:
+                cohort_sync.apply(cur, cohort_id, reading, expected_config=config)
+            elif failure is not None:
+                cohort_sync.record_failure(cur, cohort_id, failure)
 
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.create",
@@ -993,10 +1068,15 @@ def _members_context(cur, cohort: dict, *, flash: str | None = None, open_form: 
     """Ce que la région des membres affiche : les lignes ignorées, puis les 100 adresses les plus récentes."""
     members = (cohorts_svc.get_ignored_members(cur, cohort["id"])
                + cohorts_svc.get_cohort_members(cur, cohort["id"]))
-    return {"cohort": cohort, "members": members, "flash": flash, "open_form": open_form}
+    context = {"cohort": cohort, "members": members, "exclusions": [], "flash": flash, "open_form": open_form}
+    if cohort["type"] == "keycloak_group":
+        context.update(exclusions=cohorts_svc.list_exclusions(cur, cohort["id"]),
+                       sync=cohort_sync.state(cur, cohort["id"]),
+                       keycloak_configured=keycloak_groups.configured())
+    return context
 
 
-def _members_region(request: Request, cur, cohort_id: int, *, flash: str, open_form: str):
+def _members_region(request: Request, cur, cohort_id: int, *, flash: str | None, open_form: str):
     """Réponse à htmx après un ajout ou un retrait : la région des membres à jour (#208)."""
     context = _members_context(cur, cohorts_svc.get_cohort(cur, cohort_id), flash=flash, open_form=open_form)
     return templates.TemplateResponse(request, "_cohort_members.html", {"request": request, **context})
@@ -1010,14 +1090,39 @@ def _plural(count: int, singular: str, plural: str) -> str:
 @router.post("/cohorts/{cohort_id}")
 @require_admin
 async def cohort_update(request: Request, cohort_id: int, name: str = Form(""),
-                        description: str = Form(""), pattern: str | None = Form(None)):
+                        description: str = Form(""), pattern: str | None = Form(None),
+                        groups: list[str] = Form([]), include_subgroups: str = Form(""),
+                        groups_loaded: str = Form("")):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            new_groups = reading = None
+            cohort = cohorts_svc.get_cohort(cur, cohort_id) if groups_loaded else None
+            # Aucune transaction ne reste ouverte pendant que Keycloak répond.
+            conn.rollback()
+            # Sans le sélecteur dans le formulaire (groups_loaded), les groupes restent ceux de la cohorte.
+            if cohort is not None and cohort["type"] == "keycloak_group":
+                ticked = cohorts_svc.groups_config(
+                    groups, bool(include_subgroups),
+                    followed_by_path={g["path"] for g in cohort["groups"] if not g["id"]})
+                ticked_groups, ticked_subgroups = cohort_rules.keycloak_config(ticked)
+                # Sans l'ordre : le sélecteur range en tête les groupes que Keycloak ne liste plus.
+                same_groups = ({(g["id"], g["path"]) for g in ticked_groups}
+                               == {(g["id"], g["path"]) for g in cohort["groups"]})
+                if not same_groups or ticked_subgroups != cohort["include_subgroups"]:
+                    reading, failure = await _read_ticked_groups(ticked)
+                    if failure is not None:
+                        # Enregistrés sans lecture, les nouveaux groupes laisseraient
+                        # servir les membres des anciens jusqu'au retour de Keycloak.
+                        raise HTTPException(400, "Keycloak n'a pas pu être lu, la cohorte n'est pas "
+                                                 f"modifiée : {failure} Réessayez plus tard.")
+                    new_groups = ticked
             change = cohorts_svc.update_cohort(cur, cohort_id, name=name, description=description,
-                                               pattern=pattern)
+                                               pattern=pattern, groups_config=new_groups)
             if change is None:
                 raise HTTPException(404, "Cohorte non trouvée")
+            if reading is not None:
+                cohort_sync.apply(cur, cohort_id, reading, expected_config=new_groups)
             before, after = change
             actor = getattr(request.state, "admin_session", {})
             audit_log(cur, actor=actor, action="cohort.update",
@@ -1026,10 +1131,13 @@ async def cohort_update(request: Request, cohort_id: int, name: str = Form(""),
                       ip=request.client.host if request.client else None)
             conn.commit()
             if _is_htmx(request):
-                return templates.TemplateResponse(request, "_cohort_header.html", {
-                    "request": request, "cohort": cohorts_svc.get_cohort(cur, cohort_id),
-                    "flash": "Cohorte modifiée.", "oob": True,
-                })
+                context = {"request": request, "cohort": cohorts_svc.get_cohort(cur, cohort_id),
+                           "flash": "Cohorte modifiée.", "oob": True}
+                if reading is not None:
+                    # Changer les groupes change les membres : leur région suit, hors de l'en-tête.
+                    context.update(_members_context(cur, context["cohort"], flash=context["flash"]),
+                                   members_oob=True)
+                return templates.TemplateResponse(request, "_cohort_header.html", context)
         return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
     except HTTPException:
         conn.rollback()
@@ -1059,9 +1167,9 @@ async def cohort_add_members(request: Request, cohort_id: int,
             cohort = cohorts_svc.get_cohort(cur, cohort_id)
             if cohort is None:
                 raise HTTPException(404, "Cohorte non trouvée")
-            # Seule une cohorte manuelle se décide par ses membres : ajoutés à une
-            # autre, ils n'admettraient personne (#187).
-            if cohort["type"] != "manual":
+            # Seule une cohorte à liste de membres se décide par eux : ajoutés à
+            # une autre, ils n'admettraient personne (#187).
+            if cohort["type"] not in cohort_rules.MEMBER_LIST_TYPES:
                 raise HTTPException(409, "Seule une cohorte manuelle reçoit des membres : celle-ci "
                                          "décide de ses membres par sa règle.")
             count = cohorts_svc.add_members(cur, cohort_id, parsed_members)
@@ -1169,6 +1277,90 @@ async def cohort_remove_selected(request: Request, cohort_id: int,
         removed = cohorts_svc.remove_selected(cur, cohort_id, selected)
         return removed, _removed(removed)
     return _remove_members(request, cohort_id, "selection", remove)
+
+
+@router.post("/cohorts/{cohort_id}/exclusions/reinstate")
+@require_admin
+async def cohort_reinstate(request: Request, cohort_id: int,
+                           selected: list[str] | None = Form(None)):
+    from starlette.concurrency import run_in_threadpool
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            if cohorts_svc.get_cohort(cur, cohort_id) is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            count = cohorts_svc.reinstate(cur, cohort_id, selected)
+            actor = getattr(request.state, "admin_session", {})
+            audit_log(cur, actor=actor, action="cohort.reinstate_members",
+                      resource_type="cohort", resource_id=str(cohort_id),
+                      payload={"reinstated": count},
+                      ip=request.client.host if request.client else None)
+            conn.commit()
+            flash = _plural(count, "adresse réintégrée.", "adresses réintégrées.")
+            # Une adresse que Keycloak apporte ne revient qu'à une lecture : la faire tout de suite.
+            if keycloak_groups.configured():
+                read = await run_in_threadpool(cohort_sync.sync_cohort, conn, cohort_id)
+                if read["status"] == "failed":
+                    flash += (" Les adresses que Keycloak apporte reviendront à la prochaine lecture : "
+                              + read["error"])
+            if _is_htmx(request):
+                return _members_region(request, cur, cohort_id, flash=flash, open_form="exclusions")
+        return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except cohorts_svc.CohortError as e:
+        conn.rollback()
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        conn.rollback()
+        logger.error("cohort reinstatement failed: %s", e)
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
+
+
+@router.post("/cohorts/{cohort_id}/sync")
+@require_admin
+async def cohort_sync_now(request: Request, cohort_id: int):
+    """Relit tout de suite les groupes de la cohorte dans Keycloak, sans attendre la lecture périodique."""
+    from starlette.concurrency import run_in_threadpool
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cohort = cohorts_svc.get_cohort(cur, cohort_id)
+            if cohort is None:
+                raise HTTPException(404, "Cohorte non trouvée")
+            if cohort["type"] != "keycloak_group":
+                raise HTTPException(409, "Seule une cohorte Keycloak se synchronise.")
+            if not cohort["groups"]:
+                raise HTTPException(409, "Cette cohorte ne suit aucun groupe : cochez d'abord ses groupes.")
+            if not keycloak_groups.configured():
+                raise HTTPException(409, "Le compte de service Keycloak n'est pas configuré sur ce déploiement.")
+            read = await run_in_threadpool(cohort_sync.sync_cohort, conn, cohort_id)
+            flash = None
+            if read["status"] == "done":
+                actor = getattr(request.state, "admin_session", {})
+                audit_log(cur, actor=actor, action="cohort.sync",
+                          resource_type="cohort", resource_id=str(cohort_id),
+                          payload={"entered": read["entered"], "left": read["left"], "missing": read["missing"]},
+                          ip=request.client.host if request.client else None)
+                conn.commit()
+                flash = (f"Synchronisée : {_plural(read['entered'], 'entrée', 'entrées')}, "
+                         f"{_plural(read['left'], 'sortie', 'sorties')}.")
+            # Un échec n'a pas de message à part : l'état de lecture, dans la région, le dit avec sa date.
+            if _is_htmx(request):
+                return _members_region(request, cur, cohort_id, flash=flash, open_form="sync")
+        return RedirectResponse(f"/admin/cohorts/{cohort_id}", status_code=303)
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.error("cohort sync failed: %s", e)
+        raise HTTPException(400, str(e)) from e
+    finally:
+        conn.close()
 
 
 @router.delete("/cohorts/{cohort_id}")
@@ -3107,7 +3299,8 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
             cohort_list = cohorts_svc.list_targetable_cohorts(cur2)
             # Deployments for this plugin
             cur2.execute("""
-                SELECT c.*, pv.version, co.name AS cohort_name, co.type AS cohort_type
+                SELECT c.*, pv.version, co.name AS cohort_name, co.type AS cohort_type,
+                       co.config AS cohort_config
                 FROM campaigns c
                 LEFT JOIN plugin_versions pv ON pv.id = c.version_id
                 LEFT JOIN cohorts co ON co.id = c.target_cohort_id
@@ -3127,6 +3320,9 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
                         "restart_required": bool(d.get("restart_required")),
                         "cohort_id": d.get("target_cohort_id"), "cohort_name": d.get("cohort_name"),
                         "cohort_type": d.get("cohort_type"),
+                        "cohort_lists_members": d.get("cohort_type") in cohort_rules.MEMBER_LIST_TYPES,
+                        "cohort_incomplete": cohort_rules.incomplete_reason(d.get("cohort_type"),
+                                                                            d.get("cohort_config")),
                         "fixed_percent": update_rules.fixed_stage_percent(d.get("rollout_config")),
                     })
             # Add progress_pct
@@ -3449,8 +3645,9 @@ async def catalog_version_invite(request: Request, plugin_id: int, version_id: i
 
     Leur plugin passera sur cette version à son prochain démarrage. La cohorte
     est celle de la campagne d'expérimentation active de la version ; une
-    cohorte qui n'est pas une liste de personnes (pourcentage, motif d'adresse,
-    groupe Keycloak) n'est pas acceptée : ses membres ne sont pas lus.
+    cohorte qui n'est pas une liste de personnes (pourcentage, motif d'adresse)
+    n'est pas acceptée : ses membres ne sont pas lus. Sur une cohorte Keycloak,
+    l'adresse est ajoutée à la main.
     """
     addresses = [e.strip().lower() for e in re.split(r"[\s,;]+", emails or "") if e.strip()]
     invalid = [e for e in addresses if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", e)]
@@ -3461,7 +3658,7 @@ async def catalog_version_invite(request: Request, plugin_id: int, version_id: i
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT c.id, c.target_cohort_id, co.type
+                SELECT c.id, c.target_cohort_id, co.type, co.config
                 FROM campaigns c JOIN cohorts co ON co.id = c.target_cohort_id
                 WHERE c.plugin_id = %s AND c.version_id = %s AND c.status = 'active'
                   AND COALESCE(c.is_experiment, false)
@@ -3471,14 +3668,18 @@ async def catalog_version_invite(request: Request, plugin_id: int, version_id: i
             if not row:
                 raise HTTPException(409, "Cette version n'a pas de campagne d'essai active sur une cohorte : "
                                          "créez-la d'abord, ou envoyez le lien d'essai.")
-            campaign_id, cohort_id, cohort_type = row
-            # Seule une cohorte « manuelle » se lit dans la liste de ses membres. Y
-            # ajouter quelqu'un pour un autre type (pourcentage, motif d'adresse,
-            # groupe Keycloak) n'aurait aucun effet, et l'écran dirait le contraire.
-            if cohort_type != "manual":
+            campaign_id, cohort_id, cohort_type, cohort_config = row
+            # Seules les cohortes manuelles et Keycloak se lisent dans la liste de
+            # leurs membres. Y ajouter quelqu'un pour un autre type (pourcentage,
+            # motif d'adresse) n'aurait aucun effet, et l'écran dirait le contraire.
+            if cohort_type not in cohort_rules.MEMBER_LIST_TYPES:
                 raise HTTPException(409, "La cohorte de cet essai n'est pas une liste de personnes "
                                          f"(type « {cohort_type} ») : on n'y ajoute personne nommément. "
                                          "Envoyez le lien d'essai, ou changez la règle de la cohorte.")
+            incomplete = cohort_rules.incomplete_reason(cohort_type, cohort_config)
+            if incomplete:
+                raise HTTPException(409, f"La cohorte de cet essai est incomplète ({incomplete}) : elle n'admet "
+                                         "personne. Complétez-la sur l'écran Cohortes, ou envoyez le lien d'essai.")
             added = cohorts_svc.add_members(cur, cohort_id, [("email", e) for e in addresses])
             audit_log(cur, actor=getattr(request.state, "admin_session", {}),
                       action="version.invite", resource_type="plugin_version",
