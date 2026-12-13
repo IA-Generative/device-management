@@ -104,7 +104,9 @@ print(f['id'] if f else '')" "$slug")"
   unset JETON
   case "$CODE" in
     303) echo "Campagne créée pour $slug (fiche $ID)." ;;
-    400) echo "Refus du DM : $(cat /tmp/campagne-$$.txt)" ;;
+    400) echo "Refus du DM : $(cat /tmp/campagne-$$.txt)"
+         echo "  « pas de version générale » : la fiche n'en a désigné aucune (le catalogue public affiche alors"
+         echo "  la dernière publiée, par repli). La désigner dans l'admin, fiche du plug-in, puis rejouer." ;;
     *) echo "Réponse inattendue ($CODE) : $(head -c 300 /tmp/campagne-$$.txt)" >&2; rm -f /tmp/campagne-$$.txt; exit 1 ;;
   esac
   rm -f /tmp/campagne-$$.txt

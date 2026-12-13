@@ -56,6 +56,13 @@ Le script s'exécute avec les droits de l'API du DM (`kubectl exec` dans son pod
 service dans ce pod, sans l'afficher. Il faut donc pouvoir faire `kubectl exec` : c'est le cas sur
 l'intégration, pas en production.
 
+### La campagne est refusée : « Ce plugin n'a pas de version générale »
+
+Rencontré sur l'intégration le 13/12/2026 pour `pablo`. Le catalogue public affichait pourtant une
+`general_version` : c'est un repli sur la dernière version publiée quand la fiche n'en a désigné aucune.
+La campagne, elle, exige une version générale désignée. La désigner dans l'admin (fiche du plug-in,
+version voulue, « définir comme générale »), ou à l'envoi du paquet, puis rejouer `--campagne-generale`.
+
 ## Vérifier après
 
 Rejouer les trois lectures du début. Attendu : `update.xml` en 200 avec le bon `identifier` ; la fiche
