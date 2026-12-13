@@ -215,10 +215,16 @@ def lire_accuse(corps: bytes) -> dict:
         raise HTTPException(status_code=400, detail="JSON attendu.") from e
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="Objet JSON attendu.")
-    n = repere(data.get("n") if isinstance(data.get("n"), str) else None)
+    brut = data.get("n")
     route, etat, version = data.get("route"), data.get("etat"), data.get("version", "")
-    if n is None:
-        raise HTTPException(status_code=400, detail="Repère n : 8 caractères hexadécimaux.")
+    # Lien sans repère valide : la page est servie sans repère, l'accusé est accepté sans
+    # repère (chaîne vide ou champ absent). Un repère présent mais mal formé est refusé.
+    if brut is None or (isinstance(brut, str) and not brut.strip()):
+        n = None
+    else:
+        n = repere(brut) if isinstance(brut, str) else None
+        if n is None:
+            raise HTTPException(status_code=400, detail="Repère n : 8 caractères hexadécimaux, ou vide.")
     if route not in ROUTES:
         raise HTTPException(status_code=400, detail="route : alias ou etranger.")
     if etat not in ETATS:
