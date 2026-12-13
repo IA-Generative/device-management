@@ -26,6 +26,8 @@ Toute autre adresse sous `/aiguillage/` répond 404.
 - Repère `n` : 8 caractères hexadécimaux tirés au sort par le courrielleur à chaque lien. S'il est
   mal formé, la page est servie quand même, mais sans repère.
 - Accusé : `etat` vaut `recu` ou `eteinte` (extension présente, pré-remplissage non configuré).
+  - `n` vide ou absent : accepté et compté sans repère, comme la page ; un `n` présent mais mal
+    formé est refusé (400).
   - Corps de 1 Kio au plus. Le champ `version` fait 60 caractères au plus.
   - Sans authentification.
   - Limite de débit : 30 accusés par minute et par adresse, propre à chaque réplica.
