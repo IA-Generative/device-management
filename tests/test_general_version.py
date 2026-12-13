@@ -122,10 +122,40 @@ def test_update_xml_version_param_confirms_exactly_that_version(mod):
     assert href.endswith(f"/catalog/{SLUG}/download/{SLUG}-1.3.0-rc1.oxt")
 
 
-def test_update_xml_unknown_requested_version_is_404(mod):
-    with patch.object(mod, "_servable_version", return_value=None):
+def test_update_xml_unknown_requested_version_announces_itself_without_download(mod):
+    """Version du poste absente du catalogue (poste en avance, paquet hors DM) :
+    200 qui annonce cette version même, sans binaire (issue #273). Un 404
+    s'affichait chez l'agent en boîte « Erreur … n'existe pas »."""
+    with patch.object(mod, "_servable_version", return_value=None), \
+         patch.object(mod, "_general_version") as gv:
         res, _ = _client_get(mod, f"/catalog/{SLUG}/update.xml?version=9.9.9",
                              {"extension_id FROM plugins": [PLUGIN_ROW]})
+    assert res.status_code == 200, res.text
+    assert not gv.called, "la générale ne doit jamais être annoncée à la place"
+    root = ET.fromstring(res.content)
+    assert root.find("u:identifier", NS).get("value") == PLUGIN_ROW[2]
+    assert root.find("u:version", NS).get("value") == "9.9.9"
+    assert root.find("u:update-download", NS) is None, "aucun binaire à proposer"
+
+
+def test_update_xml_unknown_requested_prerelease_keeps_its_numeric_form(mod):
+    """Même écriture que celle du description.xml installé : sinon LibreOffice
+    verrait une différence et proposerait une « mise à jour »."""
+    with patch.object(mod, "_servable_version", return_value=None):
+        res, _ = _client_get(mod, f"/catalog/{SLUG}/update.xml?version=0.24.0-rc.324",
+                             {"extension_id FROM plugins": [PLUGIN_ROW]})
+    assert res.status_code == 200, res.text
+    announced = ET.fromstring(res.content).find("u:version", NS).get("value")
+    assert announced == (mod._libreoffice_numeric_version("0.24.0-rc.324") or "0.24.0-rc.324")
+    assert announced != "0.24.0-rc.324"
+
+
+def test_update_xml_unknown_requested_version_still_404_without_extension_id(mod):
+    """Une vraie erreur de configuration reste visible."""
+    row = PLUGIN_ROW[:2] + (None,) + PLUGIN_ROW[3:]
+    with patch.object(mod, "_servable_version", return_value=None):
+        res, _ = _client_get(mod, f"/catalog/{SLUG}/update.xml?version=9.9.9",
+                             {"extension_id FROM plugins": [row]})
     assert res.status_code == 404
 
 
