@@ -204,6 +204,12 @@ from .addins import router as _addins_router  # noqa: E402
 
 app.include_router(_addins_router)
 
+# ---- Aiguillage (issue #272) : page « extension absente » sans script, accusé de l'extension.
+from .aiguillage import PREFIX as _AIGUILLAGE_PREFIX  # noqa: E402
+from .aiguillage import router as _aiguillage_router  # noqa: E402
+
+app.include_router(_aiguillage_router)
+
 # ---- Admin UI router (Jinja2 + HTMX, no external JS build)
 if _RUNTIME_MODE in ("admin", "all"):
     from fastapi.staticfiles import StaticFiles
@@ -309,7 +315,9 @@ async def security_headers(request: Request, call_next):
     if not request.url.path.startswith(_ADDIN_WORD_PREFIX):
         response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    # Page d'aiguillage : elle pose elle-même `no-referrer`, à ne pas affaiblir ici.
+    if not request.url.path.startswith(_AIGUILLAGE_PREFIX):
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     if request.url.path.startswith("/admin"):
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
@@ -2910,6 +2918,16 @@ def metrics():
             lines.append(llm_text)
     except Exception:
         logger.debug("llm metrics render failed", exc_info=True)
+
+    # Aiguillage (issue #272) : pages, accusés, échecs sur 24 h (calculés en base).
+    try:
+        from . import aiguillage as _aiguillage
+
+        aiguillage_text = _aiguillage.render().strip()
+        if aiguillage_text:
+            lines.append(aiguillage_text)
+    except Exception:
+        logger.debug("aiguillage metrics render failed", exc_info=True)
 
     return Response(
         content="\n".join(lines) + "\n",
