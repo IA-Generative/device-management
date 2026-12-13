@@ -9,6 +9,7 @@ production comprise, avant d'annoncer qu'un plug-in « se met à jour tout seul 
 | `GET /catalog/<slug>/update.xml` répond 404 « Identifiant d'extension non renseigné » ; LibreOffice ne trouve jamais de mise à jour par son gestionnaire d'extensions | `extension_id` vide sur la fiche | `--extension-id <slug>=<identifiant>` |
 | La fiche d'un paquet Thunderbird 31 est rangée `libreoffice` : hôte affiché « LibreOffice », extension `.oxt` proposée au téléchargement, réponse parasite au flux LibreOffice | `device_type` faux, qu'aucune route ne modifie | `--type <slug>=pablo` |
 | `/config/<slug>/config.json` rend `update: null` à un poste en retard, alors que la fiche a une version générale | aucune campagne active : la version générale n'alimente que les flux natifs | `--campagne-generale <slug>` |
+| la campagne est refusée, « pas de version générale », alors que le catalogue public en affiche une | aucune version générale désignée : le catalogue public replie sur la dernière publiée | `--version-generale <slug>=<version>` |
 
 ## Contrôler, sans rien écrire
 
@@ -60,8 +61,16 @@ l'intégration, pas en production.
 
 Rencontré sur l'intégration le 13/12/2026 pour `pablo`. Le catalogue public affichait pourtant une
 `general_version` : c'est un repli sur la dernière version publiée quand la fiche n'en a désigné aucune.
-La campagne, elle, exige une version générale désignée. La désigner dans l'admin (fiche du plug-in,
-version voulue, « définir comme générale »), ou à l'envoi du paquet, puis rejouer `--campagne-generale`.
+La campagne, elle, exige une version générale désignée. Le relevé du script le montre sans ambiguïté :
+`version_generale_id` vide, et `dernieres_versions` avec, pour chacune, son statut et si le DM héberge
+son binaire. Désigner la version, puis ouvrir la campagne :
+
+```bash
+scripts/k8s/corriger-fiches-catalogue.sh --appliquer --version-generale pablo=0.24.0-rc.252 --campagne-generale pablo
+```
+
+Le DM refuse de désigner une version en brouillon ou retirée, et une campagne ne peut servir qu'une
+version dont il héberge le binaire (`binaire_heberge`).
 
 ## Vérifier après
 
@@ -94,7 +103,8 @@ pas tel quel. Les mêmes corrections s'y font par trois voies, une par correctio
    `scripts/k8s/corriger_fiches_catalogue.py` : d'abord `prevoir device_type:<slug>=<type>`, relire ce
    qu'il annonce avec le responsable du DM, puis `appliquer` avec les mêmes arguments. Avant, relever
    l'état par `lire <slug>` et le garder : c'est le retour arrière.
-4. **Campagne de la version générale** : bouton de la fiche dans l'admin, onglet Déploiements, ou
-   `POST /admin/catalog/<id>/general-campaign` avec le jeton de service.
+4. **Version générale et campagne** : dans l'admin, fiche du plug-in (désigner la version, puis bouton de
+   campagne de l'onglet Déploiements), ou les routes `POST /admin/catalog/<id>/general-version`
+   (formulaire `version_id=<identifiant de la ligne de version>`) puis `…/general-campaign`, avec le jeton de service.
 5. **Vérifier** : rejouer les lectures, puis le test de mise à jour de bout en bout du plug-in concerné
    (pour l'extension navigateur : `scripts/verif-installation/verifier-maj.sh` du dépôt IAssistant-Direct).

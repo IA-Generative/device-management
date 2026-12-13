@@ -32,7 +32,16 @@ def fiche(cur, slug):
     paquets = {t: n for t, n in cur.fetchall()}
     cur.execute("SELECT status, COUNT(*) FROM campaigns WHERE plugin_id = %s GROUP BY status ORDER BY 1", (ident,))
     campagnes = {s: n for s, n in cur.fetchall()}
+    # La version générale DÉSIGNÉE : le catalogue public, lui, replie sur la dernière publiée quand il n'y en
+    # a pas, et affiche alors une « générale » qui n'existe pas.
+    cur.execute("SELECT general_version_id FROM plugins WHERE id = %s", (ident,))
+    generale = cur.fetchone()[0]
+    cur.execute("SELECT id, version, status, distribution_mode, artifact_id IS NOT NULL FROM plugin_versions "
+                "WHERE plugin_id = %s ORDER BY id DESC LIMIT 8", (ident,))
+    versions = [{"id": i, "version": v, "statut": st, "mode": m, "binaire_heberge": b, "generale": i == generale}
+                for i, v, st, m, b in cur.fetchall()]
     return {"id": ident, "slug": slug, "device_type": type_, "extension_id": ext,
+            "version_generale_id": generale, "dernieres_versions": versions,
             "paquets_par_type": paquets, "campagnes_par_etat": campagnes}
 
 
