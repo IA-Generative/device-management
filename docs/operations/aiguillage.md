@@ -16,7 +16,12 @@ une trace.
 Toute autre adresse sous `/aiguillage/` répond 404.
 
 - Les identités restent après le `#` : un navigateur n'envoie jamais cette partie au serveur.
-- La page ne contient aucun script et ne charge aucune ressource. En-têtes :
+- La page dit que l'extension IAssistant-Direct n'est pas encore installée dans ce navigateur,
+  propose un bouton « Installer l'extension » vers la fiche du catalogue, et explique quoi faire
+  si elle est installée dans un autre navigateur. Même texte pour les deux adresses ; mode
+  sombre suivi, mise en page adaptée au mobile.
+- La page ne contient aucun script et ne charge aucune ressource (icônes en SVG dans la page).
+  En-têtes :
   - `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'` ;
   - `Referrer-Policy: no-referrer` ;
   - `Cache-Control: no-store` ;

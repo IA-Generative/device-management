@@ -50,6 +50,15 @@ def test_la_page_est_servie_sans_script_avec_ses_en_tetes(client, route):
     assert f'href="{base}/catalog/iassistant-direct-browser"' in page
 
 
+@pytest.mark.parametrize("route", ["alias", "etranger"])
+def test_la_page_dit_que_l_extension_n_est_pas_encore_installee(client, route):
+    page = client.get(f"/aiguillage/{route}").text
+    assert "n'a pas encore été installée dans ce navigateur" in page
+    assert "faciliter l'utilisation de vos" in page
+    assert "Installer l'extension" in page
+    assert "autre navigateur" in page
+
+
 def test_la_page_ne_charge_aucune_ressource(client):
     page = client.get("/aiguillage/alias").text.lower()
     for motif in ("<img", "<link", "<iframe", "src=", "@import", "url("):
