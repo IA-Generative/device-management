@@ -664,6 +664,23 @@ def test_hand_addition_to_a_keycloak_cohort(base, conn, keycloak):
                                       "dora@example.org": "manual"}
 
 
+def test_trial_invite_adds_by_hand_to_a_keycloak_cohort(base, conn, keycloak):
+    cohort = _read_cohort(base, conn)
+    assert base.upload("1.0.0", target_mode="existing", cohort_id=str(cohort)).status_code == 303
+    base.sql("UPDATE campaigns SET is_experiment = true WHERE target_cohort_id = %s", (cohort,))
+    [(version_id,)] = base.sql("SELECT version_id FROM campaigns WHERE target_cohort_id = %s", (cohort,))
+    base.sql("UPDATE plugin_versions SET status = 'experimental' WHERE id = %s", (version_id,))
+    invite = f"/admin/catalog/{base.plugin_id}/versions/{version_id}/invite"
+
+    page = _page(base, f"/admin/catalog/{base.plugin_id}?tab=versions")
+    res = _post(base, invite, {"emails": "dora@example.org"})
+
+    assert f'action="{invite}"' in page
+    assert res.status_code == 303, res.text
+    assert _members(base, cohort)["dora@example.org"] == "manual"
+    assert base.config_update("0.9.0", email="dora@example.org")["target_version"] == "1.0.0"
+
+
 @pytest.mark.parametrize("function, argument", [
     # alice vient de Keycloak : l'ajouter à la main en ferait une adresse « ajoutée à la main ».
     ("add_members", [("email", "alice@example.org")]),

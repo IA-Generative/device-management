@@ -3319,6 +3319,7 @@ async def catalog_plugin_detail(request: Request, plugin_id: int, tab: str = "ve
                         "restart_required": bool(d.get("restart_required")),
                         "cohort_id": d.get("target_cohort_id"), "cohort_name": d.get("cohort_name"),
                         "cohort_type": d.get("cohort_type"),
+                        "cohort_lists_members": d.get("cohort_type") in cohort_rules.MEMBER_LIST_TYPES,
                         "fixed_percent": update_rules.fixed_stage_percent(d.get("rollout_config")),
                     })
             # Add progress_pct
@@ -3641,8 +3642,9 @@ async def catalog_version_invite(request: Request, plugin_id: int, version_id: i
 
     Leur plugin passera sur cette version à son prochain démarrage. La cohorte
     est celle de la campagne d'expérimentation active de la version ; une
-    cohorte qui n'est pas une liste de personnes (pourcentage, motif d'adresse,
-    groupe Keycloak) n'est pas acceptée : ses membres ne sont pas lus.
+    cohorte qui n'est pas une liste de personnes (pourcentage, motif d'adresse)
+    n'est pas acceptée : ses membres ne sont pas lus. Sur une cohorte Keycloak,
+    l'adresse est ajoutée à la main.
     """
     addresses = [e.strip().lower() for e in re.split(r"[\s,;]+", emails or "") if e.strip()]
     invalid = [e for e in addresses if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", e)]
@@ -3664,10 +3666,10 @@ async def catalog_version_invite(request: Request, plugin_id: int, version_id: i
                 raise HTTPException(409, "Cette version n'a pas de campagne d'essai active sur une cohorte : "
                                          "créez-la d'abord, ou envoyez le lien d'essai.")
             campaign_id, cohort_id, cohort_type = row
-            # Seule une cohorte « manuelle » se lit dans la liste de ses membres. Y
-            # ajouter quelqu'un pour un autre type (pourcentage, motif d'adresse,
-            # groupe Keycloak) n'aurait aucun effet, et l'écran dirait le contraire.
-            if cohort_type != "manual":
+            # Seules les cohortes manuelles et Keycloak se lisent dans la liste de
+            # leurs membres. Y ajouter quelqu'un pour un autre type (pourcentage,
+            # motif d'adresse) n'aurait aucun effet, et l'écran dirait le contraire.
+            if cohort_type not in cohort_rules.MEMBER_LIST_TYPES:
                 raise HTTPException(409, "La cohorte de cet essai n'est pas une liste de personnes "
                                          f"(type « {cohort_type} ») : on n'y ajoute personne nommément. "
                                          "Envoyez le lien d'essai, ou changez la règle de la cohorte.")
