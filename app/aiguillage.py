@@ -125,37 +125,79 @@ def _enregistrer(evenement: str, route: str, n: str | None, *, etat: str | None 
         logger.warning("aiguillage : %s non enregistré en base", evenement, exc_info=True)
 
 
-def _page(route: str) -> str:
+def _page() -> str:
     base = str(runtime_config.cfg("PUBLIC_BASE_URL", "") or "").strip().rstrip("/")
     fiche = str(runtime_config.cfg("DM_AIGUILLAGE_FICHE", "") or "").strip() or "iassistant-direct-browser"
     lien = html.escape(f"{base}/catalog/{fiche}", quote=True)
-    quoi = "les identités" if route == "alias" else "le numéro"
+    # Page statique : ni script, ni ressource chargée (icônes en SVG dans la page), CSS en ligne.
     return f"""<!DOCTYPE html>
 <html lang="fr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Extension IAssistant-Direct absente</title>
+<title>IAssistant-Direct n'est pas installée dans ce navigateur</title>
 <style>
-body {{ font-family: system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem;
-       line-height: 1.5; color: #161616; }}
-h1 {{ font-size: 1.4rem; }}
-li {{ margin: .4rem 0; }}
+:root {{ --bleu: #000091; --bleu-survol: #1212ff; --fond: #f5f5fe; --carte: #fff; --texte: #161616;
+        --doux: #555; --filet: #e3e3fd; --encart: #f6f6f6; }}
+@media (prefers-color-scheme: dark) {{
+  :root {{ --bleu: #8585f6; --bleu-survol: #b1b1f9; --fond: #161616; --carte: #1e1e1e; --texte: #f0f0f0;
+          --doux: #b5b5b5; --filet: #2a2a3a; --encart: #262626; }}
+}}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+       padding: 2rem 1rem; background: var(--fond); color: var(--texte);
+       font: 1rem/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }}
+main {{ width: 100%; max-width: 38rem; background: var(--carte); border-radius: 12px;
+       border-top: 6px solid var(--bleu); box-shadow: 0 6px 24px rgba(0, 0, 145, .08); padding: 2.5rem 2.25rem 2rem; }}
+.icone {{ width: 56px; height: 56px; border-radius: 14px; background: var(--fond); display: flex;
+         align-items: center; justify-content: center; margin-bottom: 1.25rem; }}
+.icone svg {{ width: 30px; height: 30px; stroke: var(--bleu); }}
+.produit {{ margin: 0 0 .35rem; font-size: .8rem; font-weight: 700; letter-spacing: .06em;
+           text-transform: uppercase; color: var(--bleu); }}
+h1 {{ margin: 0 0 1rem; font-size: 1.6rem; line-height: 1.25; }}
+.chapo {{ margin: 0 0 1.75rem; font-size: 1.075rem; }}
+.bouton {{ display: inline-flex; align-items: center; gap: .5rem; padding: .8rem 1.4rem; border-radius: 6px;
+          background: var(--bleu); color: #fff; font-weight: 600; text-decoration: none; }}
+.bouton:hover, .bouton:focus-visible {{ background: var(--bleu-survol); }}
+.bouton:focus-visible {{ outline: 3px solid var(--bleu-survol); outline-offset: 3px; }}
+@media (prefers-color-scheme: dark) {{ .bouton {{ color: #161616; }} }}
+.bouton svg {{ width: 18px; height: 18px; stroke: currentColor; }}
+.encart {{ margin-top: 2rem; padding: 1rem 1.25rem; border-radius: 8px; background: var(--encart); }}
+.encart h2 {{ margin: 0 0 .35rem; font-size: 1rem; }}
+.encart p {{ margin: 0; color: var(--doux); font-size: .95rem; }}
+.pied {{ margin: 1.75rem 0 0; padding-top: 1rem; border-top: 1px solid var(--filet); display: flex; gap: .5rem;
+        align-items: flex-start; color: var(--doux); font-size: .85rem; }}
+.pied svg {{ flex: none; width: 16px; height: 16px; margin-top: .15rem; stroke: var(--doux); }}
+@media (max-width: 30rem) {{ main {{ padding: 2rem 1.25rem 1.5rem; }} h1 {{ font-size: 1.35rem; }} .bouton {{ width: 100%; justify-content: center; }} }}
 </style>
 </head>
 <body>
-<h1>L'extension IAssistant-Direct n'a pas pris ce lien en charge</h1>
-<p>Votre messagerie a voulu transmettre {quoi} à l'extension IAssistant-Direct, mais ce
-navigateur ne l'a pas reçu : l'extension n'y est pas installée, ou elle n'est pas à jour.</p>
-<ul>
-<li>Si l'extension est installée dans un <strong>autre navigateur</strong>, rouvrez le lien depuis
-votre messagerie après avoir fait de ce navigateur votre navigateur par défaut, ou copiez
-l'adresse complète de cette page dans ce navigateur.</li>
-<li>Sinon, installez ou mettez à jour l'extension depuis
-<a href="{lien}">sa fiche du catalogue</a>.</li>
-</ul>
-<p>Aucune donnée de cette adresse n'a été transmise au serveur.</p>
+<main>
+  <div class="icone" aria-hidden="true">
+    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M10 3.5a2 2 0 1 1 4 0V5h3a2 2 0 0 1 2 2v3h-1.5a2 2 0 1 0 0 4H19v3a2 2 0 0 1-2 2h-3v-1.5a2 2 0 1 0-4 0V19H7a2 2 0 0 1-2-2v-3h1.5a2 2 0 1 0 0-4H5V7a2 2 0 0 1 2-2h3z"/>
+    </svg>
+  </div>
+  <p class="produit">IAssistant-Direct</p>
+  <h1>L'extension n'est pas encore installée dans ce navigateur</h1>
+  <p class="chapo">L'extension IAssistant-Direct, qui vous permet de faciliter l'utilisation de vos
+  applications, n'a pas encore été installée dans ce navigateur. Installez-la, puis rouvrez le lien
+  depuis votre messagerie.</p>
+  <a class="bouton" href="{lien}">
+    <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M5 19h14"/></svg>
+    Installer l'extension
+  </a>
+  <div class="encart">
+    <h2>Elle est déjà installée dans un autre navigateur ?</h2>
+    <p>Faites de ce navigateur votre navigateur par défaut, puis rouvrez le lien depuis votre
+    messagerie. Vous pouvez aussi copier l'adresse complète de cette page dans ce navigateur.</p>
+  </div>
+  <p class="pied">
+    <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+    Aucune donnée de cette adresse n'a été transmise au serveur.
+  </p>
+</main>
 </body>
 </html>
 """
@@ -174,7 +216,7 @@ def aiguillage_page(route: str, request: Request, n: str | None = None) -> HTMLR
                             "navigateur": nav}, ensure_ascii=False))
     _enregistrer("page", route, rep, nav=nav)
     _entretien()
-    return HTMLResponse(_page(route), headers=PAGE_HEADERS)
+    return HTMLResponse(_page(), headers=PAGE_HEADERS)
 
 
 # ── Accusé de l'extension ──────────────────────────────────────────────────
@@ -215,10 +257,16 @@ def lire_accuse(corps: bytes) -> dict:
         raise HTTPException(status_code=400, detail="JSON attendu.") from e
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="Objet JSON attendu.")
-    n = repere(data.get("n") if isinstance(data.get("n"), str) else None)
+    brut = data.get("n")
     route, etat, version = data.get("route"), data.get("etat"), data.get("version", "")
-    if n is None:
-        raise HTTPException(status_code=400, detail="Repère n : 8 caractères hexadécimaux.")
+    # Lien sans repère valide : la page est servie sans repère, l'accusé est accepté sans
+    # repère (chaîne vide ou champ absent). Un repère présent mais mal formé est refusé.
+    if brut is None or (isinstance(brut, str) and not brut.strip()):
+        n = None
+    else:
+        n = repere(brut) if isinstance(brut, str) else None
+        if n is None:
+            raise HTTPException(status_code=400, detail="Repère n : 8 caractères hexadécimaux, ou vide.")
     if route not in ROUTES:
         raise HTTPException(status_code=400, detail="route : alias ou etranger.")
     if etat not in ETATS:

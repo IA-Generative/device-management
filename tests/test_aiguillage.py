@@ -50,6 +50,15 @@ def test_la_page_est_servie_sans_script_avec_ses_en_tetes(client, route):
     assert f'href="{base}/catalog/iassistant-direct-browser"' in page
 
 
+@pytest.mark.parametrize("route", ["alias", "etranger"])
+def test_la_page_dit_que_l_extension_n_est_pas_encore_installee(client, route):
+    page = client.get(f"/aiguillage/{route}").text
+    assert "n'a pas encore été installée dans ce navigateur" in page
+    assert "faciliter l'utilisation de vos" in page
+    assert "Installer l'extension" in page
+    assert "autre navigateur" in page
+
+
 def test_la_page_ne_charge_aucune_ressource(client):
     page = client.get("/aiguillage/alias").text.lower()
     for motif in ("<img", "<link", "<iframe", "src=", "@import", "url("):
@@ -107,11 +116,19 @@ def test_l_accuse_valide_repond_204_et_s_enregistre(mod, client):
 
 
 @pytest.mark.parametrize("champs", [
-    {"n": "pasbon"}, {"n": None}, {"route": "autre"}, {"etat": "ok"},
+    {"n": "pasbon"}, {"n": 12}, {"route": "autre"}, {"etat": "ok"},
     {"version": "x" * 61}, {"version": 12},
 ])
 def test_un_accuse_invalide_est_refuse(client, champs):
     assert client.post("/aiguillage/recu", json=_accuse(**champs)).status_code == 400
+
+
+@pytest.mark.parametrize("vide", ["", "  ", None])
+def test_un_accuse_sans_repere_est_accepte_et_compte_sans_repere(mod, client, vide):
+    """L'extension envoie n: "" quand le lien n'en portait pas : comme la page, compté sans n."""
+    _, _, enregistres = mod
+    assert client.post("/aiguillage/recu", json=_accuse(n=vide)).status_code == 204
+    assert enregistres[-1][0] == ("recu", "alias", None)
 
 
 def test_un_accuse_qui_n_est_pas_un_objet_est_refuse(client):
