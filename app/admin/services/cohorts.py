@@ -70,6 +70,25 @@ def get_cohort_members(cur, cohort_id: int, limit: int = 100,
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
 
 
+MEMBERS_PER_PAGE = 100
+
+
+def members_page(cur, cohort_id: int, page: int = 1) -> dict:
+    """Une page des adresses membres, et où elle se place dans la liste.
+
+    Un numéro hors limites donne la page existante la plus proche.
+    """
+    cur.execute("SELECT count(*) FROM cohort_members WHERE cohort_id = %s AND identifier_type = 'email'",
+                (cohort_id,))
+    total = cur.fetchone()[0]
+    last_page = max(1, -(-total // MEMBERS_PER_PAGE))
+    page = min(max(page, 1), last_page)
+    offset = (page - 1) * MEMBERS_PER_PAGE
+    members = get_cohort_members(cur, cohort_id, MEMBERS_PER_PAGE, offset)
+    return {"members": members, "page": page, "last_page": last_page, "total": total,
+            "first": offset + 1, "last": offset + len(members)}
+
+
 def get_ignored_members(cur, cohort_id: int) -> list[dict]:
     """Les membres désignés par un identifiant d'installation, qui n'admettent personne.
 

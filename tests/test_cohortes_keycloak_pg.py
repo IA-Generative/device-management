@@ -18,7 +18,17 @@ import httpx
 import pytest
 
 from tests.keycloak_utils import CLIENT_SECRET, FakeKeycloak, group_id, set_setting
-from tests.test_cohortes_admin_pg import _audit, _detail, _edit, _htmx, _insert, _missing_id, _post, _row
+from tests.test_cohortes_admin_pg import (
+    _audit,
+    _detail,
+    _edit,
+    _htmx,
+    _insert,
+    _missing_id,
+    _pages_line,
+    _post,
+    _row,
+)
 from tests.test_cohortes_pg import (  # noqa: F401 — fixtures pytest
     _ALICE,
     _add_members,
@@ -814,7 +824,19 @@ def test_page_counts_every_member_beyond_the_addresses_it_lists(base, conn, keyc
 
     assert "Membres (120)" in html
     assert html.count('name="selected" value="email:') == 100
-    assert "Seules les adresses les plus récentes sont affichées." in html
+    assert "1 à 100 sur 120 adresses" in html
+
+
+def test_sync_and_reinstatement_answer_the_first_page(base, conn, keycloak):
+    cohort = _keycloak_cohort_of_120(base, conn, keycloak)
+
+    synced = _htmx(base, f"/admin/cohorts/{cohort}/sync", {})
+    assert _pages_line(synced.text) == "1 à 100 sur 120 adresses Suivant"
+
+    assert _post(base, f"/admin/cohorts/{cohort}/members/remove",
+                 {"mode": "addresses", "addresses": _AGENTS[0]}).status_code == 303
+    reinstated = _reinstate(base, cohort, _AGENTS[0], htmx=True)
+    assert _pages_line(reinstated.text) == "1 à 100 sur 120 adresses Suivant"
 
 
 def test_forms_of_a_keycloak_cohort_show_their_refusal(base, conn, keycloak):
