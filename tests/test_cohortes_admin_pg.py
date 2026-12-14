@@ -789,3 +789,9 @@ def test_refusing_a_percentage_for_an_experiment_names_it_like_the_screens(site)
 
     assert res.status_code == 400
     assert "ne peut pas viser un pourcentage d'utilisateurs" in res.json()["detail"]
+
+
+def test_pagination_links_show_their_refusal(base):
+    cohort_id, _ = _crowd(base, 120)
+
+    assert re.search(r"<p\b[^>]*data-members-pages[^>]*data-refusal-alert", _page(base, f"/admin/cohorts/{cohort_id}"))

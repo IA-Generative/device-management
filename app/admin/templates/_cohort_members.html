@@ -49,7 +49,7 @@
 </form>
 {# Hors du formulaire : un lien placé dedans hériterait de sa confirmation de retrait. #}
 {% if pages.last_page > 1 %}
-<p data-members-pages style="font-size: 0.85rem; color: #666; margin: 0.75rem 0 0 0;">
+<p data-members-pages data-refusal-alert style="font-size: 0.85rem; color: #666; margin: 0.75rem 0 0 0;">
   {{ pages.first }} à {{ pages.last }} sur {{ pages.total }} adresses
   {% if pages.page > 1 %}<a href="/admin/cohorts/{{ cohort.id }}?page={{ pages.page - 1 }}"
      hx-get="/admin/cohorts/{{ cohort.id }}?page={{ pages.page - 1 }}"
