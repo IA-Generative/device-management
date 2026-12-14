@@ -643,3 +643,25 @@ def test_no_route_estimates_a_cohort(base):
     _page(base, "/admin/cohorts")     # pose la session d'administration
     res = base.http.get("/admin/api/cohorts/estimate", params={"type": "email_pattern", "value": ".*"})
     assert res.status_code == 404
+
+
+_PERCENT_HELP = ("Palier fixe : la version reste proposée à ce pourcentage des utilisateurs, sans s'élargir avec "
+                 "le temps. Il ne se combine pas avec le déploiement progressif. Le tirage porte sur l'adresse : "
+                 "tous les postes d'une même personne reçoivent la même réponse. Un poste sans adresse n'est servi "
+                 "qu'à 100 %.")
+
+
+@pytest.mark.parametrize("screen", ["/admin/deploy", "/admin/catalog/{plugin_id}"], ids=["assistant", "catalogue"])
+def test_both_deploy_screens_name_the_percentage_target_alike(site, screen):
+    html = _page(site, screen.format(plugin_id=site.plugin_id))
+
+    assert "Un pourcentage d'utilisateurs" in html
+    assert "<span>% des utilisateurs</span>" in html
+    assert _PERCENT_HELP in html
+    assert not re.search(r"(?i)(pourcentage|%) des? comptes", html)
+
+
+def test_retired_percentage_cohort_points_to_a_percentage_of_users(base):
+    cohort_id = _insert(base, "it-cohortes-pourcentage", "percentage", {"percentage": 10})
+
+    assert "Pour viser un pourcentage des utilisateurs, déployez" in _page(base, f"/admin/cohorts/{cohort_id}")
