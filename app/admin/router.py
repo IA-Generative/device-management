@@ -1048,27 +1048,44 @@ async def cohorts_create(request: Request, name: str = Form(...),
 
 @router.get("/cohorts/{cohort_id}", response_class=HTMLResponse)
 @require_admin
-async def cohort_detail(request: Request, cohort_id: int):
+async def cohort_detail(request: Request, cohort_id: int, page: str = ""):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             cohort = cohorts_svc.get_cohort(cur, cohort_id)
             if not cohort:
                 raise HTTPException(404, "Cohorte non trouvee")
-            context = _members_context(cur, cohort)
+            context = _members_context(cur, cohort, page=_page_number(page))
+            # La même adresse rend la page ou la seule région : un cache ne doit pas servir l'une pour l'autre.
+            vary = {"Vary": "HX-Request"}
+            if _is_htmx(request):
+                return templates.TemplateResponse(request, "_cohort_members.html",
+                                                  {"request": request, **context}, headers=vary)
             usage = cohorts_svc.cohort_usage(cur, cohort_id)
         return templates.TemplateResponse(request, "cohort_edit.html", {
             "request": request, **context, "usage": usage, "status_labels": cohorts_svc.STATUS_LABELS,
-        })
+        }, headers=vary)
     finally:
         conn.close()
 
 
-def _members_context(cur, cohort: dict, *, flash: str | None = None, open_form: str | None = None) -> dict:
-    """Ce que la région des membres affiche : les lignes ignorées, puis les 100 adresses les plus récentes."""
-    members = (cohorts_svc.get_ignored_members(cur, cohort["id"])
-               + cohorts_svc.get_cohort_members(cur, cohort["id"]))
-    context = {"cohort": cohort, "members": members, "exclusions": [], "flash": flash, "open_form": open_form}
+def _page_number(asked: str) -> int:
+    """Le numéro de page demandé ; une valeur illisible vaut la première page."""
+    try:
+        return int(asked)
+    except ValueError:
+        return 1
+
+
+def _members_context(cur, cohort: dict, *, flash: str | None = None, open_form: str | None = None,
+                     page: int = 1) -> dict:
+    """Ce que la région des membres affiche : une page d'adresses, précédée sur la première des lignes ignorées."""
+    pages = cohorts_svc.members_page(cur, cohort["id"], page)
+    members = pages.pop("members")
+    if pages["page"] == 1:
+        members = cohorts_svc.get_ignored_members(cur, cohort["id"]) + members
+    context = {"cohort": cohort, "members": members, "pages": pages, "exclusions": [], "flash": flash,
+               "open_form": open_form}
     if cohort["type"] == "keycloak_group":
         context.update(exclusions=cohorts_svc.list_exclusions(cur, cohort["id"]),
                        sync=cohort_sync.state(cur, cohort["id"]),
@@ -1393,18 +1410,6 @@ async def cohort_delete(request: Request, cohort_id: int):
         conn.rollback()
         logger.error("cohort delete failed: %s", e)
         raise HTTPException(400, str(e)) from e
-    finally:
-        conn.close()
-
-
-@router.get("/api/cohorts/estimate")
-@require_admin
-async def api_cohort_estimate(request: Request, type: str = "", value: str = ""):
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cur:
-            count = cohorts_svc.estimate_device_count(cur, type, value)
-        return JSONResponse({"count": count})
     finally:
         conn.close()
 

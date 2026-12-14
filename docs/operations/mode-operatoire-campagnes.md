@@ -293,6 +293,14 @@ membres » :
 - Les cases à cocher de la liste et « Retirer la sélection (n) » retirent exactement les lignes cochées,
   « ignoré » compris.
 
+La liste affiche 100 adresses par page, de la plus récente à la plus ancienne ; au-delà, une ligne sous le
+tableau indique les adresses affichées (« 101 à 200 sur 734 adresses ») avec les liens « Précédent » et
+« Suivant », qui ne rechargent que la liste ; les lignes « ignoré » ne figurent qu'en tête de la première
+page. « Tout cocher » ne coche que la page affichée, donc « Retirer la sélection (n) » n'agit que sur elle,
+tandis que les retraits par « Adresses » et par « Motif » portent sur tous les membres, affichés ou non.
+Un ajout ou un retrait ramène la liste à sa première page, et le titre « Membres (n) » compte toutes les
+lignes de la cohorte, quelle que soit la page.
+
 Le retrait est possible sur tout type de cohorte qui a des membres, et tracé (`cohort.remove_members`, avec le
 nombre et le mode).
 

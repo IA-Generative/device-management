@@ -3,7 +3,6 @@
 <div id="cohort-members"{% if members_oob %} hx-swap-oob="true"{% endif %}>
 {% if flash %}<div class="dm-flash dm-flash--success" style="margin-top: 2rem;">{{ flash }}</div>{% endif %}
 <h2 style="font-size: 1.125rem; margin-top: 2rem;">Membres ({{ cohort.member_count }})</h2>
-{% if cohort.member_count > members | length %}<p style="font-size: 0.85rem; color: #666;">Seules les adresses les plus récentes sont affichées.</p>{% endif %}
 {% if keycloak %}
 <div data-keycloak-state style="font-size: 0.9rem; margin-bottom: 0.75rem;">
   <p style="margin: 0 0 0.35rem 0;">{% if sync and sync.synced_at %}Dernière lecture réussie de Keycloak : {{ sync.synced_at.strftime('%d/%m/%Y %H:%M') }}.{% else %}Jamais lue dans Keycloak : seules les adresses ajoutées à la main comptent.{% endif %}</p>
@@ -48,6 +47,18 @@
 <button type="submit" class="dm-btn dm-btn--danger dm-btn--sm" style="margin-top: 0.5rem;"
         data-remove-selection disabled><span>Retirer la sélection (<span data-selection-count>0</span>)</span></button>
 </form>
+{# Hors du formulaire : un lien placé dedans hériterait de sa confirmation de retrait. #}
+{% if pages.last_page > 1 %}
+<p data-members-pages data-refusal-alert style="font-size: 0.85rem; color: #666; margin: 0.75rem 0 0 0;">
+  {{ pages.first }} à {{ pages.last }} sur {{ pages.total }} adresses
+  {% if pages.page > 1 %}<a href="/admin/cohorts/{{ cohort.id }}?page={{ pages.page - 1 }}"
+     hx-get="/admin/cohorts/{{ cohort.id }}?page={{ pages.page - 1 }}"
+     hx-target="#cohort-members" hx-swap="outerHTML" style="margin-left: 0.75rem;">Précédent</a>{% endif %}
+  {% if pages.page < pages.last_page %}<a href="/admin/cohorts/{{ cohort.id }}?page={{ pages.page + 1 }}"
+     hx-get="/admin/cohorts/{{ cohort.id }}?page={{ pages.page + 1 }}"
+     hx-target="#cohort-members" hx-swap="outerHTML" style="margin-left: 0.75rem;">Suivant</a>{% endif %}
+</p>
+{% endif %}
 {% else %}
 <p style="color: #666;">Aucun membre.</p>
 {% endif %}

@@ -637,3 +637,184 @@ def test_every_form_of_the_cohort_screens_shows_its_refusal(base):
              for form in re.findall(r'<form\b[^>]*hx-(?:post|delete)="/admin/cohorts[^"]*"[^>]*>', html, re.S)]
     assert len(forms) == 8
     assert all("data-refusal-alert" in form for form in forms), forms
+
+
+def test_no_route_estimates_a_cohort(base):
+    _page(base, "/admin/cohorts")     # pose la session d'administration
+    res = base.http.get("/admin/api/cohorts/estimate", params={"type": "email_pattern", "value": ".*"})
+    assert res.status_code == 404
+
+
+_PERCENT_HELP = ("Palier fixe : la version reste proposée à ce pourcentage des utilisateurs, sans s'élargir avec "
+                 "le temps. Il ne se combine pas avec le déploiement progressif. Le tirage porte sur l'adresse : "
+                 "tous les postes d'une même personne reçoivent la même réponse. Un poste sans adresse n'est servi "
+                 "qu'à 100 %.")
+
+
+@pytest.mark.parametrize("screen", ["/admin/deploy", "/admin/catalog/{plugin_id}"], ids=["assistant", "catalogue"])
+def test_both_deploy_screens_name_the_percentage_target_alike(site, screen):
+    html = _page(site, screen.format(plugin_id=site.plugin_id))
+
+    assert "Un pourcentage d'utilisateurs" in html
+    assert "<span>% des utilisateurs</span>" in html
+    assert _PERCENT_HELP in html
+    assert not re.search(r"(?i)(pourcentage|%) des? comptes", html)
+
+
+def test_retired_percentage_cohort_points_to_a_percentage_of_users(base):
+    cohort_id = _insert(base, "it-cohortes-pourcentage", "percentage", {"percentage": 10})
+
+    assert "Pour viser un pourcentage des utilisateurs, déployez" in _page(base, f"/admin/cohorts/{cohort_id}")
+
+
+def _crowd(site, count: int, name: str = "it-cohortes-manuelle") -> tuple[int, list[str]]:
+    """Une cohorte manuelle de `count` adresses et d'un identifiant ignoré ; ses adresses, de la plus récente
+    à la plus ancienne."""
+    cohort_id = _with_members(site, name, [_IGNORED])
+    site.sql("INSERT INTO cohort_members (cohort_id, identifier_type, identifier_value, added_at) "
+             "SELECT %s, 'email', 'agent' || lpad(n::text, 3, '0') || '@example.org', now() - n * interval '1 minute' "
+             "FROM generate_series(1, %s) AS n", (cohort_id, count))
+    return cohort_id, [f"agent{n:03d}@example.org" for n in range(1, count + 1)]
+
+
+def _addresses_shown(html: str) -> list[str]:
+    return re.findall(r"<td>email</td>\s*<td><code>([^<]+)</code></td>", html)
+
+
+def _pages_line(html: str) -> str:
+    """La ligne de pagination des membres, sans ses balises ; vide quand la page n'en a pas."""
+    found = re.findall(r"<p\b[^>]*data-members-pages[^>]*>(.*?)</p>", html, re.S)
+    return " ".join(re.sub(r"<[^>]+>", " ", found[0]).split()) if found else ""
+
+
+def test_first_page_lists_the_100_newest_addresses_and_leads_to_the_next(base):
+    cohort_id, newest_first = _crowd(base, 120)
+
+    html = _page(base, f"/admin/cohorts/{cohort_id}")
+
+    assert _addresses_shown(html) == newest_first[:100]
+    assert _pages_line(html) == "1 à 100 sur 120 adresses Suivant"
+    assert f'href="/admin/cohorts/{cohort_id}?page=2"' in html
+    assert "Membres (121)" in html
+    assert f"<code>{_UUID}</code>" in html
+
+
+def test_ignored_identifier_leads_the_first_page_before_the_first_address(base):
+    cohort_id, newest_first = _crowd(base, 120)
+
+    html = _page(base, f"/admin/cohorts/{cohort_id}")
+
+    assert html.index(f"<code>{_UUID}</code>") < html.index(f"<code>{newest_first[0]}</code>")
+
+
+def test_next_page_continues_where_the_first_stopped(base):
+    cohort_id, newest_first = _crowd(base, 120)
+
+    html = _page(base, f"/admin/cohorts/{cohort_id}?page=2")
+
+    assert _addresses_shown(html) == newest_first[100:]
+    assert _pages_line(html) == "101 à 120 sur 120 adresses Précédent"
+    assert f'href="/admin/cohorts/{cohort_id}?page=1"' in html
+    assert "Membres (121)" in html
+    assert _UUID not in html, "les identifiants ignorés ne figurent que sur la première page"
+
+
+def test_middle_page_leads_both_ways(base):
+    cohort_id, newest_first = _crowd(base, 250)
+
+    html = _page(base, f"/admin/cohorts/{cohort_id}?page=2")
+
+    assert _addresses_shown(html) == newest_first[100:200]
+    assert _pages_line(html) == "101 à 200 sur 250 adresses Précédent Suivant"
+
+
+@pytest.mark.parametrize("asked, line", [
+    ("0", "1 à 100 sur 120 adresses Suivant"),
+    ("-3", "1 à 100 sur 120 adresses Suivant"),
+    ("abc", "1 à 100 sur 120 adresses Suivant"),
+    ("", "1 à 100 sur 120 adresses Suivant"),
+    ("3", "101 à 120 sur 120 adresses Précédent"),
+    ("99999999999999999999", "101 à 120 sur 120 adresses Précédent"),
+], ids=["zero", "negative", "letters", "empty", "past-the-last", "huge"])
+def test_page_out_of_range_shows_the_nearest_one(base, asked, line):
+    cohort_id, _ = _crowd(base, 120)
+
+    assert _pages_line(_page(base, f"/admin/cohorts/{cohort_id}?page={asked}")) == line
+
+
+def test_htmx_asks_a_page_and_gets_the_members_region_alone(base):
+    cohort_id, newest_first = _crowd(base, 120)
+    _page(base, "/admin/cohorts")     # pose la session d'administration
+
+    res = base.http.get(f"/admin/cohorts/{cohort_id}?page=2", headers={"HX-Request": "true"})
+
+    assert res.status_code == 200
+    assert res.text.lstrip().startswith('<div id="cohort-members">')
+    assert "<html" not in res.text and "Utilisée par" not in res.text
+    assert _addresses_shown(res.text) == newest_first[100:]
+
+
+def test_page_and_region_at_one_address_are_told_apart_for_caches(base):
+    cohort_id, _ = _crowd(base, 120)
+    _page(base, "/admin/cohorts")     # pose la session d'administration
+
+    whole = base.http.get(f"/admin/cohorts/{cohort_id}?page=2")
+    region = base.http.get(f"/admin/cohorts/{cohort_id}?page=2", headers={"HX-Request": "true"})
+
+    assert "<html" in whole.text and "<html" not in region.text
+    for res in (whole, region):
+        assert "HX-Request" in [name.strip() for name in res.headers["vary"].split(",")]
+
+
+def test_cohort_of_100_addresses_has_no_pagination(base):
+    cohort_id, newest_first = _crowd(base, 100)
+
+    html = _page(base, f"/admin/cohorts/{cohort_id}")
+
+    assert _addresses_shown(html) == newest_first
+    assert _pages_line(html) == "" and "?page=" not in html
+
+
+@pytest.mark.parametrize("path, data, line", [
+    ("members", {"members": "nouvelle@example.org"}, "1 à 100 sur 121 adresses Suivant"),
+    ("members/remove", {"mode": "addresses", "addresses": "agent001@example.org"},
+     "1 à 100 sur 119 adresses Suivant"),
+    ("members/remove", {"mode": "pattern", "pattern": r"agent00\d@example\.org"},
+     "1 à 100 sur 111 adresses Suivant"),
+    ("members/remove-selected", {"selected": ["email:agent120@example.org"]}, "1 à 100 sur 119 adresses Suivant"),
+], ids=["add", "addresses", "pattern", "selection"])
+def test_every_gesture_answers_the_first_page_with_its_count_up_to_date(base, path, data, line):
+    cohort_id, _ = _crowd(base, 120)
+
+    res = _htmx(base, f"/admin/cohorts/{cohort_id}/{path}", data)
+
+    assert res.status_code == 200, res.text
+    assert _pages_line(res.text) == line
+
+
+def test_refusing_a_percentage_for_an_experiment_names_it_like_the_screens(site):
+    res = site.upload("1.1.0-rc.1", campaign_kind="experiment", target_mode="percent", percent="10")
+
+    assert res.status_code == 400
+    assert "ne peut pas viser un pourcentage d'utilisateurs" in res.json()["detail"]
+
+
+def test_pagination_links_show_their_refusal(base):
+    cohort_id, _ = _crowd(base, 120)
+
+    assert re.search(r"<p\b[^>]*data-members-pages[^>]*data-refusal-alert", _page(base, f"/admin/cohorts/{cohort_id}"))
+
+
+def _numbered(prefix: str, count: int) -> str:
+    return "\n".join(f"{prefix}{n:03d}@example.org" for n in range(1, count + 1))
+
+
+def test_pages_of_two_bulk_adds_show_each_address_once_newest_batch_first(base):
+    _create_cohort(base, "it-cohortes-manuelle", type="manual", members=_numbered("ancien", 60))
+    cohort_id = _cohort_id(base, "it-cohortes-manuelle")
+    assert _add_members(base, cohort_id, _numbered("nouveau", 250)).status_code == 303
+
+    shown = [address for html in [_page(base, f"/admin/cohorts/{cohort_id}?page={n}") for n in (1, 2, 3, 4)]
+             for address in _addresses_shown(html)]
+
+    assert shown == _numbered("nouveau", 250).split("\n") + _numbered("ancien", 60).split("\n")

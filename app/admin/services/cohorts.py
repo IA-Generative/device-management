@@ -70,6 +70,25 @@ def get_cohort_members(cur, cohort_id: int, limit: int = 100,
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
 
 
+MEMBERS_PER_PAGE = 100
+
+
+def members_page(cur, cohort_id: int, page: int = 1) -> dict:
+    """Une page des adresses membres, et où elle se place dans la liste.
+
+    Un numéro hors limites donne la page existante la plus proche.
+    """
+    cur.execute("SELECT count(*) FROM cohort_members WHERE cohort_id = %s AND identifier_type = 'email'",
+                (cohort_id,))
+    total = cur.fetchone()[0]
+    last_page = max(1, -(-total // MEMBERS_PER_PAGE))
+    page = min(max(page, 1), last_page)
+    offset = (page - 1) * MEMBERS_PER_PAGE
+    members = get_cohort_members(cur, cohort_id, MEMBERS_PER_PAGE, offset)
+    return {"members": members, "page": page, "last_page": last_page, "total": total,
+            "first": offset + 1, "last": offset + len(members)}
+
+
 def get_ignored_members(cur, cohort_id: int) -> list[dict]:
     """Les membres désignés par un identifiant d'installation, qui n'admettent personne.
 
@@ -414,8 +433,8 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
         return ("cohort", cid)
     if mode == "percent":
         if experiment:
-            raise TargetError("Une campagne d'expérimentation ne peut pas viser un pourcentage de "
-                              "comptes : choisissez une cohorte ou une liste d'adresses.")
+            raise TargetError("Une campagne d'expérimentation ne peut pas viser un pourcentage "
+                              "d'utilisateurs : choisissez une cohorte ou une liste d'adresses.")
         try:
             pct = int(str(percent).strip())
         except ValueError as e:
@@ -567,15 +586,3 @@ def delete_cohort(cur, cohort_id: int) -> dict | None:
     return {"name": row[0], "detached_campaigns": detached_campaigns,
             "detached_communications": detached_communications,
             "deleted_overrides": usage["overrides"]}
-
-
-def estimate_device_count(cur, cohort_type: str, value: str) -> int:
-    """Estimate how many devices match a cohort definition."""
-    if cohort_type == "email_pattern":
-        cur.execute("""
-            SELECT COUNT(DISTINCT client_uuid)
-            FROM device_connections
-            WHERE email ~* %s
-        """, (value,))
-        return cur.fetchone()[0]
-    return 0
