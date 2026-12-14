@@ -9,7 +9,7 @@ version: 0.6.2
 
 # Version applicative packagée par défaut, identique au fichier VERSION à la racine du
 # dépôt. release-please ne réécrit QUE cette ligne, grâce au repère en fin de ligne.
-appVersion: "0.13.1" # x-release-please-version
+appVersion: "0.14.0" # x-release-please-version
 
 keywords:
   - device-management
