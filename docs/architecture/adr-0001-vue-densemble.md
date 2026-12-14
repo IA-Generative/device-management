@@ -55,7 +55,7 @@ passent le relais à une frontière nette :
 | Plan | Outil de gestion de parc (WAPT…) | Device Management |
 |---|---|---|
 | **Unité gérée** | Paquet binaire (`.oxt`/`.xpi`/`.crx`), une version | Configuration + fonctionnalité (feature flags, directive d'update *in-plugin*) |
-| **Clé de ciblage** | Machine (inventaire de parc) | Identité IAM (groupe Keycloak, motif e-mail, cohorte, pourcentage) |
+| **Clé de ciblage** | Machine (inventaire de parc) | Identité IAM (groupe Keycloak, motif e-mail, cohorte ; pourcentage = palier de campagne tiré sur l'adresse) |
 | **Déclencheur** | Déploiement initial + montées de version **majeures** | Tout le cycle de vie **post-installation** |
 | **Cadence** | Cycle d'empaquetage (sysadmin) | Cycle produit (changement serveur, pris au prochain `GET /config`, sans réinstall) |
 | **Retour terrain** | Statut d'installation | Télémétrie d'**usage fonctionnel** (adoption, erreurs, pertinence) |
@@ -220,7 +220,7 @@ l'infrastructure**. Détail : [adr-product-architecture §2.3](adr-product-archi
 
 ### 3.2 Déploiement progressif (campagnes)
 Le catalogue porte le cycle de vie des versions et des **campagnes** : `Draft → Active → (Paused) →
-Completed | Rolled Back`, avec ciblage par pourcentage (canary 5→25→100 %), pattern email, groupe
+Completed | Rolled Back`, avec ciblage par palier de pourcentage (canary 5→25→100 %, tiré sur l'adresse), pattern email, groupe
 Keycloak ou cohorte manuelle. La directive d'update est injectée dans le `config.json` (champ `update`)
 quand une campagne active cible une version supérieure à `X-Plugin-Version`. Le plugin reporte son
 avancement via `POST /update/status`. Détail : [adr-product-architecture §2.8](adr-product-architecture.md)

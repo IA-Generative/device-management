@@ -112,6 +112,7 @@
         <input type="number" name="percent" value="10" min="1" max="100" class="dm-input" style="max-width:100px;">
         <span>% des utilisateurs</span>
       </div>
+      <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0 0;">Palier fixe : la version reste proposee a ce pourcentage des utilisateurs, sans s'elargir avec le temps. Il ne se combine pas avec le deploiement progressif.</p>
     </div>
 
     <div id="target-emails" style="display:none;margin-left:1.5rem;" class="dm-form-row">
@@ -221,6 +222,23 @@ function toggleTarget() {
   if (mode !== 'all') {
     document.getElementById('target-' + mode).style.display = 'block';
   }
+  syncDeployTypeWithTarget(mode === 'percent');
+}
+
+// Un pourcentage est un palier fixe : le serveur le refuse avec le deploiement progressif.
+// Le choix « progressif » mis de cote revient quand la cible n'est plus un pourcentage.
+let progressiveSetAside = false;
+function syncDeployTypeWithTarget(percent) {
+  const progressive = document.querySelector('input[name=deploy_type][value=progressive]');
+  if (percent && progressive.checked) {
+    document.querySelector('input[name=deploy_type][value=urgent]').checked = true;
+    progressiveSetAside = true;
+  } else if (!percent && progressiveSetAside) {
+    progressive.checked = true;
+    progressiveSetAside = false;
+  }
+  progressive.disabled = percent;
+  toggleDeployType();
 }
 
 function toggleDeployType() {

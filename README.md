@@ -20,7 +20,7 @@ déjà le faire. Le vrai défi commence **après l'installation** :
 
 - **distribuer** les mises à jour des extensions,
 - les **configurer** différemment selon l'environnement (test, production…),
-- **déployer progressivement** une nouvelle version (5 % des postes, puis 25 %, puis tout le monde),
+- **déployer progressivement** une nouvelle version (5 % des utilisateurs, puis 25 %, puis tout le monde),
 - **contrôler qui y a accès**,
 - et leur permettre de **parler à un service d'IA** de façon sécurisée.
 
@@ -48,7 +48,7 @@ Un exemple de bout en bout, du point de vue d'un administrateur :
    dans l'interface d'administration.
 2. Le serveur **analyse le paquet** et, à l'aide d'un modèle d'IA, **génère
    automatiquement la fiche** (nom, description, fonctionnalités, logo) pour le catalogue.
-3. Il lance un **déploiement progressif** : 5 % des postes reçoivent la mise à jour,
+3. Il lance un **déploiement progressif** : 5 % des utilisateurs (et tous leurs postes) reçoivent la mise à jour,
    puis 25 %, puis 100 %, avec un **suivi en temps réel**.
 4. Côté poste agent, l'extension **récupère sa configuration** auprès du serveur (quel
    modèle d'IA utiliser, quels réglages selon l'environnement…) et **se met à jour** toute seule.
@@ -242,13 +242,15 @@ il crée une **campagne** de déploiement. Pour chaque poste qui interroge le se
 vérifie, dans l'ordre :
 
 - **À qui s'adresse la campagne ?** (les *cohortes*) : tout le monde, une liste d'adresses, un
-  motif d'e-mail, **un pourcentage** des postes, ou un groupe Keycloak (pas encore évalué :
-  aucun poste n'est servi).
+  motif d'e-mail, ou un groupe Keycloak (pas encore évalué : aucun poste n'est servi).
 - **Le logiciel hôte est-il compatible ?** (versions min/max de LibreOffice, Thunderbird…).
 - **Où en est le déploiement progressif ?** En mode *canary*, la campagne monte par paliers
-  (ex. 5 % → 25 % → 100 % au fil des heures). Chaque poste est rangé de façon **stable** dans
-  un percentile (calculé à partir de son identifiant) : il « passe » dès que le palier atteint
-  son rang. Un même poste a donc toujours le même comportement — pas de tirage au sort à chaque appel.
+  (ex. 5 % → 25 % → 100 % au fil des heures). Le rang est calculé à partir de l'**adresse** de la
+  personne (sans tenir compte de la casse ni des espaces) : chaque rang est **stable**, et le poste
+  « passe » dès que le palier atteint ce rang. Deux installations d'une même personne ont donc le même
+  sort, et il n'y a pas de tirage au sort à chaque appel. Un poste qui ne présente aucune adresse n'est
+  servi qu'à 100 %. Une campagne déployée avec la cible « pourcentage » reçoit un **palier
+  fixe** : elle reste à ce pourcentage, sans s'élargir avec le temps.
 
 **Deux stratégies de déploiement :**
 
@@ -588,7 +590,7 @@ best-effort par chunk (une analyse sémantique complète imposerait de bufferise
 ## Déploiement progressif
 
 L'admin UI propose un assistant **« Déploiement 1-2-3 »** : (1) choisir le plugin et
-uploader le fichier (analyse IA), (2) définir la cible (tous, groupe, pourcentage),
+uploader le fichier (analyse IA), (2) définir la cible (tous, groupe, pourcentage : palier fixe, sans rythme progressif),
 (3) configurer le rythme et lancer. Suivi en temps réel.
 
 | Stratégie | Paliers |

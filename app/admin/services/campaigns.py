@@ -265,9 +265,8 @@ def _cohort_matcher(cur, cohort_id, cohort_type, cohort_config):
     note = None
     if cohort_type == "manual":
         manual_members = cohort_rules.manual_member_addresses(cur, cohort_id)
-    elif cohort_type == "percentage":
-        if reason or (update_rules.cohort_percentage(_as_dict(cohort_config).get("percentage")) or 0) <= 0:
-            note = "La cohorte « pourcentage » visée n'a pas de pourcentage : elle ne contient personne."
+    elif cohort_type == cohort_rules.RETIRED_TYPE:
+        note = "La cohorte en pourcentage visée est retirée : elle ne contient plus personne."
     elif cohort_type == "email_pattern":
         if reason:
             note = "Le motif d'adresse de la cohorte visée est vide ou invalide."
@@ -307,7 +306,7 @@ def _reach(devices, *, target_version: str, is_experiment: bool, has_rollback: b
                 plugin_version=installed_version or "", target_version=target_version,
                 is_experiment=is_experiment, has_rollback=has_rollback)
             if action is not None:
-                if update_rules.rollout_admits(client_uuid or "", percent):
+                if update_rules.rollout_admits(email, percent):
                     eligible += 1
                     rollbacks += action == update_rules.ROLLBACK
                     continue
@@ -397,6 +396,7 @@ def campaign_reach(cur, campaign_id: int) -> dict | None:
         percent=update_rules.campaign_rollout_percent(_as_dict(rollout_config) or None, created_at),
         cohort_label=(cohort_name or cohort_id) if cohort_id is not None else None, notes=notes)
     reach["status"] = status
+    reach["fixed_stage"] = update_rules.fixed_stage_percent(_as_dict(rollout_config)) is not None
     return reach
 
 
@@ -424,11 +424,11 @@ def preview_deployment(cur, *, plugin_id: int, version: str, target: tuple,
         if cohort_note:
             notes.append(cohort_note)
     elif target[0] == "percent":
-        pct = target[1]
-        label = f"{pct} % des comptes"
+        # Pas une cohorte : un palier fixe de la campagne.
+        first_stage_percent = target[1]
 
-        def in_cohort(u, _e):
-            return update_rules.percentage_cohort_admits(u or "", pct)
+        def in_cohort(_u, _e):
+            return True
     else:
         wanted = frozenset(cohort_rules.normalize_address(e) for e in target[1])
         label = f"{len(wanted)} adresse(s)"
@@ -456,7 +456,10 @@ def preview_deployment(cur, *, plugin_id: int, version: str, target: tuple,
         summary = (f"Proposée aujourd'hui à {reach['eligible']} poste(s) sur "
                    f"{reach['installed']} installation(s) active(s).")
         if first_stage_percent < 100:
-            summary += f" Premier palier : {first_stage_percent} %, élargi ensuite."
+            if target[0] == "percent":
+                summary += f" Palier fixe : {first_stage_percent} %."
+            else:
+                summary += f" Premier palier : {first_stage_percent} %, élargi ensuite."
     else:
         summary = "Proposée à aucun poste. " + (reach["zero_reason"] or "")
     reach["summary"] = summary.strip()
@@ -534,7 +537,8 @@ def general_version_coverage(cur, plugin_id: int) -> dict | None:
     campagne `plugin_update` active. Renvoie None sans version générale, sinon
     {version_id, version, coverage, can_create} avec coverage ∈
       - "full"    : une campagne active non ciblée porte cette version ;
-      - "partial" : seulement des campagnes ciblées (cohorte) ;
+      - "partial" : seulement des campagnes ciblées (cohorte) ou tenues à un
+                    palier fixe en dessous de 100 % ;
       - "none"    : aucune campagne active ne la porte.
     Version à plusieurs binaires bornés par version d'hôte (version_binaries) :
     "full" seulement si chacun a sa campagne active non ciblée.
@@ -549,7 +553,7 @@ def general_version_coverage(cur, plugin_id: int) -> dict | None:
         return None
     version_id, version, artifact_id, device_type = row
     cur.execute("""
-        SELECT c.target_cohort_id, c.artifact_id
+        SELECT c.target_cohort_id, c.artifact_id, c.rollout_config
         FROM campaigns c LEFT JOIN artifacts a ON a.id = c.artifact_id
         WHERE c.status = 'active' AND c.type = 'plugin_update'
           AND (c.plugin_id = %(pid)s
@@ -558,16 +562,16 @@ def general_version_coverage(cur, plugin_id: int) -> dict | None:
           AND (c.version_id = %(vid)s OR a.version = %(version)s)
     """, {"pid": plugin_id, "dt": device_type, "vid": version_id, "version": version})
     rows = cur.fetchall()
-    targets = [r[0] for r in rows]
+    whole_fleet = [r[1] for r in rows
+                   if r[0] is None and update_rules.fixed_stage_percent(_as_dict(r[2])) in (None, 100)]
     binaries = version_binaries(cur, version_id, artifact_id)
     if len(binaries) > 1:
-        untargeted = {r[1] for r in rows if r[0] is None}
-        full = all(b[0] in untargeted for b in binaries)
+        full = all(b[0] in whole_fleet for b in binaries)
     else:
-        full = any(t is None for t in targets)
+        full = bool(whole_fleet)
     if full:
         coverage = "full"
-    elif targets:
+    elif rows:
         coverage = "partial"
     else:
         coverage = "none"

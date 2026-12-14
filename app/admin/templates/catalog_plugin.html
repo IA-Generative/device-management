@@ -454,6 +454,7 @@
                 <input type="number" name="percent" value="10" min="1" max="100" class="dm-input" style="max-width:100px;">
                 <span>% des comptes</span>
               </div>
+              <p style="font-size:0.8rem;color:#666;margin:0.25rem 0 0 0;">Palier fixe : la version reste proposee a ce pourcentage des comptes, sans s'elargir avec le temps. Il ne se combine pas avec le deploiement progressif.</p>
             </div>
             <div id="nv-target-emails" style="display:none;margin-left:1.5rem;" class="dm-form-row">
               <label class="dm-label">Emails (une par ligne)</label>
@@ -768,7 +769,7 @@
           {% for d in v.diffusion %}
           <div>
             <a href="/admin/campaigns/{{ d.campaign_id }}">{% if d.is_experiment %}Essai{% else %}Campagne ordinaire{% endif %}</a>{% if d.status == 'paused' %} (en pause){% endif %} :
-            {% if d.cohort_name %}cohorte « {{ d.cohort_name }} »{% else %}tout le parc{% endif %}{% if d.restart_required %}, redemarrage demande{% endif %}
+            {% if d.cohort_name %}cohorte « {{ d.cohort_name }} »{% elif d.fixed_percent is not none and d.fixed_percent < 100 %}palier fixe : {{ d.fixed_percent }} %{% else %}tout le parc{% endif %}{% if d.restart_required %}, redemarrage demande{% endif %}
           </div>
           {% endfor %}
           {% if not v.diffusion %}
@@ -1273,6 +1274,7 @@ function nvUpdateEnvUI() {
   if (strategy === 'patch_all') {
     panel.style.display = 'none';
     document.querySelector('input[name=deploy_strategy][value=patch_all]').checked = true;
+    nvProgressiveSetAside = false;
   } else if (strategy === 'progressive') {
     panel.style.display = 'block';
     document.querySelector('input[name=deploy_strategy][value=progressive]').checked = true;
@@ -1281,7 +1283,7 @@ function nvUpdateEnvUI() {
     // "choice" — show both options
     panel.style.display = 'block';
   }
-  nvToggleStrategy();
+  nvSyncStrategyWithTarget();
   confirmBox.style.display = confirmRequired ? 'block' : 'none';
   if (!confirmRequired) document.getElementById('nv-confirm-input').value = '';
 }
@@ -1289,6 +1291,23 @@ function nvUpdateEnvUI() {
 function nvToggleStrategy() {
   const isProg = document.querySelector('input[name=deploy_strategy]:checked')?.value === 'progressive';
   document.getElementById('nv-progressive-opts').style.display = isProg ? 'block' : 'none';
+}
+
+// Un pourcentage est un palier fixe : le serveur le refuse avec le deploiement progressif.
+// Le choix « progressif » mis de cote revient quand la cible n'est plus un pourcentage.
+let nvProgressiveSetAside = false;
+function nvSyncStrategyWithTarget() {
+  const percent = document.querySelector('input[name=target_mode]:checked')?.value === 'percent';
+  const progressive = document.querySelector('input[name=deploy_strategy][value=progressive]');
+  if (percent && progressive.checked) {
+    document.querySelector('input[name=deploy_strategy][value=patch_all]').checked = true;
+    nvProgressiveSetAside = true;
+  } else if (!percent && nvProgressiveSetAside) {
+    progressive.checked = true;
+    nvProgressiveSetAside = false;
+  }
+  progressive.disabled = percent;
+  nvToggleStrategy();
 }
 
 function nvToggleTarget() {
@@ -1299,6 +1318,7 @@ function nvToggleTarget() {
   if (mode && mode !== 'all') {
     document.getElementById('nv-target-' + mode).style.display = 'block';
   }
+  nvSyncStrategyWithTarget();
 }
 
 function nvToggleKind() {

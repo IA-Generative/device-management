@@ -5,9 +5,9 @@
 app.admin.services.campaigns) décident avec les mêmes fonctions, pour que le
 compte affiché à l'admin ne dérive pas de ce que `/config` sert.
 
-Une cohorte désigne des personnes, connues par leur adresse. Un poste sans
-adresse n'appartient donc qu'aux cohortes « pourcentage », tirées sur
-l'identifiant d'installation.
+Une cohorte désigne des personnes, connues par leur adresse : un poste sans
+adresse n'appartient à aucune. Le pourcentage n'est plus une cohorte mais un
+palier de campagne (app.services.update_rules).
 
 Module neutre : importable par app.main et app.admin.services sans cycle.
 """
@@ -18,7 +18,9 @@ import json
 import re
 from collections.abc import Callable
 
-from . import update_rules
+# Type retiré : une cohorte « pourcentage » restée en base (un flag, une
+# communication ou une expérimentation la vise encore) n'admet plus personne.
+RETIRED_TYPE = "percentage"
 
 
 def normalize_address(address) -> str:
@@ -47,6 +49,8 @@ def membership(ctype: str, config) -> tuple[Callable[..., bool], str | None]:
     """
     if ctype == "manual":
         return _manual, None
+    if ctype == RETIRED_TYPE:
+        return _nobody, None
 
     config = config or {}
     if isinstance(config, str):
@@ -56,18 +60,6 @@ def membership(ctype: str, config) -> tuple[Callable[..., bool], str | None]:
             pass
     if not isinstance(config, dict):
         return _nobody, "config is not a JSON object"
-
-    if ctype == "percentage":
-        raw_percentage = config.get("percentage")
-        if raw_percentage is None or raw_percentage == "":
-            return _nobody, "percentage is missing"
-        percentage = update_rules.cohort_percentage(raw_percentage)
-        if percentage is None:
-            return _nobody, "percentage is not an integer"
-
-        def in_percentage(*, address, client_uuid, manual_member) -> bool:
-            return update_rules.percentage_cohort_admits(client_uuid, percentage)
-        return in_percentage, None
 
     if ctype == "email_pattern":
         raw_pattern = config.get("pattern")

@@ -11,7 +11,9 @@
 <div class="dm-grid-2">
   <div>
     <table class="dm-table-compact">
-      <tr><th style="width:30%;">Type</th><td><span class="dm-badge dm-badge--info">{{ cohort.type }}</span></td></tr>
+      <tr><th style="width:30%;">Type</th><td><span class="dm-badge dm-badge--info">{{ cohort.type }}</span>
+        {% if cohort.type == 'percentage' %}<span class="dm-badge dm-badge--neutral">retirée</span>
+        <p style="font-size:0.85rem;color:#666;margin:0.35rem 0 0 0;">Le type pourcentage est retiré : cette cohorte n'admet plus personne. Les flags, communications et expérimentations qui la visent ne s'appliquent plus. Pour viser un pourcentage des comptes, déployez avec la cible « pourcentage » : c'est un palier fixe de la campagne.</p>{% endif %}</td></tr>
       <tr><th>Description</th><td>{{ cohort.description or '-' }}</td></tr>
       <tr><th>Creee le</th><td>{{ cohort.created_at.strftime('%d/%m/%Y %H:%M') if cohort.created_at else '-' }}</td></tr>
       <tr><th>Config</th><td><code>{{ cohort.config }}</code></td></tr>

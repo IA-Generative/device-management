@@ -52,7 +52,7 @@ curl -L .../catalog/mirai-libreoffice/download  # → 200, OXT valide v0.0.1.0.4
    - Quel filtre sur `device_type` ? Est-ce `libreoffice` ou `mirai-libreoffice` ?
    - Y a-t-il un filtre `profile` ?
 
-3. **`_build_update_directive(plugin_version, campaign, client_uuid, device_name)`** — Vérifier :
+3. **`_build_update_directive(plugin_version, campaign, address, device_name)`** — Vérifier :
    - Le guard `plugin_version in ("unknown", "0", "")` ne bloque pas des versions valides
    - La comparaison de version `_parse_version_tuple` fonctionne avec les versions 5 segments (0.0.1.0.4)
 

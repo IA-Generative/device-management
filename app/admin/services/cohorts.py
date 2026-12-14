@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from ...services import cohort_rules
+
 
 def list_cohorts(cur) -> list[dict]:
     cur.execute("""
@@ -17,6 +19,11 @@ def list_cohorts(cur) -> list[dict]:
     """)
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+
+
+def list_targetable_cohorts(cur) -> list[dict]:
+    """Les cohortes qu'une campagne, un flag ou une communication peut viser : pas celles du type retiré."""
+    return [c for c in list_cohorts(cur) if c["type"] != cohort_rules.RETIRED_TYPE]
 
 
 def get_cohort(cur, cohort_id: int) -> dict | None:
@@ -112,7 +119,8 @@ class TargetError(ValueError):
 
 
 def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
-                           emails: str = "", experiment: bool = False) -> tuple:
+                           emails: str = "", experiment: bool = False,
+                           progressive: bool = False) -> tuple:
     """Cible demandée, contrôlée sans rien créer.
 
     Renvoie ("all",), ("cohort", id), ("percent", n) ou ("emails", [adresses]).
@@ -120,11 +128,15 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
     « cohorte existante » sans cohorte et une liste d'adresses vide retombaient
     en silence sur tout le parc.
 
+    `progressive` : le déploiement demandé élargit ses paliers avec le temps.
+    La cible « pourcentage » est un palier fixe, elle le refuse.
+
     `experiment` : une campagne d'expérimentation épingle sa version, y compris
     en arrière, et coexiste avec le rollout général. Elle exige une cible
     délimitée — cohorte manuelle, motif d'adresse, groupe Keycloak ou liste
-    d'adresses — jamais tout le parc ni un pourcentage (deux cohortes en
-    pourcentage se recouvrent au lieu de partitionner).
+    d'adresses — jamais tout le parc ni un pourcentage.
+
+    Aucune campagne ne vise une cohorte en pourcentage : ce type est retiré.
     """
     mode = (target_mode or "all").strip()
     if mode == "all":
@@ -144,10 +156,10 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
         cohort = get_cohort(cur, cid)
         if cohort is None:
             raise TargetError("Cohorte introuvable.")
-        if experiment and cohort["type"] == "percentage":
-            raise TargetError("Une campagne d'expérimentation ne peut pas viser une cohorte en "
-                              "pourcentage : choisissez une cohorte manuelle, par motif d'adresse "
-                              "ou par groupe Keycloak.")
+        if cohort["type"] == cohort_rules.RETIRED_TYPE:
+            raise TargetError("Une campagne ne peut pas viser une cohorte en pourcentage : ce type est "
+                              "retiré et n'admet plus personne. Choisissez une cohorte manuelle, par "
+                              "motif d'adresse ou par groupe Keycloak.")
         return ("cohort", cid)
     if mode == "percent":
         if experiment:
@@ -159,6 +171,10 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
             raise TargetError("Cible « pourcentage » : indiquez un nombre entre 1 et 100.") from e
         if not 1 <= pct <= 100:
             raise TargetError("Cible « pourcentage » : indiquez un nombre entre 1 et 100.")
+        if progressive:
+            raise TargetError("Cible « pourcentage » : c'est un palier fixe, qui ne s'élargit pas tout seul "
+                              "et ne se combine pas avec le déploiement progressif. Choisissez le "
+                              "déploiement immédiat, ou « Tous les utilisateurs » pour un déploiement progressif.")
         return ("percent", pct)
     if mode == "emails":
         email_list, refused = _address_lines(emails)
@@ -171,46 +187,47 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
     raise TargetError(f"Cible inconnue : {mode}.")
 
 
-def validate_experiment_cohort(cur, target_cohort_id) -> None:
+def validate_campaign_cohort(cur, target_cohort_id, *, experiment: bool) -> None:
     """Garde des routes qui créent une campagne sans passer par l'assistant de
-    déploiement : une expérimentation y vise une cohorte existante, pas en
-    pourcentage. Sans cohorte, sa version serait épinglée pour tout le parc.
-    Lève TargetError, avec le message de l'assistant.
+    déploiement : la cohorte visée existe et n'est pas du type retiré. Une
+    expérimentation en exige une : sans cohorte, sa version serait épinglée
+    pour tout le parc. Lève TargetError, avec le message de l'assistant.
     """
     has_cohort = target_cohort_id is not None and str(target_cohort_id).strip() != ""
-    validate_deploy_target(cur, target_mode="existing" if has_cohort else "all",
-                           cohort_id=target_cohort_id, experiment=True)
+    if has_cohort or experiment:
+        validate_deploy_target(cur, target_mode="existing" if has_cohort else "all",
+                               cohort_id=target_cohort_id, experiment=experiment)
 
 
 def resolve_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
                           emails: str = "", auto_name: str, auto_description: str = "",
-                          experiment: bool = False) -> int | None:
-    """Cohorte visée par un déploiement, ou None pour « tout le parc ».
+                          experiment: bool = False,
+                          progressive: bool = False) -> tuple[int | None, int | None]:
+    """(cohorte visée par un déploiement, pourcentage de son palier fixe).
+
+    La cohorte est None pour « tout le parc » et pour la cible « pourcentage »,
+    qui n'est pas une cohorte mais un palier fixe de la campagne ; le
+    pourcentage est None pour les autres cibles.
 
     Implémentation unique pour les formulaires de déploiement : contrôle
     (validate_deploy_target) puis création de la cohorte d'office s'il en faut
-    une. `auto_name` : préfixe de son nom (suffixé par `-<n>pct` ou `-manual`).
-    La cohorte « pourcentage » porte son pourcentage sous la clé `percentage`,
-    celle que lit app.main._resolve_device_cohorts (créée sans, elle ne
-    contenait personne).
+    une. `auto_name` : préfixe de son nom (suffixé par `-manual`).
     """
     spec = validate_deploy_target(cur, target_mode=target_mode, cohort_id=cohort_id,
-                                  percent=percent, emails=emails, experiment=experiment)
+                                  percent=percent, emails=emails, experiment=experiment,
+                                  progressive=progressive)
     if spec[0] == "all":
-        return None
+        return None, None
     if spec[0] == "cohort":
-        return spec[1]
+        return spec[1], None
     if spec[0] == "percent":
-        pct = spec[1]
-        return create_cohort(cur, name=f"{auto_name}-{pct}pct",
-                             description=auto_description or f"Auto: {pct}%",
-                             type="percentage", config={"percentage": pct})
+        return None, spec[1]
     email_list = spec[1]
     cid = create_cohort(cur, name=f"{auto_name}-manual",
                         description=auto_description or f"Auto: {len(email_list)} emails",
                         type="manual")
     add_members(cur, cid, [("email", e) for e in email_list])
-    return cid
+    return cid, None
 
 
 def delete_cohort(cur, cohort_id: int) -> bool:
@@ -220,15 +237,6 @@ def delete_cohort(cur, cohort_id: int) -> bool:
 
 def estimate_device_count(cur, cohort_type: str, value: str) -> int:
     """Estimate how many devices match a cohort definition."""
-    if cohort_type == "percentage":
-        total = 0
-        cur.execute("SELECT COUNT(DISTINCT client_uuid) FROM device_connections")
-        total = cur.fetchone()[0]
-        try:
-            pct = int(value)
-        except (ValueError, TypeError):
-            pct = 0
-        return round(total * pct / 100)
     if cohort_type == "email_pattern":
         cur.execute("""
             SELECT COUNT(DISTINCT client_uuid)

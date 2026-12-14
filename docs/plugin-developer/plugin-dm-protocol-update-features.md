@@ -60,7 +60,7 @@ sequenceDiagram
 
     Note over P,DM: ── Phase 3 : Config authentifiée (TTL refresh) ───
     P->>DM: GET /config/{device}/config.json<br/>X-Client-UUID: <uuid><br/>X-Plugin-Version: 1.2.0<br/>X-Platform-Type: libreoffice<br/>X-Platform-Version: 24.8.1<br/>X-Relay-Client: <id><br/>X-Relay-Key: <key>
-    DM->>DM: résoudre cohortes(email, uuid)<br/>calculer features(cohortes, plugin_version)<br/>résoudre update(cohortes, version_actuelle)
+    DM->>DM: résoudre cohortes(email)<br/>calculer features(cohortes, plugin_version)<br/>résoudre update(cohortes, version_actuelle)
     DM-->>P: 200 EnrichedConfigResponse (voir §4)
 
     Note over P,DM: ── Phase 4 : Mise à jour déclenchée ──────────────
@@ -134,7 +134,8 @@ communications et de la liste d'attente. Sur `/config` :
 3. **`DM_REQUIRE_VERIFIED_EMAIL=true`** retire ce repli : un appelant sans paire relais n'a pas
    d'adresse, et n'entre dans aucune cohorte par adresse.
 
-Les adresses se comparent sans tenir compte de la casse ni des espaces autour.
+Les adresses se comparent sans tenir compte de la casse ni des espaces autour. Le palier d'une campagne
+progressive se tire aussi sur cette adresse : un poste qui n'en présente aucune n'est servi qu'à 100 %.
 
 ```mermaid
 flowchart LR
@@ -535,9 +536,9 @@ client, la directive a exactement la même forme ; **deux règles changent** :
 | `artifact_url` | `/catalog/{slug}/download` (dernière main) | `/catalog/{slug}/download/{slug}-{version}.{ext}` (épinglée) |
 | Effet d'un downgrade | passe par le `rollback` déclaré | la cible est servie telle quelle |
 
-**Cible obligatoire.** Une campagne d'expérimentation vise une cohorte existante, non `percentage`
-(voir le mode opératoire, §3.3). Le formulaire de campagne et `POST /api/campaigns` refusent les
-autres cibles avec un 400.
+**Cible obligatoire.** Une campagne d'expérimentation vise une cohorte existante (voir le mode
+opératoire, §3.3). Le type `percentage` est retiré : une campagne qui le vise est refusée, d'expérimentation
+comme ordinaire. Le formulaire de campagne et `POST /api/campaigns` refusent les autres cibles avec un 400.
 
 **Ordre des versions en campagne générale.** Le serveur compare les pré-versions comme semver :
 `1.6.0-rc.2` < `1.6.0-rc.10` < `1.6.0`, la partie numérique d'un identifiant étant lue comme un
@@ -797,7 +798,7 @@ sequenceDiagram
     DB-->>API: liste cohortes
 
     API->>API: 4. Filtrer : device_in_cohort() pour chaque cohorte
-    Note right of API: percentage → hash(uuid) % 100<br/>email_pattern → regex sur l'adresse<br/>manual → lookup DB sur l'adresse<br/>keycloak_group → aucun poste (non évalué)
+    Note right of API: percentage → retiré (n'admet personne)<br/>email_pattern → regex sur l'adresse<br/>manual → lookup DB sur l'adresse<br/>keycloak_group → aucun poste (non évalué)
 
     API->>DB: 5. SELECT feature_flags + overrides WHERE cohort_id IN (...)
     DB-->>API: flags bruts + overrides

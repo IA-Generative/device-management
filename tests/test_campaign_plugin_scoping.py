@@ -175,7 +175,6 @@ def test_update_directive_includes_plugin_slug():
     directive = mod._build_update_directive(
         plugin_version="1.0.0",
         campaign=campaign,
-        client_uuid="uuid-1",
         device_name="mirai-libreoffice",
     )
     assert directive is not None

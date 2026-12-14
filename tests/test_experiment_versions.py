@@ -114,7 +114,7 @@ def test_pin_serves_suffixed_target_even_when_not_greater():
     mod = _load_module()
     d = mod._build_update_directive(plugin_version="1.5.0",
                                     campaign=_experiment_campaign(),
-                                    client_uuid="u1", device_name="mirai-libreoffice")
+                                    device_name="mirai-libreoffice")
     assert d is not None
     assert d["action"] == "update"
     assert d["target_version"] == "1.6.0-rc1"
@@ -126,7 +126,7 @@ def test_pin_serves_lower_numbered_prototype():
     mod = _load_module()
     d = mod._build_update_directive(plugin_version="2.0.0",
                                     campaign=_experiment_campaign(artifact_version="1.9.0-exp"),
-                                    client_uuid="u1", device_name="mirai-libreoffice")
+                                    device_name="mirai-libreoffice")
     assert d is not None
     assert d["action"] == "update"
     assert d["target_version"] == "1.9.0-exp"
@@ -136,7 +136,7 @@ def test_pin_none_when_already_on_target():
     mod = _load_module()
     d = mod._build_update_directive(plugin_version="1.6.0-rc1",
                                     campaign=_experiment_campaign(),
-                                    client_uuid="u1", device_name="mirai-libreoffice")
+                                    device_name="mirai-libreoffice")
     assert d is None, "pas de re-update quand le device est déjà sur la version cible"
 
 
@@ -146,7 +146,7 @@ def test_non_experiment_still_requires_greater_version():
     mod = _load_module()
     camp = _experiment_campaign(is_experiment=False, artifact_version="1.0.0")
     d = mod._build_update_directive(plugin_version="2.0.0", campaign=camp,
-                                    client_uuid="u1", device_name="mirai-libreoffice")
+                                    device_name="mirai-libreoffice")
     assert d is None
 
 
@@ -159,7 +159,7 @@ def test_experiment_directive_url_is_pinned_not_latest_main():
     mod = _load_module()
     d = mod._build_update_directive(plugin_version="1.5.0",
                                     campaign=_experiment_campaign(),
-                                    client_uuid="u1", device_name="mirai-libreoffice")
+                                    device_name="mirai-libreoffice")
     assert d["artifact_url"] != "/catalog/mirai-libreoffice/download", \
         "l'URL générique sert la dernière version publiée, pas le bras testé"
     assert d["target_version"] in d["artifact_url"]
@@ -171,7 +171,7 @@ def test_experiment_directive_url_round_trips_to_target_version():
     mod = _load_module()
     d = mod._build_update_directive(plugin_version="1.5.0",
                                     campaign=_experiment_campaign(),
-                                    client_uuid="u1", device_name="mirai-libreoffice")
+                                    device_name="mirai-libreoffice")
     seen = {}
     mod._serve_variant_by_filename = lambda slug, filename: None
     mod._serve_plugin_download = lambda slug, version_filter=None: seen.update(
@@ -190,7 +190,7 @@ def test_experiment_directive_url_falls_back_to_raw_binary_on_unknown_ext():
     camp = _experiment_campaign(
         artifact_s3_path="/data/content/binaries/libreoffice/plugin-1.6.0-rc1.tar.gz")
     d = mod._build_update_directive(plugin_version="1.5.0", campaign=camp,
-                                    client_uuid="u1", device_name="mirai-libreoffice")
+                                    device_name="mirai-libreoffice")
     assert d["artifact_url"] == "/binaries/libreoffice/plugin-1.6.0-rc1.tar.gz"
 
 
@@ -228,7 +228,7 @@ def test_general_campaign_url_is_pinned_on_the_campaign_version():
     mod = _load_module()
     camp = _experiment_campaign(is_experiment=False, artifact_version="2.0.0")
     d = mod._build_update_directive(plugin_version="1.0.0", campaign=camp,
-                                    client_uuid="u1", device_name="mirai-libreoffice")
+                                    device_name="mirai-libreoffice")
     assert d["artifact_url"] == "/catalog/mirai-libreoffice/download/mirai-libreoffice-2.0.0.oxt"
     assert d["target_version"] == "2.0.0"
 
@@ -241,7 +241,7 @@ def test_rollback_url_is_pinned_on_the_rollback_version():
     camp.update({"rollback_s3_path": "libreoffice/plugin-1.4.0.oxt",
                  "rollback_version": "1.4.0", "rollback_checksum": "sha256:" + "a" * 64})
     d = mod._build_update_directive(plugin_version="2.1.0", campaign=camp,
-                                    client_uuid="u1", device_name="mirai-libreoffice")
+                                    device_name="mirai-libreoffice")
     assert d["action"] == "rollback"
     assert d["target_version"] == "1.4.0"
     assert d["artifact_url"] == "/catalog/mirai-libreoffice/download/mirai-libreoffice-1.4.0.oxt"
@@ -255,7 +255,7 @@ def test_pinned_url_round_trips_for_update_and_rollback():
     camp.update({"rollback_s3_path": "libreoffice/plugin-1.4.0.oxt", "rollback_version": "1.4.0"})
     for installed, expected in (("1.0.0", "2.0.0"), ("2.1.0", "1.4.0")):
         d = mod._build_update_directive(plugin_version=installed, campaign=camp,
-                                        client_uuid="u1", device_name="mirai-libreoffice")
+                                        device_name="mirai-libreoffice")
         filename = d["artifact_url"].rsplit("/", 1)[-1]
         with patch.object(mod, "_serve_variant_by_filename", return_value=None), \
              patch.object(mod, "_serve_plugin_download") as served:

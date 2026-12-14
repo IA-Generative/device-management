@@ -18,12 +18,12 @@ flowchart TD
     F --> G{TC-M-01 validé ?}
     G -- non --> H[Rollback manuel\nanalyse logs]
     H --> C
-    G -- oui --> I[Activer campagne\nsur cohorte 5%]
+    G -- oui --> I[Activer campagne\nau palier 5%]
     I --> J[Monitorer 30 min\ncampaign_device_status]
     J --> K{Taux erreur\n< 2% ?}
     K -- non --> L[Déclencher rollback]
     L --> M[Analyser logs\ntelemetry]
-    K -- oui --> N[Élargir à 25%\npuis 100%]
+    K -- oui --> N[Élargir le palier\nà 25% puis 100%]
     N --> O[Campagne COMPLETED]
 ```
 
@@ -142,7 +142,7 @@ change. Mettre `DM_GITHUB_POLL_INTERVAL=0` coupe le relevé périodique sur un s
 
 ## 2. Créer et gérer les cohortes
 
-L'écran « Cohortes » de l'administration ne crée que des cohortes manuelles (§2.1), et y enregistre chaque ligne comme une adresse : une ligne sans `@` fait refuser toute la saisie. Les autres types se créent en SQL, comme ci-dessous, ou, pour un pourcentage, par l'assistant de déploiement.
+L'écran « Cohortes » de l'administration ne crée que des cohortes manuelles (§2.1), et y enregistre chaque ligne comme une adresse : une ligne sans `@` fait refuser toute la saisie. Les autres types se créent en SQL, comme ci-dessous. Le pourcentage n'est plus une cohorte : c'est un palier de la campagne (§2.2, §3.1), que pose l'assistant de déploiement.
 
 ### 2.1 Cohorte manuelle (liste d'emails)
 
@@ -164,24 +164,38 @@ personne reçoivent la même chose. Un membre `client_uuid` n'admet plus personn
 ligne `cohort.uuid_members_replaced`, avec le nombre de membres remplacés et restés. La page de la
 cohorte affiche les autres avec la mention « ignoré », et il reste à y ajouter l'adresse de la personne.
 
-### 2.2 Cohorte pourcentage (canary progressif)
+### 2.2 Cohorte pourcentage (retirée)
 
-```sql
-INSERT INTO cohorts (name, description, type, config)
-VALUES ('canary-5pct', '5% de la population', 'percentage', '{"percentage": 5}');
+Le type `percentage` est retiré : plus rien ne le crée, et le serveur ne l'évalue plus. Une cohorte de ce
+type restée en base n'admet personne, sans WARNING dans les journaux. L'écran « Cohortes » l'affiche
+« retirée », et les dérogations de flag et les communications qui la visent ne s'appliquent plus. Toute
+campagne qui la vise est refusée (400), ordinaire ou d'expérimentation.
+
+La migration 017 (ou `db/schema.sql`, rejoué à chaque démarrage hors chart) a retiré le
+type `percentage` : chaque campagne ordinaire qui visait une cohorte de ce type perd la cohorte et reçoit
+un palier fixe au même pourcentage (ses paliers horaires sont abandonnés ; à 100 %, elle n'a plus de
+palier). Une cohorte `percentage` que plus rien ne vise est supprimée ; celle qu'une expérimentation, une
+dérogation de flag ou une communication vise encore reste, affichée « retirée ». Le journal d'audit en
+garde la ligne `cohort.percentage_retired`, avec les comptes des campagnes déplacées, des cohortes
+supprimées, des cohortes gardées et des expérimentations restées sur une cohorte retirée.
+
+Rejouée, la migration ne change rien sur une base inchangée ; chaque passage qui convertit quelque chose
+ajoute une ligne au journal d'audit. Dans la version précédente, la cible « n % » crée encore une cohorte
+en pourcentage : une campagne créée ainsi pendant la montée de version, ou après un retour arrière, ne sert
+personne dans cette version, et sa page le signale (« La cohorte en pourcentage visée est retirée »). Hors
+chart, le démarrage suivant de cette version la convertit. Avec le chart, la base est déjà en 017 et le Job
+de migration ne la rejoue pas : la rejouer à la main, avec les mêmes accès à la base que ce Job.
+
+```bash
+alembic stamp 016 && alembic upgrade head
 ```
 
-**Pour élargir progressivement :**
+Depuis cette version, le palier d'une campagne se tire sur l'adresse de la personne, et non plus sur
+l'identifiant de l'installation. Sur une campagne en cours au moment de la montée de version, les postes
+déjà mis à jour le restent et le palier désigne d'autres personnes : une campagne à 10 % peut atteindre
+jusqu'à 20 % du parc.
 
-```sql
--- Passer à 25%
-UPDATE cohorts SET config = '{"percentage": 25}', updated_at = NOW()
-WHERE name = 'canary-5pct';
-
--- Passer à 100%
-UPDATE cohorts SET config = '{"percentage": 100}', updated_at = NOW()
-WHERE name = 'canary-5pct';
-```
+Le pourcentage s'exprime désormais comme palier fixe de la campagne : création au §3.1, élargissement au §6.3.
 
 ### 2.3 Cohorte groupe Keycloak
 
@@ -196,11 +210,11 @@ VALUES (
 -- L'appartenance à ce groupe n'est pas encore évaluée : aucun poste n'est servi.
 ```
 
-> **Config illisible.** Une cohorte dont `config` ne se lit pas pour son type (`percentage` absent
-> ou non entier, `pattern` absent ou non compilable, `group_name` absent ou vide) n'admet personne.
-> Le serveur la laisse de côté, journalise un WARNING `cohort <id> (<nom>, type <type>) ignored:
-> <raison>` (au plus une fois toutes les 10 minutes par cohorte, par raison et par processus) et évalue
-> les autres cohortes normalement.
+> **Config illisible.** Une cohorte dont `config` ne se lit pas pour son type (`pattern` absent ou non
+> compilable, `group_name` absent ou vide) n'admet personne. Le serveur la laisse de côté, journalise un
+> WARNING `cohort <id> (<nom>, type <type>) ignored: <raison>` (au plus une fois toutes les 10 minutes par
+> cohorte, par raison et par processus) et évalue les autres cohortes normalement. Une cohorte `percentage`
+> n'est pas concernée : son type n'est plus lu, elle n'admet personne sans rien journaliser (§2.2).
 
 ---
 
@@ -222,26 +236,40 @@ VALUES (
 > le deploy via l'admin le fait automatiquement.
 
 ```sql
+-- Campagne sans cohorte, palier fixe à 5 % (le pourcentage n'est plus une cohorte)
 INSERT INTO campaigns (
     name, description, type, status,
     plugin_id, target_cohort_id, artifact_id, rollback_artifact_id,
-    urgency, deadline_at,
+    urgency, deadline_at, rollout_config,
     created_by
 ) VALUES (
     'Mirai LO 2.0.0 — canary 5%',
-    'Déploiement version 2.0.0 sur cohorte canary initiale',
+    'Déploiement version 2.0.0 au palier fixe de 5 %',
     'plugin_update',
     'draft',                      -- toujours créer en draft !
     <plugin_id_mirai_libreoffice>, -- scope la campagne au bon plugin
-    <cohort_id_canary>,
+    NULL,                         -- pas de cohorte : le pourcentage est le palier
     <artifact_id_2_0_0>,
     <artifact_id_1_9_0>,          -- artifact de rollback
     'normal',
     NULL,
+    jsonb_build_object(
+      'fixed_percent', 5,
+      'stages', jsonb_build_array(jsonb_build_object(
+        'percent', 5, 'duration_hours', 876000, 'label', 'Palier fixe'))),
     'admin@example.com'
 );
 -- noter l'id : <campaign_id>
 ```
+
+Les formulaires d'administration (« Nouvelle version » de la fiche du plugin, assistant de déploiement)
+créent la même campagne quand la cible est « pourcentage » : sans cohorte, avec un palier fixe à n %.
+Le palier reste à n % tant qu'on ne l'élargit pas (§6.3).
+
+Une campagne à palier fixe est une campagne ordinaire : activée, elle remplace la campagne ordinaire en
+cours du plugin (§5), et les postes hors du palier gardent la version qu'ils ont. Pour proposer une
+version à des testeurs pendant que le reste du parc continue de recevoir la version générale, utiliser
+un bras d'expérimentation (§3.3).
 
 ### 3.2 Campagne de feature toggle
 
@@ -267,11 +295,10 @@ VALUES (<flag_id>, <cohort_all_id>, false, NULL);
 > **Coexistence.** Une campagne `is_experiment = true` **coexiste** avec le rollout
 > général : créer/activer l'une ne complète PAS l'autre. On peut donc pousser une
 > future version main (RC) à une cohorte de testeurs pendant que le stable continue
-> de tourner. Utiliser une cohorte **manuelle / email_pattern** —
-> **pas `percentage`** (deux cohortes % se recouvrent au lieu de partitionner). Le formulaire de
-> campagne et `POST /api/campaigns` refusent une campagne d'expérimentation qui ne vise pas une
-> cohorte existante non `percentage`, quel que soit son statut (400, avec le message de l'assistant).
-> Le SQL ci-dessous n'a pas ce contrôle.
+> de tourner. Utiliser une cohorte **manuelle / email_pattern**. Le type `percentage` est retiré
+> (§2.2) : le formulaire de campagne et `POST /api/campaigns` refusent une campagne d'expérimentation
+> qui ne vise pas une cohorte existante, ou qui vise une cohorte `percentage`, quel que soit son statut
+> (400, avec le message de l'assistant). Le SQL ci-dessous n'a pas ce contrôle.
 
 ```sql
 -- RC 1.6.0-rc1 servie à la cohorte de testeurs, en parallèle du rollout stable.
@@ -308,6 +335,9 @@ Comportement à connaître :
 - **Précédence.** Un device qui matche plusieurs campagnes actives résout dans l'ordre :
   bras ciblé (cohorte) > rollout général non ciblé, puis `priority` décroissante, puis
   `created_at`. Un device **hors** cohorte d'expé ne voit que le rollout général (témoin).
+  Le palier s'applique après ce choix : un device hors du palier de la campagne retenue n'en
+  reçoit rien et ne passe pas à la suivante. Une campagne à palier fixe ne vise aucune cohorte :
+  elle compte comme le rollout général.
 - **Portée de l'auto-complétion.** Une nouvelle **release générale** supersede toutes les
   campagnes non-expé du plugin (comme avant) mais laisse les expés. Une nouvelle **expé**
   ne remplace que l'expé active du **même plugin + même cohorte** (re-déploiement d'un bras).
@@ -354,12 +384,35 @@ tail -f ~/log.txt | grep -i "update\|enrich\|campaign"
 
 ## 5. Activer la campagne
 
+Le bouton « Activer » de la page de la campagne est le chemin recommandé : il applique la règle de
+remplacement de l'écran et de l'API. Activée en SQL, une campagne ordinaire ne clôt pas les autres
+campagnes ordinaires du plugin. Deux campagnes ordinaires actives ne se partagent pas les postes :
+`/config` en retient une par poste, selon la précédence du §3.3, puis applique son palier. L'autre ne
+sert alors personne, alors que sa page compte encore des postes éligibles, et un poste hors du palier
+de la campagne retenue ne reçoit rien. Pour obtenir l'état que donne l'écran, une seule campagne
+ordinaire active, clore les autres dans la même transaction :
+
 ```sql
 -- Uniquement après validation complète
+BEGIN;
 UPDATE campaigns
 SET status = 'active', updated_at = NOW()
 WHERE id = <campaign_id>;
+
+-- Campagne ordinaire seulement (pas une expérimentation) : elle remplace les autres campagnes
+-- ordinaires du plugin, et les anciennes campagnes sans plugin, comme le bouton « Activer »
+UPDATE campaigns
+SET status = 'completed', updated_at = NOW()
+WHERE (plugin_id = <plugin_id> OR plugin_id IS NULL) AND id <> <campaign_id>
+  AND type = 'plugin_update' AND COALESCE(is_experiment, false) = false
+  AND status IN ('active', 'paused');
+COMMIT;
 ```
+
+Exception : une campagne dont l'artefact sert une plage de versions d'hôte disjointe (le paquet
+Thunderbird 31 face au paquet Thunderbird 60) reste active ; l'exclure de la seconde requête par son id.
+Une campagne d'expérimentation (§3.3) n'est jamais close par la seconde requête ; pour activer un bras,
+ne jouer que la première.
 
 **Vérifier immédiatement :**
 
@@ -409,24 +462,38 @@ ORDER BY last_contact_at DESC;
 
 | Taux d'échec | Action |
 |---|---|
-| < 2% | Continuer, élargir à 25% |
+| < 2% | Continuer, élargir à 25% (§6.3) |
 | 2–10% | Pause, analyser les logs d'échec |
 | > 10% | Rollback immédiat |
 
 ### 6.3 Élargir progressivement
 
+Un palier fixe ne s'élargit pas avec le temps (§3.1). Pour le faire passer à 25 %, puis le retirer et
+servir tout le parc :
+
 ```sql
--- Phase 1 : 5% → vérifier 30 min
-UPDATE cohorts SET config = '{"percentage": 5}' WHERE id = <cohort_id>;
+-- Élargir le palier fixe de la campagne à 25 %
+UPDATE campaigns
+   SET rollout_config = jsonb_build_object(
+         'fixed_percent', 25,
+         'stages', jsonb_build_array(jsonb_build_object(
+           'percent', 25, 'duration_hours', 876000, 'label', 'Palier fixe'))),
+       updated_at = NOW()
+ WHERE id = <campaign_id> AND rollout_config ? 'fixed_percent';
 
--- Phase 2 : 25% → vérifier 2h
-UPDATE cohorts SET config = '{"percentage": 25}' WHERE id = <cohort_id>;
-
--- Phase 3 : 100%
-UPDATE cohorts SET config = '{"percentage": 100}' WHERE id = <cohort_id>;
--- ou supprimer la cohort cible pour cibler tout le monde
-UPDATE campaigns SET target_cohort_id = NULL WHERE id = <campaign_id>;
+-- Tout le parc : retirer le palier
+UPDATE campaigns SET rollout_config = NULL, updated_at = NOW() WHERE id = <campaign_id>;
 ```
+
+```sql
+-- Palier courant de la campagne (NULL : pas de palier, tout le parc)
+SELECT id, name, rollout_config FROM campaigns WHERE id = <campaign_id>;
+```
+
+Les deux valeurs (25 ici) doivent être le même nombre : `fixed_percent` et le `percent` du palier. Les postes
+déjà servis restent servis, puisque le rang d'une adresse ne bouge pas. Un poste sans adresse n'est servi
+qu'une fois le palier retiré. Un déploiement progressif (paliers temporisés) s'élargit seul et n'a pas
+besoin de cette recette. Le contrôle de l'écran pour élargir un palier fixe est prévu (#180) ; il n'existe pas encore.
 
 ---
 
@@ -646,7 +713,8 @@ tail -f ~/log.txt | grep -E "DM bootstrap|update|feature|enrich"
 
 # Questions à vérifier :
 # 1. Le plugin envoie-t-il X-Plugin-Version ?
-# 2. L'adresse du poste est-elle dans la cohorte ? Un poste sans adresse n'entre dans aucune cohorte manuelle, email_pattern ou Keycloak.
+# 2. L'adresse du poste est-elle dans la cohorte ? Un poste sans adresse n'entre dans aucune cohorte manuelle, email_pattern ou Keycloak, ni dans aucun palier en dessous de 100 %.
+#    Un poste hors du palier est un poste dont le rang de l'adresse dépasse le palier ; sans adresse, il attend 100 %.
 # 3. La campagne est-elle en status='active' ?
 # 4. L'artifact est-il compatible avec la platform_version déclarée ?
 # 5. Une cohorte est-elle ignorée ? Côté DM, chercher « ignored: » (WARNING, avec la raison)

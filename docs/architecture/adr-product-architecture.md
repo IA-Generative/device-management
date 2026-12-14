@@ -255,7 +255,7 @@ Draft → Active → (Paused) → Completed | Rolled Back
 
 **Ciblage** :
 - Tous les devices
-- Pourcentage (canary 5% → 25% → 100%)
+- Palier de pourcentage de la campagne (canary 5% → 25% → 100%), tiré sur l'adresse (pas une cohorte)
 - Pattern email (regex)
 - Groupe Keycloak
 - Cohorte manuelle (liste d'adresses)
