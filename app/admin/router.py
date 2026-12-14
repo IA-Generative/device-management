@@ -1397,18 +1397,6 @@ async def cohort_delete(request: Request, cohort_id: int):
         conn.close()
 
 
-@router.get("/api/cohorts/estimate")
-@require_admin
-async def api_cohort_estimate(request: Request, type: str = "", value: str = ""):
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cur:
-            count = cohorts_svc.estimate_device_count(cur, type, value)
-        return JSONResponse({"count": count})
-    finally:
-        conn.close()
-
-
 # ─── Feature Flags ────────────────────────────────────────────────────────
 
 @router.get("/flags", response_class=HTMLResponse)

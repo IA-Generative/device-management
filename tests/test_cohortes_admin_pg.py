@@ -637,3 +637,9 @@ def test_every_form_of_the_cohort_screens_shows_its_refusal(base):
              for form in re.findall(r'<form\b[^>]*hx-(?:post|delete)="/admin/cohorts[^"]*"[^>]*>', html, re.S)]
     assert len(forms) == 8
     assert all("data-refusal-alert" in form for form in forms), forms
+
+
+def test_no_route_estimates_a_cohort(base):
+    _page(base, "/admin/cohorts")     # pose la session d'administration
+    res = base.http.get("/admin/api/cohorts/estimate", params={"type": "email_pattern", "value": ".*"})
+    assert res.status_code == 404

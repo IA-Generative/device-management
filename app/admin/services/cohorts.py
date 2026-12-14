@@ -567,15 +567,3 @@ def delete_cohort(cur, cohort_id: int) -> dict | None:
     return {"name": row[0], "detached_campaigns": detached_campaigns,
             "detached_communications": detached_communications,
             "deleted_overrides": usage["overrides"]}
-
-
-def estimate_device_count(cur, cohort_type: str, value: str) -> int:
-    """Estimate how many devices match a cohort definition."""
-    if cohort_type == "email_pattern":
-        cur.execute("""
-            SELECT COUNT(DISTINCT client_uuid)
-            FROM device_connections
-            WHERE email ~* %s
-        """, (value,))
-        return cur.fetchone()[0]
-    return 0
