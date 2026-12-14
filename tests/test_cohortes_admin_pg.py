@@ -699,6 +699,14 @@ def test_first_page_lists_the_100_newest_addresses_and_leads_to_the_next(base):
     assert f"<code>{_UUID}</code>" in html
 
 
+def test_ignored_identifier_leads_the_first_page_before_the_first_address(base):
+    cohort_id, newest_first = _crowd(base, 120)
+
+    html = _page(base, f"/admin/cohorts/{cohort_id}")
+
+    assert html.index(f"<code>{_UUID}</code>") < html.index(f"<code>{newest_first[0]}</code>")
+
+
 def test_next_page_continues_where_the_first_stopped(base):
     cohort_id, newest_first = _crowd(base, 120)
 
@@ -795,3 +803,18 @@ def test_pagination_links_show_their_refusal(base):
     cohort_id, _ = _crowd(base, 120)
 
     assert re.search(r"<p\b[^>]*data-members-pages[^>]*data-refusal-alert", _page(base, f"/admin/cohorts/{cohort_id}"))
+
+
+def _numbered(prefix: str, count: int) -> str:
+    return "\n".join(f"{prefix}{n:03d}@example.org" for n in range(1, count + 1))
+
+
+def test_pages_of_two_bulk_adds_show_each_address_once_newest_batch_first(base):
+    _create_cohort(base, "it-cohortes-manuelle", type="manual", members=_numbered("ancien", 60))
+    cohort_id = _cohort_id(base, "it-cohortes-manuelle")
+    assert _add_members(base, cohort_id, _numbered("nouveau", 250)).status_code == 303
+
+    shown = [address for html in [_page(base, f"/admin/cohorts/{cohort_id}?page={n}") for n in (1, 2, 3, 4)]
+             for address in _addresses_shown(html)]
+
+    assert shown == _numbered("nouveau", 250).split("\n") + _numbered("ancien", 60).split("\n")
