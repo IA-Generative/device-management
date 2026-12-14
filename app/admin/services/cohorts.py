@@ -433,8 +433,8 @@ def validate_deploy_target(cur, *, target_mode: str, cohort_id="", percent="",
         return ("cohort", cid)
     if mode == "percent":
         if experiment:
-            raise TargetError("Une campagne d'expérimentation ne peut pas viser un pourcentage de "
-                              "comptes : choisissez une cohorte ou une liste d'adresses.")
+            raise TargetError("Une campagne d'expérimentation ne peut pas viser un pourcentage "
+                              "d'utilisateurs : choisissez une cohorte ou une liste d'adresses.")
         try:
             pct = int(str(percent).strip())
         except ValueError as e:

@@ -782,3 +782,10 @@ def test_every_gesture_answers_the_first_page_with_its_count_up_to_date(base, pa
 
     assert res.status_code == 200, res.text
     assert _pages_line(res.text) == line
+
+
+def test_refusing_a_percentage_for_an_experiment_names_it_like_the_screens(site):
+    res = site.upload("1.1.0-rc.1", campaign_kind="experiment", target_mode="percent", percent="10")
+
+    assert res.status_code == 400
+    assert "ne peut pas viser un pourcentage d'utilisateurs" in res.json()["detail"]
