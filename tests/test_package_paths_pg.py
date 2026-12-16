@@ -255,3 +255,65 @@ def test_catalog_refuses_a_type_folder_linked_outside(site):
     assert os.listdir(outside) == []
     assert _counts(site) == before_rows
     os.unlink(site.binaries / _LINK_TYPE)
+
+
+def test_deploy_stores_the_literal_path_when_the_binaries_folder_is_a_symlink(site, monkeypatch):
+    # La base garde le chemin tel qu'on l'a configuré : l'API retire le préfixe.
+    link = site.root / "binaries-link"
+    os.symlink(site.binaries, link)
+    monkeypatch.setenv("DM_LOCAL_BINARIES_DIR", str(link))
+    try:
+        res = site.deploy()
+        assert res.status_code == 303, res.text
+        assert _files(site.binaries) == {f"{_TYPE}/it-paths-type-1.0.0.xpi"}
+        assert site.sql("SELECT s3_path FROM artifacts WHERE device_type = %s", (_TYPE,)) \
+            == [(f"{link}/{_TYPE}/it-paths-type-1.0.0.xpi",)]
+    finally:
+        link.unlink()
+
+
+def test_catalog_stores_the_literal_path_when_the_binaries_folder_is_a_symlink(site, monkeypatch):
+    link = site.root / "binaries-link"
+    os.symlink(site.binaries, link)
+    monkeypatch.setenv("DM_LOCAL_BINARIES_DIR", str(link))
+    try:
+        res = site.create()
+        assert res.status_code == 303, res.text
+        assert _files(site.binaries) == {f"{_CAT_TYPE}/{_SLUG}-2.0.0.xpi"}
+        assert site.sql("SELECT a.s3_path FROM artifacts a JOIN plugins p ON p.id = a.plugin_id "
+                        "WHERE p.slug = %s", (_SLUG,)) \
+            == [(f"{link}/{_CAT_TYPE}/{_SLUG}-2.0.0.xpi",)]
+    finally:
+        link.unlink()
+
+
+def _package_linked_outside(site, folder: str, filename: str):
+    outside = site.root / "outside"
+    outside.mkdir(exist_ok=True)
+    target = outside / "target"
+    target.write_bytes(b"KEEP")
+    (site.binaries / folder).mkdir(exist_ok=True)
+    os.symlink(target, site.binaries / folder / filename)
+    return target
+
+
+def test_deploy_refuses_a_package_file_that_links_outside_the_binaries(site):
+    target = _package_linked_outside(site, _TYPE, "it-paths-type-1.0.0.xpi")
+    before_rows = _counts(site)
+    res = site.deploy()
+    assert res.status_code == 400, res.text
+    assert target.read_bytes() == b"KEEP"
+    assert _counts(site) == before_rows
+    os.unlink(site.binaries / _TYPE / "it-paths-type-1.0.0.xpi")
+    os.unlink(target)
+
+
+def test_catalog_refuses_a_package_file_that_links_outside_the_binaries(site):
+    target = _package_linked_outside(site, _CAT_TYPE, f"{_SLUG}-2.0.0.xpi")
+    before_rows = _counts(site)
+    res = site.create()
+    assert res.status_code == 400, res.text
+    assert target.read_bytes() == b"KEEP"
+    assert _counts(site) == before_rows
+    os.unlink(site.binaries / _CAT_TYPE / f"{_SLUG}-2.0.0.xpi")
+    os.unlink(target)
