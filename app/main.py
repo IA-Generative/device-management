@@ -2674,8 +2674,9 @@ def healthz():
             os.remove(test_path)
             checks["local_storage"] = {"status": "ok"}
         except Exception as e:
-            errors.append(f"Local enroll_dir not writable: {e!r}")
-            checks["local_storage"] = {"status": "error", "detail": str(e)}
+            logger.warning("healthz: local enroll_dir not writable: %r", e)
+            errors.append("Local enroll_dir not writable.")
+            checks["local_storage"] = {"status": "error"}
     else:
         checks["local_storage"] = {"status": "skipped"}
 
@@ -2689,8 +2690,9 @@ def healthz():
             s3.head_bucket(Bucket=settings.s3_bucket)
             checks["s3"] = {"status": "ok"}
         except Exception as e:
-            errors.append(f"S3 not reachable or unauthorized: {e!r}")
-            checks["s3"] = {"status": "error", "detail": str(e)}
+            logger.warning("healthz: S3 not reachable or unauthorized: %r", e)
+            errors.append("S3 not reachable or unauthorized.")
+            checks["s3"] = {"status": "error"}
     else:
         checks["s3"] = {"status": "skipped"}
 
@@ -2711,8 +2713,9 @@ def healthz():
             finally:
                 conn.close()
         except Exception as e:
-            errors.append(f"DB not reachable or unauthorized: {e!r}")
-            checks["db"] = {"status": "error", "detail": str(e)}
+            logger.warning("healthz: DB not reachable or unauthorized: %r", e)
+            errors.append("DB not reachable or unauthorized.")
+            checks["db"] = {"status": "error"}
 
     if errors:
         return JSONResponse(
@@ -2936,6 +2939,13 @@ def metrics():
 
 
 
+def _config_unavailable(exc: Exception) -> JSONResponse:
+    """Gabarit de configuration introuvable : le chemin reste dans les journaux."""
+    logger.error("config template unavailable: %s", exc)
+    return JSONResponse(status_code=500, content={"ok": False, "error": "Configuration unavailable",
+                                                  "code": "config_unavailable"})
+
+
 @app.get("/config/config.json")
 def get_config(request: Request, profile: str | None = None, device: str | None = None):
     """Return remote-config JSON (EnrichedConfigResponse v2).
@@ -2995,14 +3005,14 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                     try:
                         cfg = _load_config_template(prof, device=device_type or None, device_name=device_name or None, cur=rcur)
                     except FileNotFoundError as e:
-                        return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
+                        return _config_unavailable(e)
         except Exception:
             if dev in _DEVICE_TYPE_FALLBACK:
                 device_name, device_type, plugin_id, resolved_via = dev, dev, None, "fallback"
                 try:
                     cfg = _load_config_template(prof, device=device_type, device_name=device_name)
                 except FileNotFoundError as e:
-                    return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
+                    return _config_unavailable(e)
             else:
                 return JSONResponse(status_code=400, content={"ok": False, "error": "device inconnu"})
     elif dev:
@@ -3026,7 +3036,7 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                         cfg = _load_config_template(prof, device=device_type or None, device_name=device_name or None, cur=rcur)
                     except FileNotFoundError as e:
                         resolve_conn.close()
-                        return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
+                        return _config_unavailable(e)
                 resolve_conn.close()
             except Exception:
                 if dev in _DEVICE_TYPE_FALLBACK:
@@ -3036,17 +3046,17 @@ def get_config(request: Request, profile: str | None = None, device: str | None 
                 try:
                     cfg = _load_config_template(prof, device=device_type or None, device_name=device_name or None)
                 except FileNotFoundError as e:
-                    return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
+                    return _config_unavailable(e)
         else:
             try:
                 cfg = _load_config_template(prof, device=device_type or None, device_name=device_name or None)
             except FileNotFoundError as e:
-                return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
+                return _config_unavailable(e)
     else:
         try:
             cfg = _load_config_template(prof, device=device_type or None, device_name=device_name or None)
         except FileNotFoundError as e:
-            return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
+            return _config_unavailable(e)
 
     # ── STEP 3: Substitution + DM overrides ──
     cfg = _substitute_env(cfg)
@@ -3830,6 +3840,14 @@ def _unauthorized(request: Request) -> JSONResponse:
     return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
 
 
+def _internal_error(context: str) -> JSONResponse:
+    """Réponse 500 d'une route d'API, appelée dans un `except` : l'exception en cours
+    va dans les journaux, le client ne reçoit qu'un message fixe."""
+    logger.exception("%s failed", context)
+    return JSONResponse({"ok": False, "error": "Internal server error", "code": "internal_error"},
+                        status_code=500)
+
+
 def _verify_admin_token(request: Request) -> bool:
     """Jeton de service (X-Admin-Token == DM_QUEUE_ADMIN_TOKEN) ou clé d'API personnelle.
 
@@ -4271,9 +4289,8 @@ def _deploy_plugin_db_work(
             "warnings": ([bootstrap_info["message"]] if (bootstrap_info or {}).get("message") else [])
                         + list((bootstrap_info or {}).get("notes") or []),
         }, status_code=201)
-    except Exception as e:
-        logger.exception("api_plugin_deploy failed")
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    except Exception:
+        return _internal_error("api_plugin_deploy")
     finally:
         conn.close()
 
@@ -4357,8 +4374,8 @@ def _create_campaign_db_work(body: dict, db_url: str):
         return JSONResponse({"ok": True, "campaign_id": campaign_id}, status_code=201)
     except _cohorts_svc.TargetError as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    except Exception:
+        return _internal_error("api_create_campaign")
 
 
 @app.get("/api/campaigns")
@@ -4390,9 +4407,8 @@ def _list_campaigns_db_work(plugin, status, limit, db_url: str):
                 cur, plugin_slug=(plugin or "").strip() or None,
                 status=(status or "").strip() or None, limit=limit)
         return JSONResponse({"ok": True, "count": len(items), "campaigns": items})
-    except Exception as e:
-        logger.exception("api_list_campaigns failed")
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    except Exception:
+        return _internal_error("api_list_campaigns")
     finally:
         if conn is not None:
             conn.close()
@@ -4444,8 +4460,8 @@ def _api_campaign_action(campaign_id: int, new_status: str):
         if not updated:
             return JSONResponse({"ok": False, "error": "Campaign not found"}, status_code=404)
         return JSONResponse({"ok": True, "campaign_id": campaign_id, "status": new_status})
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    except Exception:
+        return _internal_error("api_campaign_action")
 
 
 @app.get("/api/campaigns/{campaign_id}/progress")
@@ -4517,8 +4533,8 @@ async def api_campaign_progress(campaign_id: int, request: Request):
             "failure_rate": failure_rate,
             "reach": reach,
         })
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    except Exception:
+        return _internal_error("api_campaign_progress")
 
 
 @app.post("/api/artifacts")
@@ -4606,8 +4622,8 @@ async def api_upload_artifact(request: Request):
             "bootstrap": bootstrap_info,
             "warnings": [bootstrap_info["message"]] if (bootstrap_info or {}).get("message") else [],
         }, status_code=201)
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    except Exception:
+        return _internal_error("api_upload_artifact")
 
 
 @app.get("/catalog/icons/{filename}")
@@ -4900,7 +4916,8 @@ def ops_health_full():
             detail = fn()
             checks[name] = {"status": "ok", "latency_ms": round((_time.monotonic()-t0)*1000), "detail": detail}
         except Exception as e:
-            checks[name] = {"status": "error", "latency_ms": round((_time.monotonic()-t0)*1000), "detail": str(e)[:100]}
+            logger.warning("ops health: %s check failed: %r", name, e)
+            checks[name] = {"status": "error", "latency_ms": round((_time.monotonic()-t0)*1000)}
 
     db_url = _db_url_bootstrap() or _db_url()
     if psycopg2 and db_url:
@@ -6214,8 +6231,8 @@ def files_delete(request: Request, path: str):
         return JSONResponse({"ok": True, "removed": False}, status_code=404)
     try:
         os.remove(full)
-    except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    except Exception:
+        return _internal_error("files_delete")
     return JSONResponse({"ok": True, "removed": True, "path": path})
 
 
@@ -6239,8 +6256,8 @@ def files_evict(request: Request):
                 cur.execute("SELECT s3_path FROM artifacts WHERE s3_path IS NOT NULL")
                 live = {r[0] for r in cur.fetchall() if r[0]}
             conn.close()
-        except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        except Exception:
+            return _internal_error("files_evict")
     from app.services import binaries as _binaries_svc
     removed = _binaries_svc.evict_orphan_cache(live)
     return JSONResponse({"ok": True, "removed": removed})
