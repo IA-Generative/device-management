@@ -24,7 +24,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
-from app.pathsafe import safe_path_join, safe_segment
+from app.pathsafe import name_part, require_name, safe_path_join, safe_segment
 from app.resilience import retry_transient
 
 from .. import runtime_config as rcfg
@@ -1736,6 +1736,8 @@ async def deploy_create(request: Request,
     error = artifacts_svc.validate_upload(binary.filename or "", binary.size or 0)
     if error:
         raise HTTPException(400, error)
+    require_name(device_type, "le type d'appareil")
+    require_name(version, "la version")
     # Plage de versions de l'hôte que ce binaire sert (facultative) : le paquet
     # Thunderbird 31 et le paquet Thunderbird 60 d'un même numéro coexistent.
     host = _host_target(min_host_version, max_host_version)
@@ -1782,7 +1784,7 @@ async def deploy_create(request: Request,
     _ext = os.path.splitext(binary.filename or "")[1] or ".oxt"
     # Fichier au nom du plugin quand il est connu : deux plugins de même type ne
     # s'écrasent pas sur disque, et le nom suit celui de la fiche du catalogue.
-    _safe_name = (_plugin_slug or name or device_type).strip().lower().replace(" ", "-")
+    _safe_name = name_part(_plugin_slug or name) or device_type.lower()
     _variant_part = f"-{host['variant']}" if host["variant"] else ""
     data, bootstrap_info = _prepare_package(
         data, keep_bootstrap, version=version, filename=f"{_safe_name}-{version}{_variant_part}{_ext}",
@@ -1792,7 +1794,7 @@ async def deploy_create(request: Request,
     checksum = artifacts_svc.compute_checksum(data)
     binaries_dir = os.getenv("DM_LOCAL_BINARIES_DIR", "/data/content/binaries")
     rel_path = f"{device_type}/{_safe_name}-{version}{_variant_part}{_ext}"
-    local_path = f"{binaries_dir}/{rel_path}"
+    local_path = safe_path_join(binaries_dir, rel_path)
 
     conn = get_db_connection()
     try:
@@ -1824,7 +1826,7 @@ async def deploy_create(request: Request,
             except cohorts_svc.TargetError as e:
                 raise HTTPException(400, str(e)) from e
 
-            os.makedirs(f"{binaries_dir}/{device_type}", exist_ok=True)
+            os.makedirs(safe_path_join(binaries_dir, device_type), exist_ok=True)
             with open(local_path, "wb") as f:
                 f.write(data)
             artifact_id = artifacts_svc.create_artifact(
@@ -2586,6 +2588,10 @@ async def catalog_create(request: Request):
         binary = form.get("binary")
         if binary and not hasattr(binary, "read"):
             binary = None
+    require_name(slug, "le slug")
+    require_name(device_type, "le type d'appareil")
+    if initial_version:
+        require_name(initial_version, "la version initiale")
     features = [f.strip() for f in key_features.split(",") if f.strip()] if key_features else []
     # Parse changelog: accept JSON array or markdown text
     parsed_changelog = None
@@ -2672,8 +2678,8 @@ async def catalog_create(request: Request):
                     checksum = artifacts_svc.compute_checksum(bin_data)
                     binaries_dir = os.getenv("DM_LOCAL_BINARIES_DIR", "/data/content/binaries")
                     rel_path = f"{device_type}/{norm_filename}"
-                    os.makedirs(f"{binaries_dir}/{device_type}", exist_ok=True)
-                    local_path = f"{binaries_dir}/{rel_path}"
+                    os.makedirs(safe_path_join(binaries_dir, device_type), exist_ok=True)
+                    local_path = safe_path_join(binaries_dir, rel_path)
                     with open(local_path, "wb") as f:
                         f.write(bin_data)
                     artifact_id = artifacts_svc.create_artifact(
@@ -2694,6 +2700,8 @@ async def catalog_create(request: Request):
                     # Un paquet refusé n'est pas une panne : rien n'est créé, et
                     # l'administrateur lit pourquoi (au lieu d'un plugin sans version).
                     raise HTTPException(422, str(refused)) from refused
+                except HTTPException:
+                    raise
                 except Exception as ver_err:
                     logger.warning("auto-version creation failed: %s", ver_err)
 
