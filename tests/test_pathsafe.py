@@ -150,6 +150,8 @@ def test_name_accepts_clean(value):
     "a\x00b",
     "1.2.0+build.7",
     "a" * 101,
+    None,
+    5,
 ])
 def test_name_refuses_anything_else_and_names_the_field(value):
     """Refusée telle quelle : pas de réduction au basename comme safe_segment."""
@@ -169,8 +171,11 @@ def test_name_refuses_anything_else_and_names_the_field(value):
     ("mon_plugin v2", "mon_plugin-v2"),
     ("a  b", "a--b"),
     ("it-owner-a", "it-owner-a"),
+    ("pilote_", "pilote_"),
+    ("pilote-", "pilote-"),
+    ("v2.", "v2."),
     ("../../etc/passwd", "etc-passwd"),
-    ("  -x- ", "x"),
+    ("  -x- ", "x-"),
     ("///", ""),
     ("", ""),
 ])

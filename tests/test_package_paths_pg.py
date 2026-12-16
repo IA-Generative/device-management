@@ -182,12 +182,14 @@ def test_deploy_converts_the_free_deployment_name(site):
 @pytest.mark.parametrize("name,stored", [
     ("", f"{_TYPE}-1.0.0.xpi"),
     ("mon_plugin v2", "mon_plugin-v2-1.0.0.xpi"),
+    ("pilote_", "pilote_-1.0.0.xpi"),
+    ("v2.", "v2.-1.0.0.xpi"),
 ])
 def test_deploy_keeps_the_path_of_valid_values(site, name, stored):
     assert site.deploy(name=name).status_code == 303
     assert _files(site.binaries) == {f"{_TYPE}/{stored}"}
     assert site.sql("SELECT s3_path FROM artifacts WHERE device_type = %s", (_TYPE,)) \
-        == [(os.path.realpath(site.binaries / _TYPE / stored),)]
+        == [(f"{site.binaries}/{_TYPE}/{stored}",)]
 
 
 def test_deploy_refuses_a_type_folder_linked_outside(site):
@@ -224,7 +226,7 @@ def test_catalog_keeps_the_path_of_valid_values(site):
     assert _files(site.binaries) == {f"{_CAT_TYPE}/{_SLUG}-2.0.0.xpi"}
     assert site.sql("SELECT a.s3_path FROM artifacts a JOIN plugins p ON p.id = a.plugin_id "
                     "WHERE p.slug = %s", (_SLUG,)) \
-        == [(os.path.realpath(site.binaries / _CAT_TYPE / f"{_SLUG}-2.0.0.xpi"),)]
+        == [(f"{site.binaries}/{_CAT_TYPE}/{_SLUG}-2.0.0.xpi",)]
 
 
 def test_catalog_refuses_a_type_folder_linked_outside(site):

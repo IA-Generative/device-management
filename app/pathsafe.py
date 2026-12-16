@@ -59,7 +59,7 @@ def require_name(value: str, field_label: str) -> str:
     Contrairement à ``safe_segment``, la valeur n'est pas réduite : un slug, un
     type d'appareil ou une version qui porte un chemin est refusé, pas corrigé.
     """
-    if not _NAME.fullmatch(value or ""):
+    if not isinstance(value, str) or not _NAME.fullmatch(value):
         raise HTTPException(
             status_code=400,
             detail=f"Valeur refusée pour {field_label} : lettres, chiffres, « . », « _ » et « - » "
@@ -71,8 +71,9 @@ def name_part(text: str) -> str:
     """Partie de nom de fichier tirée d'un texte libre (nom de déploiement).
 
     Accents retirés, minuscules, chaque autre caractère remplacé par « - » un pour
-    un : un nom déjà sûr garde exactement la forme qu'il avait. Vide si rien ne reste.
+    un, et rien en tête qui ne soit une lettre ou un chiffre : un nom qui suit déjà
+    la règle de ``require_name`` garde sa forme. Vide si rien ne reste.
     """
     plain = unicodedata.normalize("NFKD", text or "")
     plain = "".join(c for c in plain if not unicodedata.combining(c)).strip().lower()
-    return _NOT_NAME_CHAR.sub("-", plain).strip("-._")
+    return _NOT_NAME_CHAR.sub("-", plain).lstrip("-._")

@@ -1794,7 +1794,10 @@ async def deploy_create(request: Request,
     checksum = artifacts_svc.compute_checksum(data)
     binaries_dir = os.getenv("DM_LOCAL_BINARIES_DIR", "/data/content/binaries")
     rel_path = f"{device_type}/{_safe_name}-{version}{_variant_part}{_ext}"
-    local_path = safe_path_join(binaries_dir, rel_path)
+    # Chemin contrôlé pour l'écriture ; la base garde la forme lue par
+    # `_pull_binary_from_admin`, qui retire le préfixe /data/content/binaries/.
+    disk_path = safe_path_join(binaries_dir, rel_path)
+    local_path = f"{binaries_dir}/{rel_path}"
 
     conn = get_db_connection()
     try:
@@ -1827,7 +1830,7 @@ async def deploy_create(request: Request,
                 raise HTTPException(400, str(e)) from e
 
             os.makedirs(safe_path_join(binaries_dir, device_type), exist_ok=True)
-            with open(local_path, "wb") as f:
+            with open(disk_path, "wb") as f:
                 f.write(data)
             artifact_id = artifacts_svc.create_artifact(
                 cur, device_type=device_type, platform_variant=host["variant"],
@@ -2679,8 +2682,8 @@ async def catalog_create(request: Request):
                     binaries_dir = os.getenv("DM_LOCAL_BINARIES_DIR", "/data/content/binaries")
                     rel_path = f"{device_type}/{norm_filename}"
                     os.makedirs(safe_path_join(binaries_dir, device_type), exist_ok=True)
-                    local_path = safe_path_join(binaries_dir, rel_path)
-                    with open(local_path, "wb") as f:
+                    local_path = f"{binaries_dir}/{rel_path}"
+                    with open(safe_path_join(binaries_dir, rel_path), "wb") as f:
                         f.write(bin_data)
                     artifact_id = artifacts_svc.create_artifact(
                         cur, device_type=device_type, platform_variant="",
