@@ -229,6 +229,22 @@ def test_catalog_keeps_the_path_of_valid_values(site):
         == [(f"{site.binaries}/{_CAT_TYPE}/{_SLUG}-2.0.0.xpi",)]
 
 
+def test_catalog_without_initial_version_creates_the_entry_and_no_file(site):
+    res = site.create(initial_version="")
+    assert res.status_code == 303, res.text
+    assert site.sql("SELECT count(*) FROM plugins WHERE slug = %s", (_SLUG,)) == [(1,)]
+    assert _files(site.binaries) == set()
+
+
+def test_catalog_json_without_package_creates_the_entry_and_no_file(site):
+    res = site.http.post("/admin/catalog", json={
+        "slug": _SLUG, "name": "IT paths", "device_type": _CAT_TYPE, "initial_version": ""},
+        follow_redirects=False)
+    assert res.status_code == 303, res.text
+    assert site.sql("SELECT count(*) FROM plugins WHERE slug = %s", (_SLUG,)) == [(1,)]
+    assert _files(site.binaries) == set()
+
+
 def test_catalog_refuses_a_type_folder_linked_outside(site):
     outside = site.root / "outside"
     outside.mkdir(exist_ok=True)

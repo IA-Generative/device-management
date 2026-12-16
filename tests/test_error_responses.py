@@ -68,6 +68,7 @@ def test_config_without_template_answers_a_fixed_message(client, monkeypatch, ca
     assert res.status_code == 500
     body = res.json()
     assert body["ok"] is False and body["code"] == "config_unavailable"
+    assert body["error"] == "Configuration unavailable"
     assert _SECRET not in res.text and "/data/" not in res.text
     assert _SECRET in caplog.text
 
@@ -89,6 +90,25 @@ def test_healthz_reports_errors_without_their_text(client, monkeypatch, caplog):
     assert _SECRET in caplog.text
 
 
+def test_healthz_reports_unreachable_s3_without_its_text(client, monkeypatch, caplog):
+    class _UnreachableS3:
+        def head_bucket(self, **kwargs):
+            raise RuntimeError(f"could not reach {_SECRET}")
+
+    monkeypatch.setattr(m.settings, "store_enroll_locally", False)
+    monkeypatch.setattr(m.settings, "store_enroll_s3", True)
+    monkeypatch.setattr(m.settings, "s3_bucket", "dm")
+    monkeypatch.setattr(m, "s3_client", lambda: _UnreachableS3())
+    monkeypatch.setattr(m, "psycopg2", _RefusingPsycopg2())
+    res = client.get("/healthz")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["checks"]["s3"] == {"status": "error"}
+    assert "S3 not reachable or unauthorized." in body["errors"]
+    assert _SECRET not in res.text
+    assert _SECRET in caplog.text
+
+
 def test_full_health_reports_errors_without_their_text(client, monkeypatch, caplog):
     from app.services import relay_assistant, relay_probe
     for var in ("DM_AUTH_JWKS_URL", "ADMIN_OIDC_ISSUER_URL", "KEYCLOAK_ISSUER_URL", "LLM_BASE_URL"):
@@ -97,6 +117,7 @@ def test_full_health_reports_errors_without_their_text(client, monkeypatch, capl
     monkeypatch.setattr(relay_probe, "sonder_toutes", lambda: {"cibles": {}})
     res = client.get("/ops/health/full")
     assert res.status_code == 200
+    assert res.json()["status"] == "error"
     postgres = res.json()["services"]["postgres"]
     assert postgres["status"] == "error" and "detail" not in postgres
     assert _SECRET not in res.text
