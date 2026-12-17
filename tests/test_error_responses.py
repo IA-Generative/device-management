@@ -1,8 +1,8 @@
 """Une erreur interne ne renvoie au client qu'un message fixe et un code stable.
 
 Le détail (chemin, hôte, texte de l'exception) va dans les journaux du serveur.
-Chaque test provoque une erreur dont le texte porte ``_SECRET`` et vérifie qu'il
-n'apparaît que dans les journaux.
+Chaque test provoque une erreur dont le texte porte un marqueur propre (``_SECRET``
+par défaut) et vérifie qu'il n'apparaît que dans les journaux.
 """
 
 import io
@@ -15,6 +15,8 @@ from fastapi.testclient import TestClient
 import app.main as m
 
 _SECRET = "db-secret-host.internal"
+_LOCAL_MARKER = "nas-enroll-share.internal"
+_S3_MARKER = "s3-bucket-host.internal"
 
 
 class _BrokenConnection:
@@ -35,6 +37,30 @@ class _BrokenPsycopg2:
 class _RefusingPsycopg2:
     def connect(self, *args, **kwargs):
         raise RuntimeError(f"could not reach {_SECRET}")
+
+
+class _HealthyCursor:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql):
+        pass
+
+
+class _HealthyConnection:
+    def cursor(self):
+        return _HealthyCursor()
+
+    def close(self):
+        pass
+
+
+class _HealthyPsycopg2:
+    def connect(self, *args, **kwargs):
+        return _HealthyConnection()
 
 
 @pytest.fixture
@@ -73,38 +99,54 @@ def test_config_without_template_answers_a_fixed_message(client, monkeypatch, ca
     assert _SECRET in caplog.text
 
 
-def test_healthz_reports_errors_without_their_text(client, monkeypatch, caplog):
+def test_healthz_local_storage_failure_hides_its_text(client, monkeypatch, caplog):
     monkeypatch.setattr(m.settings, "store_enroll_locally", True)
     monkeypatch.setattr(m.settings, "store_enroll_s3", False)
     monkeypatch.setattr(m.settings, "binaries_mode", "local")
     monkeypatch.setattr(m, "_ensure_dir", lambda path: (_ for _ in ()).throw(
-        PermissionError(f"/{_SECRET}/enroll")))
-    monkeypatch.setattr(m, "psycopg2", _RefusingPsycopg2())
+        PermissionError(f"/{_LOCAL_MARKER}/enroll")))
+    monkeypatch.setattr(m, "psycopg2", _HealthyPsycopg2())
     res = client.get("/healthz")
+    body = res.json()
     assert res.status_code == 200
-    checks = res.json()["checks"]
-    assert checks["local_storage"] == {"status": "error"}
-    assert checks["db"] == {"status": "error"}
-    assert len(res.json()["errors"]) == 2
-    assert _SECRET not in res.text
-    assert _SECRET in caplog.text
+    assert body["checks"] == {"local_storage": {"status": "error"},
+                              "s3": {"status": "skipped"}, "db": {"status": "ok"}}
+    assert body["errors"] == ["Local enroll_dir not writable."]
+    assert _LOCAL_MARKER not in res.text
+    assert _LOCAL_MARKER in caplog.text
 
 
-def test_healthz_reports_unreachable_s3_without_its_text(client, monkeypatch, caplog):
+def test_healthz_s3_failure_hides_its_text(client, monkeypatch, caplog):
     class _UnreachableS3:
         def head_bucket(self, **kwargs):
-            raise RuntimeError(f"could not reach {_SECRET}")
+            raise RuntimeError(f"could not reach {_S3_MARKER}")
 
     monkeypatch.setattr(m.settings, "store_enroll_locally", False)
     monkeypatch.setattr(m.settings, "store_enroll_s3", True)
     monkeypatch.setattr(m.settings, "s3_bucket", "dm")
     monkeypatch.setattr(m, "s3_client", lambda: _UnreachableS3())
+    monkeypatch.setattr(m, "psycopg2", _HealthyPsycopg2())
+    res = client.get("/healthz")
+    body = res.json()
+    assert res.status_code == 200
+    assert body["checks"] == {"local_storage": {"status": "skipped"},
+                              "s3": {"status": "error"}, "db": {"status": "ok"}}
+    assert body["errors"] == ["S3 not reachable or unauthorized."]
+    assert _S3_MARKER not in res.text
+    assert _S3_MARKER in caplog.text
+
+
+def test_healthz_db_failure_hides_its_text(client, monkeypatch, caplog):
+    monkeypatch.setattr(m.settings, "store_enroll_locally", False)
+    monkeypatch.setattr(m.settings, "store_enroll_s3", False)
+    monkeypatch.setattr(m.settings, "binaries_mode", "local")
     monkeypatch.setattr(m, "psycopg2", _RefusingPsycopg2())
     res = client.get("/healthz")
-    assert res.status_code == 200
     body = res.json()
-    assert body["checks"]["s3"] == {"status": "error"}
-    assert "S3 not reachable or unauthorized." in body["errors"]
+    assert res.status_code == 200
+    assert body["checks"] == {"local_storage": {"status": "skipped"},
+                              "s3": {"status": "skipped"}, "db": {"status": "error"}}
+    assert body["errors"] == ["DB not reachable or unauthorized."]
     assert _SECRET not in res.text
     assert _SECRET in caplog.text
 
