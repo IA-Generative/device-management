@@ -16,11 +16,15 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 
 from fastapi import HTTPException
 
 # Segment sûr : un seul composant de chemin (ni "/", ni "..", ni nul).
 _SAFE_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+# Règle des noms saisis dans l'admin (slug, type d'appareil, version), celle des slugs.
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+_NOT_NAME_CHAR = re.compile(r"[^a-z0-9._-]")
 
 
 def safe_path_join(base_dir: str, relative_path: str) -> str:
@@ -47,3 +51,29 @@ def safe_segment(value: str, field: str = "name") -> str:
     if not _SAFE_SEGMENT.fullmatch(value):
         raise HTTPException(status_code=400, detail=f"invalid {field}")
     return value
+
+
+def require_name(value: str, field_label: str) -> str:
+    """Renvoie ``value`` si c'est un nom de fichier simple, sinon lève ``HTTPException(400)``.
+
+    Contrairement à ``safe_segment``, la valeur n'est pas réduite : un slug, un
+    type d'appareil ou une version qui porte un chemin est refusé, pas corrigé.
+    """
+    if not isinstance(value, str) or not _NAME.fullmatch(value):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Valeur refusée pour {field_label} : lettres, chiffres, « . », « _ » et « - » "
+                   "seulement, 100 caractères au plus, en commençant par une lettre ou un chiffre.")
+    return value
+
+
+def name_part(text: str) -> str:
+    """Partie de nom de fichier tirée d'un texte libre (nom de déploiement).
+
+    Accents retirés, minuscules, chaque autre caractère remplacé par « - » un pour
+    un, et rien en tête qui ne soit une lettre ou un chiffre : un nom qui suit déjà
+    la règle de ``require_name`` garde sa forme. Vide si rien ne reste.
+    """
+    plain = unicodedata.normalize("NFKD", text or "")
+    plain = "".join(c for c in plain if not unicodedata.combining(c)).strip().lower()
+    return _NOT_NAME_CHAR.sub("-", plain).lstrip("-._")

@@ -10,7 +10,7 @@ import os
 import pytest
 from fastapi import HTTPException
 
-from app.pathsafe import safe_path_join, safe_segment
+from app.pathsafe import name_part, require_name, safe_path_join, safe_segment
 
 # ---------------------------------------------------------------------------
 # safe_path_join
@@ -120,3 +120,66 @@ def test_segment_rejects_invalid(value):
     with pytest.raises(HTTPException) as exc:
         safe_segment(value, "field")
     assert exc.value.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# require_name
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value", [
+    "libreoffice",
+    "it-owner-a",
+    "0.24.0-rc.179",
+    "Mon_Plugin.2",
+    "a" * 100,
+])
+def test_name_accepts_clean(value):
+    assert require_name(value, "la version") == value
+
+
+@pytest.mark.parametrize("value", [
+    "../x",
+    "a/b",
+    "1.0.0/../../x",
+    "..",
+    "",
+    ".hidden",
+    "-x",
+    "a b",
+    "é",
+    "a\x00b",
+    "1.2.0+build.7",
+    "a" * 101,
+    None,
+    5,
+])
+def test_name_refuses_anything_else_and_names_the_field(value):
+    """Refusée telle quelle : pas de réduction au basename comme safe_segment."""
+    with pytest.raises(HTTPException) as exc:
+        require_name(value, "la version")
+    assert exc.value.status_code == 400
+    assert "la version" in exc.value.detail
+
+
+# ---------------------------------------------------------------------------
+# name_part
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text,expected", [
+    ("Déploiement pilote", "deploiement-pilote"),
+    ("Plugin-Écrit", "plugin-ecrit"),
+    ("mon_plugin v2", "mon_plugin-v2"),
+    ("a  b", "a--b"),
+    ("it-owner-a", "it-owner-a"),
+    ("pilote_", "pilote_"),
+    ("pilote-", "pilote-"),
+    ("v2.", "v2."),
+    ("../../etc/passwd", "etc-passwd"),
+    ("  -x- ", "x-"),
+    ("///", ""),
+    ("", ""),
+])
+def test_name_part_keeps_one_safe_segment(text, expected):
+    out = name_part(text)
+    assert out == expected
+    assert "/" not in out and not out.startswith(".")
