@@ -307,6 +307,7 @@ def test_en_tetes_entrants_retires_et_identite_posee_par_le_dm():
         "X-Agent-Email": "prefet@example.com",   # forgé par le poste : ne passe jamais
         "X_Agent_Email": "prefet@example.com",   # variante à tirets bas, confondue par certains serveurs
         "Cookie": "session=abc",
+        "Origin": "https://page.test",
         "X-Relay-Proxy-Token": "jeton-de-proxy",
         "X-Forwarded-For": "10.0.0.1",
         "Accept-Encoding": "br",
@@ -322,7 +323,7 @@ def test_en_tetes_entrants_retires_et_identite_posee_par_le_dm():
     assert sortant.headers.get_list("x-agent-email") == ["alice@example.com"]
     assert sortant.headers["authorization"] == "Bearer jeton-de-service-1"
     assert sortant.headers["host"] == "eloignement.test"
-    for absent in ("cookie", "x-relay-client", "x-relay-key", "x-relay-proxy-token", "x-user-authorization",
+    for absent in ("cookie", "origin", "x-relay-client", "x-relay-key", "x-relay-proxy-token", "x-user-authorization",
                    "x-forwarded-for", "x-client-id", "x-client-key", "x_agent_email"):
         assert absent not in sortant.headers, absent
     # Aucune trace du jeton de la personne ni de la clé du poste, où que ce soit.

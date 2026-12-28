@@ -43,6 +43,9 @@ _EN_TETES_RETIRES = frozenset({
     "authorization", "cookie", "x-user-authorization", "x-agent-email", "host",
     "x-client-id", "x-client-key",
     "forwarded", "x-real-ip",
+    # L'appel amont est fait par le DM, de serveur à serveur : l'origine du poste n'a pas à
+    # déclencher la politique CORS de l'amont.
+    "origin",
     "content-length", "transfer-encoding", "connection", "keep-alive", "te", "trailer", "upgrade", "expect",
     "accept-encoding",
 })
