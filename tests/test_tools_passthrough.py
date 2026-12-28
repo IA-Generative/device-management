@@ -514,17 +514,17 @@ def test_auth_personne_reponse_jamais_mise_en_cache():
     assert res.headers["cache-control"] == "no-store"
 
 
-@pytest.mark.parametrize("base_url, hotes", [
+@pytest.mark.parametrize("adresse, hotes", [
     ("https://astro.test", ""),                     # liste du déploiement vide
     ("https://ailleurs.test", "astro.test"),        # hôte hors liste
     ("https://astro.test:8443", "astro.test"),      # le port fait partie de l'hôte comparé
     ("http://astro.test", "astro.test"),            # pas de jeton en clair
     ("https://u:p@astro.test", "astro.test"),       # identifiants dans l'adresse
 ])
-def test_registre_auth_personne_refuse_un_hote_non_admis(monkeypatch, base_url, hotes):
+def test_registre_auth_personne_refuse_un_hote_non_admis(monkeypatch, adresse, hotes):
     monkeypatch.setenv("DM_TOOLS_PERSONNE_HOSTS", hotes)
     from app.tools import registry
-    assert registry._parse_service({**SERVICE_ASTRO, "base_url": base_url}) is None
+    assert registry._parse_service({**SERVICE_ASTRO, "base_url": adresse}) is None
 
 
 def test_auth_personne_hote_non_admis_ni_annonce_ni_appelable(monkeypatch):
