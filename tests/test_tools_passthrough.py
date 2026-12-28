@@ -42,6 +42,7 @@ SECRETS_AUTORISES = "ELOIGNEMENT_CLIENT_SECRET,LECTURE_JETON,ASYNC_API_KEY_ELOIG
 @pytest.fixture(autouse=True)
 def _secrets_autorises(monkeypatch):
     monkeypatch.setenv("DM_TOOLS_SECRET_ENVS", SECRETS_AUTORISES)
+    monkeypatch.setenv("DM_TOOLS_PERSONNE_HOSTS", "astro.test")
 
 
 class Amont:
@@ -501,6 +502,36 @@ def test_auth_personne_sans_jeton_de_la_personne_401_sans_appel_amont():
     _, client, amont = _setup({"services": [SERVICE_ASTRO]})
     res = client.get("/tools/v1/astro/api/v1/suivi/tete", headers=enroll(client))
     assert res.status_code == 401
+    assert amont.requests == []
+
+
+def test_auth_personne_reponse_jamais_mise_en_cache():
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    amont.reponse = lambda request: httpx.Response(200, json={"tete": 1},
+                                                   headers={"Cache-Control": "public, max-age=600"})
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete", headers=_entetes(client))
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("base_url, hotes", [
+    ("https://astro.test", ""),                     # liste du déploiement vide
+    ("https://ailleurs.test", "astro.test"),        # hôte hors liste
+    ("https://astro.test:8443", "astro.test"),      # le port fait partie de l'hôte comparé
+    ("http://astro.test", "astro.test"),            # pas de jeton en clair
+    ("https://u:p@astro.test", "astro.test"),       # identifiants dans l'adresse
+])
+def test_registre_auth_personne_refuse_un_hote_non_admis(monkeypatch, base_url, hotes):
+    monkeypatch.setenv("DM_TOOLS_PERSONNE_HOSTS", hotes)
+    from app.tools import registry
+    assert registry._parse_service({**SERVICE_ASTRO, "base_url": base_url}) is None
+
+
+def test_auth_personne_hote_non_admis_ni_annonce_ni_appelable(monkeypatch):
+    monkeypatch.setenv("DM_TOOLS_PERSONNE_HOSTS", "")
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete", headers=_entetes(client))
+    assert res.status_code == 404
     assert amont.requests == []
 
 

@@ -233,10 +233,11 @@ async def relayer(service: Service, request: Request, chemin: str, corps: bytes,
     suivi = service.follow
     if suivi and request.method == "POST" and chemin in suivi.paths and 200 <= resp.status_code < 300:
         return await _suivre(service, suivi, contenu)
-    return Response(
-        content=contenu, status_code=resp.status_code,
-        headers={nom: resp.headers[nom] for nom in _EN_TETES_REPONSE if nom in resp.headers},
-    )
+    en_tetes = {nom: resp.headers[nom] for nom in _EN_TETES_REPONSE if nom in resp.headers}
+    if service.auth_amont and service.auth_amont.kind == "personne":
+        # Données servies selon les droits de la personne : aucun cache ne doit les garder.
+        en_tetes["cache-control"] = "no-store"
+    return Response(content=contenu, status_code=resp.status_code, headers=en_tetes)
 
 
 async def _lire_reponse(service: Service, resp: httpx.Response) -> bytes:
