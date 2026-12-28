@@ -259,7 +259,7 @@ def _parse_auth_amont(sid: str, brut) -> AuthAmont | None:
     if kind == "personne":
         # Le jeton vérifié de la personne est transmis à l'amont : aucun secret du DM n'est
         # en jeu, donc ni `secret_env` ni DM_TOOLS_SECRET_ENVS.
-        return AuthAmont(kind="personne", secret_env="")
+        return AuthAmont(kind="personne", secret_env="")  # nosec B106: nom de variable vide, aucun secret
     secret_env = str(brut.get("secret_env") or "").strip()
     if kind not in AUTHS_AMONT or not _NOM_VARIABLE.match(secret_env):
         logger.warning("tools registry: service %s refusé, auth.kind ou auth.secret_env invalide", sid)
