@@ -142,9 +142,13 @@ secrets de l'amont.
    `email` du jeton de la personne, dans l'en-tête nommé. Un en-tête de ce nom envoyé par le poste
    est écrasé. Jeton sans adresse exploitable : `403`, aucun appel amont. À la différence des
    services `rest` et `mcp`, le jeton de la personne **n'est pas transmis** à l'amont : l'appel est
-   fait au nom du DM, qui atteste l'adresse.
+   fait au nom du DM, qui atteste l'adresse. Seule exception, `auth.kind` `personne` (tableau
+   ci-dessous).
 6. **Il rend la réponse amont telle quelle** : code, corps, et les seuls en-têtes `Content-Type`,
-   `Location`, `ETag`, `Retry-After`. Une redirection n'est pas suivie, elle est rendue. Une
+   `Location`, `ETag`, `Retry-After`. Une redirection (`3xx` sauf `304`) n'est **ni suivie ni
+   rendue** : elle devient `502 redirect_refused`, sans son `Location`. Le poste appelle le relais
+   avec ses identifiants ; un client qui suivrait une redirection rendue les porterait à l'adresse
+   choisie par l'amont. Une
    réponse au-delà de `max_body_mb` n'est pas coupée mais refusée (`502`).
 
 Une panne réseau de l'amont donne `502` (injoignable) ou `504` (délai), au format d'erreur du

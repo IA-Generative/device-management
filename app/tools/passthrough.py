@@ -208,7 +208,10 @@ async def relayer(service: Service, request: Request, chemin: str, corps: bytes,
     """Appelle l'amont et rend sa réponse telle quelle : code, corps et en-têtes utiles.
 
     Une panne réseau devient 502 (injoignable) ou 504 (délai), avec un message qui ne cite
-    ni adresse ni détail de l'erreur. Une redirection n'est pas suivie : elle est rendue.
+    ni adresse ni détail de l'erreur. Une redirection n'est ni suivie ni rendue : elle devient
+    un 502 sans son `Location`. Le poste joint le relais avec ses identifiants (clé du poste,
+    jeton de la personne) : un client qui suivrait une redirection rendue les porterait vers
+    une adresse choisie par l'amont. `304 Not Modified` n'est pas une redirection et passe.
     """
     url = service.upstream + chemin
     if request.url.query:
@@ -228,6 +231,9 @@ async def relayer(service: Service, request: Request, chemin: str, corps: bytes,
     except httpx.HTTPError as exc:
         logger.warning("tools: %s injoignable: %s", service.id, exc.__class__.__name__)
         raise ToolsError(502, "unavailable", f"{service.label} est injoignable") from exc
+    if 300 <= resp.status_code < 400 and resp.status_code != 304:
+        logger.warning("tools: %s a répondu par une redirection (%s), refusée", service.id, resp.status_code)
+        raise ToolsError(502, "redirect_refused", f"{service.label} a répondu par une redirection ({resp.status_code})")
     if resp.status_code == 401 and service.auth_amont and service.auth_amont.kind == "client_credentials":
         _jetons.pop(_cle_jeton(service), None)  # jeton refusé : le prochain appel en redemande un
     suivi = service.follow

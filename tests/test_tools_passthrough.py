@@ -579,10 +579,28 @@ def test_reponse_sans_corps_et_redirection_non_suivie():
     amont.reponse = lambda request: httpx.Response(204)
     res = client.delete("/tools/v1/eloignement/v1/dossiers/12", headers=_entetes(client))
     assert res.status_code == 204 and res.content == b""
-    amont.reponse = lambda request: httpx.Response(302, headers={"Location": "https://ailleurs.test/login"})
+    assert [r.url.host for r in amont.appels] == ["eloignement.test"]
+
+
+@pytest.mark.parametrize("statut", [301, 302, 303, 307, 308])
+def test_redirection_amont_ni_suivie_ni_rendue_502(statut):
+    # Un client qui suivrait un Location rendu y porterait la clé du poste et le jeton de la personne.
+    _, client, amont = _setup()
+    amont.reponse = lambda request: httpx.Response(statut, headers={"Location": "https://ailleurs.test/login"})
     res = client.get("/tools/v1/eloignement/v1/dossiers/12", headers=_entetes(client), follow_redirects=False)
-    assert res.status_code == 302
-    assert [r.url.host for r in amont.appels] == ["eloignement.test", "eloignement.test"]
+    assert res.status_code == 502
+    assert res.json()["error"]["code"] == "redirect_refused"
+    assert "location" not in res.headers
+    assert "ailleurs.test" not in res.text
+    assert [r.url.host for r in amont.appels] == ["eloignement.test"]
+
+
+def test_304_non_modifie_rendu_tel_quel():
+    _, client, amont = _setup()
+    amont.reponse = lambda request: httpx.Response(304, headers={"ETag": '"v1"'})
+    res = client.get("/tools/v1/eloignement/v1/dossiers/12", headers={**_entetes(client), "If-None-Match": '"v1"'})
+    assert res.status_code == 304
+    assert res.headers["etag"] == '"v1"'
 
 
 def test_reponse_binaire_rendue_octet_pour_octet():
