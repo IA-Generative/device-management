@@ -452,6 +452,65 @@ def test_secret_absent_de_l_environnement_503_sans_appel_amont(monkeypatch):
     assert amont.requests == []
 
 
+SERVICE_ASTRO = {
+    "id": "astro", "label": "Astro", "protocol": "passthrough", "base_url": "https://astro.test",
+    "paths": ["/api/v1/suivi/"], "methods": ["GET"], "auth": {"kind": "personne"},
+}
+
+
+def test_auth_personne_transmet_le_jeton_verifie_sans_secret(monkeypatch):
+    # Aucun secret du DM en jeu : le service est servi même sans DM_TOOLS_SECRET_ENVS.
+    monkeypatch.setenv("DM_TOOLS_SECRET_ENVS", "")
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    h = {**_entetes(client), "Cookie": "session=abc"}
+    res = client.get("/tools/v1/astro/api/v1/suivi/lignes?apres=12&generation=3&limite=500", headers=h)
+    assert res.status_code == 200, res.text
+    sortant = amont.appels[-1]
+    assert str(sortant.url) == "https://astro.test/api/v1/suivi/lignes?apres=12&generation=3&limite=500"
+    assert sortant.headers.get_list("authorization") == [h["X-User-Authorization"]]
+    for absent in ("x-user-authorization", "x-relay-client", "x-relay-key", "cookie", "x-agent-email"):
+        assert absent not in sortant.headers, absent
+    assert h["X-Relay-Key"] not in repr(sortant.headers.raw)
+    assert amont.jetons_emis == 0
+
+
+def test_auth_personne_l_identite_du_poste_par_llmtoken_n_atteint_pas_l_amont():
+    mod, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    from app.llm.tokens import mint_llm_token
+    enroll(client)
+    client_uuid = next(iter(mod._RELAY_MEMORY_STORE.values()))["client_uuid"]
+    llm_token, _ = mint_llm_token(client_uuid=client_uuid, email="poste@example.com")
+    personne = _personne()
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete",
+                     headers={"Authorization": f"Bearer {llm_token}", **personne})
+    assert res.status_code == 200, res.text
+    assert amont.appels[-1].headers.get_list("authorization") == [personne["X-User-Authorization"]]
+    assert llm_token not in repr(amont.appels[-1].headers.raw)
+
+
+def test_auth_personne_refus_de_l_amont_rendu_tel_quel():
+    # Le poste renouvelle sa session sur un 401 : il doit le voir, avec le corps de l'amont.
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    amont.reponse = lambda request: httpx.Response(401, json={"detail": "Session absente ou expirée"})
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete", headers=_entetes(client))
+    assert res.status_code == 401
+    assert res.json() == {"detail": "Session absente ou expirée"}
+
+
+def test_auth_personne_sans_jeton_de_la_personne_401_sans_appel_amont():
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete", headers=enroll(client))
+    assert res.status_code == 401
+    assert amont.requests == []
+
+
+def test_registre_auth_personne_ignore_un_secret_env_declare():
+    from app.tools import registry
+    service = registry._parse_service({**SERVICE_ASTRO, "auth": {"kind": "personne", "secret_env": "X_SECRET"}})
+    assert service is not None and service.auth_amont.kind == "personne"
+    assert service.auth_amont.secret_env == ""
+
+
 # ── Réponse amont rendue telle quelle ─────────────────────────────────────────
 
 def test_reponse_amont_rendue_avec_code_corps_et_en_tetes():

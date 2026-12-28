@@ -198,6 +198,7 @@ Une entrée mal formée est **écartée entièrement** avec un avertissement dan
 | `client_credentials` | `Authorization: Bearer <jeton de service>`. Le jeton est demandé à `token_url` (`grant_type=client_credentials`, `client_id`, `client_secret`), gardé en mémoire par pod et redemandé 30 s avant l'expiration annoncée ; un `401` de l'amont le fait oublier. | `token_url`, `client_id`, `secret_env` |
 | `static` | `Authorization: Bearer <valeur de la variable>` | `secret_env` |
 | `header` | `<header_name>: <valeur de la variable>` (par exemple `apikey`) | `header_name`, `secret_env` |
+| `personne` | `Authorization: Bearer <jeton de la personne>` : le jeton Keycloak reçu en `X-User-Authorization`, transmis tel quel après sa vérification par le DM. Pas de secret : ni `secret_env`, ni `DM_TOOLS_SECRET_ENVS`. Pour un amont qui sert chacun selon ses droits (Astro). Un `401` de l'amont est rendu au poste, qui renouvelle sa session. | aucun |
 
 **Le secret n'est jamais dans le registre** : `secret_env` est le *nom* d'une variable
 d'environnement du pod (secret Kubernetes, `api.extraEnv` du chart). Variable absente ou vide :
@@ -211,7 +212,7 @@ Un service dont le `secret_env` n'y figure pas est **refusé au chargement du re
 (`tools registry: service … refusé, la variable … n'est pas dans DM_TOOLS_SECRET_ENVS`) : ni
 annoncé, ni appelable (`404`). La comparaison est exacte, sans joker.
 
-- **Liste vide ou absente : aucun `secret_env` n'est admis**, donc aucun passthrough n'est servi,
+- **Liste vide ou absente : aucun `secret_env` n'est admis**, donc aucun passthrough à secret n'est servi (`auth.kind` `personne` n'en a pas besoin),
   en production comme ailleurs. Une seule règle partout : un essai local qui marche sans la liste
   et une production qui refuse seraient une surprise au pire moment. Le protocole passthrough
   n'ayant jamais été déployé sans cette liste, aucun déploiement existant n'est à migrer ; un

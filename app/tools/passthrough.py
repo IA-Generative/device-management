@@ -7,7 +7,8 @@ passe comme le reste). Il n'applique que les bornes du registre : préfixes de c
 sinon 413) et délai (`timeout_s`).
 
 En-têtes : tout ce qui identifie le poste ou la personne auprès du DM est retiré, puis le
-DM pose ce que l'amont attend : son authentification (`auth.kind` du registre) et, si le
+DM pose ce que l'amont attend : son authentification (`auth.kind` du registre ; `personne` :
+le jeton vérifié de la personne, tel quel) et, si le
 service déclare `agent_header`, l'adresse de la personne tirée de son jeton vérifié. Un
 en-tête de ce nom envoyé par le poste ne passe jamais.
 
@@ -156,10 +157,12 @@ async def _jeton_de_service(service: Service) -> str:
     return jeton
 
 
-async def _auth_amont(service: Service) -> tuple[str, str]:
+async def _auth_amont(service: Service, bearer: str) -> tuple[str, str]:
     """(nom, valeur) de l'en-tête d'authentification attendu par l'amont."""
     auth = service.auth_amont
     assert auth is not None
+    if auth.kind == "personne":
+        return "authorization", bearer
     if auth.kind == "header":
         return auth.header_name.lower(), _secret(service)
     if auth.kind == "static":
@@ -167,7 +170,7 @@ async def _auth_amont(service: Service) -> tuple[str, str]:
     return "authorization", f"Bearer {await _jeton_de_service(service)}"
 
 
-async def en_tetes_sortants(service: Service, request: Request, email: str) -> dict[str, str]:
+async def en_tetes_sortants(service: Service, request: Request, email: str, bearer: str = "") -> dict[str, str]:
     """En-têtes de l'appel amont : ceux du poste moins les retirés, plus ceux que pose le DM."""
     headers = {
         k: v for k, v in request.headers.items()
@@ -176,7 +179,7 @@ async def en_tetes_sortants(service: Service, request: Request, email: str) -> d
         if k not in _EN_TETES_RETIRES and not k.startswith(_PREFIXES_RETIRES) and "_" not in k
     }
     # Ce que le DM pose écrase ce que le poste aurait envoyé sous le même nom.
-    nom, valeur = await _auth_amont(service)
+    nom, valeur = await _auth_amont(service, bearer)
     headers[nom] = valeur
     if service.agent_header:
         headers[service.agent_header.lower()] = email
@@ -200,7 +203,8 @@ async def lire_corps(request: Request, limite: int) -> bytes:
     return b"".join(morceaux)
 
 
-async def relayer(service: Service, request: Request, chemin: str, corps: bytes, email: str) -> Response:
+async def relayer(service: Service, request: Request, chemin: str, corps: bytes, email: str,
+                  bearer: str = "") -> Response:
     """Appelle l'amont et rend sa réponse telle quelle : code, corps et en-têtes utiles.
 
     Une panne réseau devient 502 (injoignable) ou 504 (délai), avec un message qui ne cite
@@ -210,7 +214,7 @@ async def relayer(service: Service, request: Request, chemin: str, corps: bytes,
     if request.url.query:
         url += "?" + request.url.query
     sortante = httpx.Request(
-        request.method, url, headers=await en_tetes_sortants(service, request, email), content=corps,
+        request.method, url, headers=await en_tetes_sortants(service, request, email, bearer), content=corps,
         extensions={"timeout": http_client.timeout(float(service.timeout_s)).as_dict()},
     )
     try:
