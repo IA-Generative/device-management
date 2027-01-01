@@ -5246,7 +5246,8 @@ def _serve_plugin_download(slug: str, version_filter: str | None = None, signatu
             if dist_mode == "managed":
                 artifact_id = _artifact_for_requested_ext(cur, plugin_id, version, artifact_id, requested_ext)
 
-            ext = _DEVICE_TYPE_EXT.get(device_type, "bin")
+            # Le nom suit le binaire servi : un .xpi d'un plugin « chrome » ne s'appelle pas « .zip ».
+            ext = (requested_ext or "").lstrip(".") or _DEVICE_TYPE_EXT.get(device_type, "bin")
             filename = f"{slug}-{version}.{ext}"
 
             if signature_only:
@@ -5264,7 +5265,7 @@ def _serve_plugin_download(slug: str, version_filter: str | None = None, signatu
                 cur.execute("SELECT s3_path, checksum FROM artifacts WHERE id = %s", (artifact_id,))
                 arow = cur.fetchone()
                 if arow and arow[0]:
-                    served = _serve_binary_path(arow[0], filename, arow[1])
+                    served = _serve_binary_path(arow[0], filename, arow[1], device_type)
                     if served is not None:
                         return served
                 raise HTTPException(404, "Fichier binaire introuvable")
@@ -5795,7 +5796,14 @@ def _local_cache_is_serveable(s3_path: str, checksum_attendu: str | None) -> boo
     return False
 
 
-def _serve_binary_path(s3_path: str, filename: str, checksum_attendu: str | None = None):
+# Les plugins de navigateur. Le .xpi de Matisse et de Pablo (Thunderbird) n'en est pas : Firefox ne
+# saurait qu'en faire, il se télécharge.
+_BROWSER_DEVICE_TYPES = ("firefox", "chrome", "edge")
+_XPI_MEDIA_TYPE = "application/x-xpinstall"
+
+
+def _serve_binary_path(s3_path: str, filename: str, checksum_attendu: str | None = None,
+                       device_type: str | None = None):
     """Sert un binaire — depuis le disque (pull-on-miss) en mode local, sinon
     directement depuis S3 (présignée ou proxy), sans jamais toucher le disque.
 
@@ -5803,9 +5811,16 @@ def _serve_binary_path(s3_path: str, filename: str, checksum_attendu: str | None
     fourni, le cache disque est vérifié avant d'être servi (cf. issue #5) ;
     absent, le comportement est celui d'avant. Sans effet hors mode local, où
     aucun cache disque n'existe.
+
+    Le .xpi d'un plugin de navigateur (`device_type`) part avec le type que
+    Firefox attend, sans « attachment » : sinon il le télécharge au lieu de
+    proposer de l'installer.
     """
     if not s3_path:
         return None
+    installable = (device_type in _BROWSER_DEVICE_TYPES
+                   and os.path.basename(s3_path).lower().endswith(".xpi"))
+    disposition = f'{"inline" if installable else "attachment"}; filename="{filename}"'
 
     if settings.binaries_mode == "local":
         if not os.path.isfile(s3_path):
@@ -5817,8 +5832,8 @@ def _serve_binary_path(s3_path: str, filename: str, checksum_attendu: str | None
             if not _local_cache_is_serveable(s3_path, checksum_attendu):
                 return None
             return FileResponse(s3_path, filename=filename,
-                                media_type="application/octet-stream",
-                                headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+                                media_type=_XPI_MEDIA_TYPE if installable else "application/octet-stream",
+                                headers={"Content-Disposition": disposition})
         return None
 
     if not settings.s3_bucket:
@@ -5826,21 +5841,25 @@ def _serve_binary_path(s3_path: str, filename: str, checksum_attendu: str | None
     try:
         client = s3_client()
         if settings.binaries_mode == "presign":
+            params = {"Bucket": settings.s3_bucket, "Key": s3_path}
+            if installable:
+                params |= {"ResponseContentType": _XPI_MEDIA_TYPE, "ResponseContentDisposition": disposition}
             presigned = client.generate_presigned_url(
-                "get_object", Params={"Bucket": settings.s3_bucket, "Key": s3_path},
+                "get_object", Params=params,
                 ExpiresIn=settings.presign_ttl_seconds,
             )
             return RedirectResponse(presigned, status_code=302)
         if settings.binaries_mode == "proxy":
             obj = client.get_object(Bucket=settings.s3_bucket, Key=s3_path)
             body_stream = obj["Body"]
-            content_type = obj.get("ContentType") or "application/octet-stream"
+            content_type = (_XPI_MEDIA_TYPE if installable
+                            else obj.get("ContentType") or "application/octet-stream")
 
             def iterfile():
                 yield from iter(lambda: body_stream.read(1024 * 1024), b"")
 
             return StreamingResponse(iterfile(), media_type=content_type,
-                                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+                                     headers={"Content-Disposition": disposition})
     except Exception:
         pass
     return None
@@ -5850,7 +5869,7 @@ def _serve_variant_by_filename(slug: str, filename: str):
     """Si `filename` correspond au basename d'un artefact de variante du plugin
     (résolu par slug ou alias), sert CE binaire. Sinon None (→ fallback legacy)."""
     def _q(cur):
-        _slug, _dtype, pid, _via = _resolve_device(slug, cur)
+        _slug, dtype, pid, _via = _resolve_device(slug, cur)
         if not pid:
             return None
         cur.execute("""
@@ -5865,7 +5884,7 @@ def _serve_variant_by_filename(slug: str, filename: str):
         """, {"pid": pid})
         for s3_path, checksum in cur.fetchall():
             if s3_path and os.path.basename(s3_path) == filename:
-                return _serve_binary_path(s3_path, filename, checksum)
+                return _serve_binary_path(s3_path, filename, checksum, dtype)
         return None
     try:
         return _with_bootstrap_cursor(_q)
