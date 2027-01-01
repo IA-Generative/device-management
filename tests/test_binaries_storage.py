@@ -64,6 +64,39 @@ def test_serve_binary_path_local_mode_unchanged(tmp_path):
     assert response.status_code == 200
 
 
+@pytest.mark.parametrize("device_type, nom, type_attendu, disposition", [
+    ("chrome", "ext-1.0.0.xpi", "application/x-xpinstall", "inline"),
+    ("firefox", "ext-1.0.0.xpi", "application/x-xpinstall", "inline"),
+    ("chrome", "ext-1.0.0.crx", "application/octet-stream", "attachment"),
+    ("matisse", "matisse-1.0.0.xpi", "application/octet-stream", "attachment"),
+    (None, "ext-1.0.0.xpi", "application/octet-stream", "attachment"),
+])
+def test_xpi_de_navigateur_s_installe_les_autres_se_telechargent(
+        monkeypatch, tmp_path, device_type, nom, type_attendu, disposition):
+    """Firefox ne propose d'installer un .xpi que servi en x-xpinstall, sans attachment."""
+    fichier = tmp_path / nom
+    fichier.write_bytes(b"contenu")
+    m.settings.binaries_mode = "local"
+    local = m._serve_binary_path(str(fichier), nom, None, device_type)
+
+    m.settings.binaries_mode = "proxy"
+    monkeypatch.setattr(m.settings, "s3_bucket", "my-bucket")
+    client = MagicMock()
+    client.get_object.return_value = {"Body": MagicMock(), "ContentType": "application/octet-stream"}
+    client.generate_presigned_url.return_value = "https://s3.example.com/signed-url"
+    monkeypatch.setattr(m, "s3_client", lambda: client)
+    proxy = m._serve_binary_path(f"binaries/{nom}", nom, None, device_type)
+
+    for reponse in (local, proxy):
+        assert reponse.media_type == type_attendu
+        assert reponse.headers["content-disposition"] == f'{disposition}; filename="{nom}"'
+
+    m.settings.binaries_mode = "presign"
+    m._serve_binary_path(f"binaries/{nom}", nom, None, device_type)
+    params = client.generate_presigned_url.call_args.kwargs["Params"]
+    assert params.get("ResponseContentType") == (type_attendu if disposition == "inline" else None)
+
+
 def test_persist_plugin_binary_uploads_to_s3_without_local_write(monkeypatch, tmp_path):
     m.settings.binaries_mode = "presign"
     m.settings.s3_bucket = "my-bucket"
@@ -257,13 +290,13 @@ def test_serve_variant_by_filename_transmet_le_checksum(monkeypatch):
 
     vus = []
     monkeypatch.setattr(m, "_serve_binary_path",
-                        lambda path, filename, checksum=None: vus.append((path, filename, checksum)))
+                        lambda *recus: vus.append(recus))
 
     m._serve_variant_by_filename("iassistant-direct-browser", "1.0.0_cible.crx")
 
     assert "a.checksum" in curseur.sql, "la requête doit ramener le checksum de l'artefact"
     assert vus == [("/data/content/binaries/chrome/1.0.0_cible.crx",
-                    "1.0.0_cible.crx", "sha256:" + "b" * 64)]
+                    "1.0.0_cible.crx", "sha256:" + "b" * 64, "chrome")]
 
 
 # ─── issue #5, seconde porte : GET /binaries/{path} servait le cache disque
