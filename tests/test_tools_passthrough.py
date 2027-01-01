@@ -42,6 +42,7 @@ SECRETS_AUTORISES = "ELOIGNEMENT_CLIENT_SECRET,LECTURE_JETON,ASYNC_API_KEY_ELOIG
 @pytest.fixture(autouse=True)
 def _secrets_autorises(monkeypatch):
     monkeypatch.setenv("DM_TOOLS_SECRET_ENVS", SECRETS_AUTORISES)
+    monkeypatch.setenv("DM_TOOLS_PERSONNE_HOSTS", "astro.test")
 
 
 class Amont:
@@ -306,6 +307,7 @@ def test_en_tetes_entrants_retires_et_identite_posee_par_le_dm():
         "X-Agent-Email": "prefet@example.com",   # forgé par le poste : ne passe jamais
         "X_Agent_Email": "prefet@example.com",   # variante à tirets bas, confondue par certains serveurs
         "Cookie": "session=abc",
+        "Origin": "https://page.test",
         "X-Relay-Proxy-Token": "jeton-de-proxy",
         "X-Forwarded-For": "10.0.0.1",
         "Accept-Encoding": "br",
@@ -321,7 +323,7 @@ def test_en_tetes_entrants_retires_et_identite_posee_par_le_dm():
     assert sortant.headers.get_list("x-agent-email") == ["alice@example.com"]
     assert sortant.headers["authorization"] == "Bearer jeton-de-service-1"
     assert sortant.headers["host"] == "eloignement.test"
-    for absent in ("cookie", "x-relay-client", "x-relay-key", "x-relay-proxy-token", "x-user-authorization",
+    for absent in ("cookie", "origin", "x-relay-client", "x-relay-key", "x-relay-proxy-token", "x-user-authorization",
                    "x-forwarded-for", "x-client-id", "x-client-key", "x_agent_email"):
         assert absent not in sortant.headers, absent
     # Aucune trace du jeton de la personne ni de la clé du poste, où que ce soit.
@@ -452,6 +454,95 @@ def test_secret_absent_de_l_environnement_503_sans_appel_amont(monkeypatch):
     assert amont.requests == []
 
 
+SERVICE_ASTRO = {
+    "id": "astro", "label": "Astro", "protocol": "passthrough", "base_url": "https://astro.test",
+    "paths": ["/api/v1/suivi/"], "methods": ["GET"], "auth": {"kind": "personne"},
+}
+
+
+def test_auth_personne_transmet_le_jeton_verifie_sans_secret(monkeypatch):
+    # Aucun secret du DM en jeu : le service est servi même sans DM_TOOLS_SECRET_ENVS.
+    monkeypatch.setenv("DM_TOOLS_SECRET_ENVS", "")
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    h = {**_entetes(client), "Cookie": "session=abc"}
+    res = client.get("/tools/v1/astro/api/v1/suivi/lignes?apres=12&generation=3&limite=500", headers=h)
+    assert res.status_code == 200, res.text
+    sortant = amont.appels[-1]
+    assert str(sortant.url) == "https://astro.test/api/v1/suivi/lignes?apres=12&generation=3&limite=500"
+    assert sortant.headers.get_list("authorization") == [h["X-User-Authorization"]]
+    for absent in ("x-user-authorization", "x-relay-client", "x-relay-key", "cookie", "x-agent-email"):
+        assert absent not in sortant.headers, absent
+    assert h["X-Relay-Key"] not in repr(sortant.headers.raw)
+    assert amont.jetons_emis == 0
+
+
+def test_auth_personne_l_identite_du_poste_par_llmtoken_n_atteint_pas_l_amont():
+    mod, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    from app.llm.tokens import mint_llm_token
+    enroll(client)
+    client_uuid = next(iter(mod._RELAY_MEMORY_STORE.values()))["client_uuid"]
+    llm_token, _ = mint_llm_token(client_uuid=client_uuid, email="poste@example.com")
+    personne = _personne()
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete",
+                     headers={"Authorization": f"Bearer {llm_token}", **personne})
+    assert res.status_code == 200, res.text
+    assert amont.appels[-1].headers.get_list("authorization") == [personne["X-User-Authorization"]]
+    assert llm_token not in repr(amont.appels[-1].headers.raw)
+
+
+def test_auth_personne_refus_de_l_amont_rendu_tel_quel():
+    # Le poste renouvelle sa session sur un 401 : il doit le voir, avec le corps de l'amont.
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    amont.reponse = lambda request: httpx.Response(401, json={"detail": "Session absente ou expirée"})
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete", headers=_entetes(client))
+    assert res.status_code == 401
+    assert res.json() == {"detail": "Session absente ou expirée"}
+
+
+def test_auth_personne_sans_jeton_de_la_personne_401_sans_appel_amont():
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete", headers=enroll(client))
+    assert res.status_code == 401
+    assert amont.requests == []
+
+
+def test_auth_personne_reponse_jamais_mise_en_cache():
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    amont.reponse = lambda request: httpx.Response(200, json={"tete": 1},
+                                                   headers={"Cache-Control": "public, max-age=600"})
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete", headers=_entetes(client))
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("adresse, hotes", [
+    ("https://astro.test", ""),                     # liste du déploiement vide
+    ("https://ailleurs.test", "astro.test"),        # hôte hors liste
+    ("https://astro.test:8443", "astro.test"),      # le port fait partie de l'hôte comparé
+    ("http://astro.test", "astro.test"),            # pas de jeton en clair
+    ("https://u:p@astro.test", "astro.test"),       # identifiants dans l'adresse
+])
+def test_registre_auth_personne_refuse_un_hote_non_admis(monkeypatch, adresse, hotes):
+    monkeypatch.setenv("DM_TOOLS_PERSONNE_HOSTS", hotes)
+    from app.tools import registry
+    assert registry._parse_service({**SERVICE_ASTRO, "base_url": adresse}) is None
+
+
+def test_auth_personne_hote_non_admis_ni_annonce_ni_appelable(monkeypatch):
+    monkeypatch.setenv("DM_TOOLS_PERSONNE_HOSTS", "")
+    _, client, amont = _setup({"services": [SERVICE_ASTRO]})
+    res = client.get("/tools/v1/astro/api/v1/suivi/tete", headers=_entetes(client))
+    assert res.status_code == 404
+    assert amont.requests == []
+
+
+def test_registre_auth_personne_ignore_un_secret_env_declare():
+    from app.tools import registry
+    service = registry._parse_service({**SERVICE_ASTRO, "auth": {"kind": "personne", "secret_env": "X_SECRET"}})
+    assert service is not None and service.auth_amont.kind == "personne"
+    assert service.auth_amont.secret_env == ""
+
+
 # ── Réponse amont rendue telle quelle ─────────────────────────────────────────
 
 def test_reponse_amont_rendue_avec_code_corps_et_en_tetes():
@@ -489,10 +580,28 @@ def test_reponse_sans_corps_et_redirection_non_suivie():
     amont.reponse = lambda request: httpx.Response(204)
     res = client.delete("/tools/v1/eloignement/v1/dossiers/12", headers=_entetes(client))
     assert res.status_code == 204 and res.content == b""
-    amont.reponse = lambda request: httpx.Response(302, headers={"Location": "https://ailleurs.test/login"})
+    assert [r.url.host for r in amont.appels] == ["eloignement.test"]
+
+
+@pytest.mark.parametrize("statut", [301, 302, 303, 307, 308])
+def test_redirection_amont_ni_suivie_ni_rendue_502(statut):
+    # Un client qui suivrait un Location rendu y porterait la clé du poste et le jeton de la personne.
+    _, client, amont = _setup()
+    amont.reponse = lambda request: httpx.Response(statut, headers={"Location": "https://ailleurs.test/login"})
     res = client.get("/tools/v1/eloignement/v1/dossiers/12", headers=_entetes(client), follow_redirects=False)
-    assert res.status_code == 302
-    assert [r.url.host for r in amont.appels] == ["eloignement.test", "eloignement.test"]
+    assert res.status_code == 502
+    assert res.json()["error"]["code"] == "redirect_refused"
+    assert "location" not in res.headers
+    assert "ailleurs.test" not in res.text
+    assert [r.url.host for r in amont.appels] == ["eloignement.test"]
+
+
+def test_304_non_modifie_rendu_tel_quel():
+    _, client, amont = _setup()
+    amont.reponse = lambda request: httpx.Response(304, headers={"ETag": '"v1"'})
+    res = client.get("/tools/v1/eloignement/v1/dossiers/12", headers={**_entetes(client), "If-None-Match": '"v1"'})
+    assert res.status_code == 304
+    assert res.headers["etag"] == '"v1"'
 
 
 def test_reponse_binaire_rendue_octet_pour_octet():

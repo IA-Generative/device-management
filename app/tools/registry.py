@@ -36,9 +36,14 @@ Règles :
 - liste blanche stricte : seuls les outils déclarés dans `tools` passent (`rest`, `mcp`) ;
   en `passthrough`, seuls les préfixes de `paths` et les verbes de `methods` passent ;
 - un service `passthrough` déclare son authentification amont (`auth.kind` : `client_credentials`,
-  `static` ou `header`) ; le secret n'est jamais dans le registre, seulement le NOM de la
-  variable d'environnement qui le porte (`secret_env`), et ce nom doit figurer dans
+  `static`, `header` ou `personne`) ; le secret n'est jamais dans le registre, seulement le NOM
+  de la variable d'environnement qui le porte (`secret_env`), et ce nom doit figurer dans
   DM_TOOLS_SECRET_ENVS (variable du déploiement), sinon le service est refusé ;
+- `auth.kind` `personne` : pas de secret, l'amont reçoit `Authorization: Bearer <jeton de la
+  personne>`, le jeton Keycloak que le DM vient de vérifier (même règle que `identity:
+  passthrough` des services rest et mcp). Pour un amont qui sert chacun selon ses droits.
+  `base_url` en https, et son hôte doit figurer dans DM_TOOLS_PERSONNE_HOSTS (variable du
+  déploiement), sinon le service est refusé ; la réponse part en `Cache-Control: no-store` ;
 - un service MCP doit être authentifié (`auth` vaut `bearer`, défaut) : `auth: none` le rejette ;
 - `identity` : `passthrough` (le jeton de la personne est transmis tel quel) ; `exchange`
   (échange de jeton Keycloak) est accepté dans le registre mais pas encore servi : le service
@@ -53,6 +58,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from .. import runtime_config
 
@@ -62,7 +68,7 @@ PROTOCOLES = ("rest", "mcp", "passthrough")
 IDENTITES = ("passthrough", "exchange")
 METHODES_REST = ("GET", "POST")
 METHODES_PASSTHROUGH = ("GET", "POST", "PUT", "PATCH", "DELETE")
-AUTHS_AMONT = ("client_credentials", "static", "header")
+AUTHS_AMONT = ("client_credentials", "static", "header", "personne")
 _NOM_OUTIL = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
 _NOM_SERVICE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 _NOM_EN_TETE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
@@ -101,7 +107,7 @@ class Outil:
 class AuthAmont:
     """Authentification d'un service passthrough auprès de son amont. Le secret est lu à
     l'appel dans la variable d'environnement `secret_env`, jamais gardé ici."""
-    kind: str                 # client_credentials | static | header
+    kind: str                 # client_credentials | static | header | personne
     secret_env: str
     token_url: str = ""       # client_credentials
     client_id: str = ""       # client_credentials
@@ -224,11 +230,36 @@ def secrets_autorises() -> frozenset[str]:
     return frozenset(nom.strip() for nom in os.getenv("DM_TOOLS_SECRET_ENVS", "").split(",") if nom.strip())
 
 
+def hotes_personne() -> frozenset[str]:
+    """Hôtes (`hôte` ou `hôte:port`, comparaison exacte, minuscules) auxquels un passthrough
+    `auth.kind` `personne` peut transmettre le jeton de la personne (DM_TOOLS_PERSONNE_HOSTS,
+    CSV). Même raison que DM_TOOLS_SECRET_ENVS : le registre se modifie à chaud depuis
+    l'admin, cette liste borne où les jetons des agents peuvent partir. Lue dans
+    l'environnement du déploiement ; vide = aucun service `personne`."""
+    return frozenset(h.strip().lower() for h in os.getenv("DM_TOOLS_PERSONNE_HOSTS", "").split(",") if h.strip())
+
+
+def _hote_personne_admis(sid: str, base_url: str) -> bool:
+    parsed = urlsplit(base_url)
+    hote = (parsed.netloc or "").lower()
+    if parsed.scheme != "https" or not hote or "@" in hote:
+        logger.warning("tools registry: service %s refusé, auth personne exige une base_url https sans identifiants", sid)
+        return False
+    if hote not in hotes_personne():
+        logger.warning("tools registry: service %s refusé, l'hôte %s n'est pas dans DM_TOOLS_PERSONNE_HOSTS", sid, hote)
+        return False
+    return True
+
+
 def _parse_auth_amont(sid: str, brut) -> AuthAmont | None:
     if not isinstance(brut, dict):
         logger.warning("tools registry: service %s refusé, auth absente (objet {kind, secret_env, …} requis)", sid)
         return None
     kind = str(brut.get("kind") or "").strip().lower()
+    if kind == "personne":
+        # Le jeton vérifié de la personne est transmis à l'amont : aucun secret du DM n'est
+        # en jeu, donc ni `secret_env` ni DM_TOOLS_SECRET_ENVS.
+        return AuthAmont(kind="personne", secret_env="")  # nosec B106: nom de variable vide, aucun secret
     secret_env = str(brut.get("secret_env") or "").strip()
     if kind not in AUTHS_AMONT or not _NOM_VARIABLE.match(secret_env):
         logger.warning("tools registry: service %s refusé, auth.kind ou auth.secret_env invalide", sid)
@@ -294,6 +325,8 @@ def _parse_passthrough(sid: str, brut: dict) -> Service | None:
         return None
     auth_amont = _parse_auth_amont(sid, brut.get("auth"))
     if auth_amont is None:
+        return None
+    if auth_amont.kind == "personne" and not _hote_personne_admis(sid, base_url):
         return None
     agent_header = str(brut.get("agent_header") or "").strip()
     if agent_header and not _NOM_EN_TETE.match(agent_header):

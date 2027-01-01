@@ -316,7 +316,7 @@ def build_router(
                 raise ToolsError(429, "rate_limited", "trop d'appels pour cette personne sur ce service",
                                  retry_after=retry_after)
             corps = await passthrough.lire_corps(request, service.max_body_bytes)
-            reponse = await passthrough.relayer(service, request, chemin_amont, corps, email)
+            reponse = await passthrough.relayer(service, request, chemin_amont, corps, email, identite.bearer)
         except ToolsError as exc:
             journal(exc.status_code, error=exc.code)
             refus = exc.to_response()

@@ -5,7 +5,8 @@ invalid_arguments, rate_limited (avec Retry-After), unavailable, blocked (refus 
 l'amont : politique, contenu), upstream_error (l'outil amont a échoué : erreur d'outil
 MCP isError ou 422 du service, sans lien avec un refus d'accès ni avec les arguments) ;
 truncated n'est pas une erreur (champ de la réponse 200). Le protocole passthrough
-ajoute method_not_allowed (405, verbe hors de la liste du service).
+ajoute method_not_allowed (405, verbe hors de la liste du service) et redirect_refused
+(502, l'amont a répondu par une redirection, ni suivie ni rendue au poste).
 """
 from __future__ import annotations
 
