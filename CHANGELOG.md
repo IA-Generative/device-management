@@ -6,6 +6,13 @@ il ne porte ni détail d'infrastructure ni détail technique fin (ceux-là viven
 documentation). Historique reconstitué le 2026-09-28 depuis les commits, puis reformulé ; les versions
 suivantes seront tenues par release-please. Titres au format `## [X.Y.Z] - date`.
 
+## [0.14.1](https://github.com/IA-Generative/device-management/compare/v0.14.0...v0.14.1) (2027-01-01)
+
+
+### Corrections
+
+* **catalogue:** un .xpi de navigateur s'installe au lieu de se télécharger ([#321](https://github.com/IA-Generative/device-management/issues/321)) ([680509a](https://github.com/IA-Generative/device-management/commit/680509ab9b3b7d390f69dbad3eb74ef5889e7ad0))
+
 ## [0.14.0](https://github.com/IA-Generative/device-management/compare/v0.13.1...v0.14.0) (2026-12-13)
 
 
